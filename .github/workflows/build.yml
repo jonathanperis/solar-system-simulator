@@ -132,7 +132,7 @@ jobs:
     env:
       # Only the canonical main build carries analytics. Build and validation
       # share exactly this configuration; PRs and forks remain analytics-free.
-      PUBLIC_GA_ID: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'jonathanperis/solar-system-simulator' && (vars.PUBLIC_GA_ID || 'G-WPC2ZGVDD0') || '' }}
+      PUBLIC_GA_ID: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'jonathanperis/solar-system-simulator' && secrets.PUBLIC_GA_ID || '' }}
       PUBLIC_BUILD_SHA: ${{ github.sha }}
 
     steps:
