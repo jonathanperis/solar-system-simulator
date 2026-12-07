@@ -31,7 +31,7 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
         aria-label="Live solar system simulation" aria-describedby="canvas-keys runtime-control-state">
         Your browser needs canvas and WebGL to display the simulation.
       </canvas>
-      <p id="canvas-keys" class="sr-only">With the view focused: Space pauses, N steps, R restarts, P runs to now, V scale, F frames the system, B the body, A rotation, G grid, H labels, C cycles bodies, O orbits, W views from Earth, brackets change speed. Tab leaves the view.</p>
+      <p id="canvas-keys" class="sr-only">View keys: Space pauses, N steps, R restarts, P today, V scale, F system, B body, A rotation, G grid, H labels, C cycle, O orbits, W from Earth, brackets speed. Tab leaves the view.</p>
     </div>
 
     {/* The sky clock leads the view: the date is the one reading that always
@@ -114,7 +114,7 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
       <fieldset class="body" data-runtime-panel disabled>
         <legend class="sr-only">Find a body</legend>
         <div class="row">
-          <label>Name <input type="search" data-runtime-search placeholder="Titan, S/2021 J 8…" /></label>
+          <label>Name <input type="search" data-runtime-search placeholder="Titan, Triton, Phobos…" /></label>
           <label>Group <select data-runtime-group><option value="">All groups</option></select></label>
           <button type="button" data-clear-filters>Clear</button>
         </div>
@@ -207,6 +207,7 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
           <dt><kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>next body, parent, moons</dd>
           <dt><kbd>/</kbd> <kbd>Y</kbd></dt><dd>search, follow orbit</dd>
           <dt><kbd>Q</kbd> <kbd>S</kbd></dt><dd>asteroid belt, constellations</dd>
+          <dt><kbd>E</kbd> <kbd>M</kbd></dt><dd>export CSV, bounce/merge</dd>
           <dt>Double-click</dt><dd>whole family</dd>
         </dl>
         <p>Keys work while the view has focus. Tab moves through the controls.</p>

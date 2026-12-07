@@ -1,4 +1,4 @@
-import { lessonOptions, sceneNames } from './lessonCatalog.ts';
+import { lessonOptions, sceneNames, type LessonName } from './lessonCatalog.ts';
 import { implementedBodies } from './bodies.ts';
 import { downloadText, errorMessage } from './browser.ts';
 type Readout = Pick<HTMLElement, 'textContent'>;
@@ -348,6 +348,39 @@ export function routeSimulatorKeyboard(event: Pick<KeyboardEvent, 'key' | 'stopI
   else if (canvasFocused && (event.key === ' ' || event.key.startsWith('Arrow'))) event.preventDefault();
 }
 
+export function isEditableTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const element = target as { tagName?: string; isContentEditable?: boolean };
+  const tag = element.tagName?.toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(element.isContentEditable);
+}
+
+export interface ToggleableHelpPanel {
+  open: boolean;
+  showModal(): void;
+  close(): void;
+}
+
+export function toggleHelpPanel(
+  panel: ToggleableHelpPanel,
+  event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'target' | 'preventDefault' | 'stopImmediatePropagation'>,
+  otherModalOpen: boolean,
+  beforeOpen?: () => void,
+  activeElement?: EventTarget | null
+): boolean {
+  if (event.key !== '?' || event.ctrlKey || event.metaKey || event.altKey) return false;
+  if (isEditableTarget(event.target) || isEditableTarget(activeElement ?? null)) return false;
+  if (!panel.open && otherModalOpen) return false;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (panel.open) panel.close();
+  else {
+    beforeOpen?.();
+    panel.showModal();
+  }
+  return true;
+}
+
 /** Find's live matches (A130): names that start with the query, then names
  * that contain it, at most eight, within the chosen group. */
 export function findMatches(bodies: readonly RuntimeBody[], query: string, group: string): RuntimeBody[] {
@@ -512,11 +545,63 @@ export interface RequestedBody { name: string; scene: number }
 /** A guided lesson requested by `?lesson=name` (Learn page links). */
 export interface RequestedLesson { index: number; dt: number }
 
-export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: RuntimeReadouts, artifactUrl: URL, controls: RuntimeControls, requestedBody?: RequestedBody, requestedLesson?: RequestedLesson) {
+export interface StartupPlan {
+  requestedBody?: RequestedBody;
+  requestedLesson?: RequestedLesson;
+  requestedScene?: number;
+}
+
+/** Preset index for a valid `?scene=` slug (`core` or `*-system`), or undefined. */
+export function parseSceneLink(value: string | null): number | undefined {
+  if (!value || !sceneNames.includes(value as LessonName)) return undefined;
+  const index = sceneIndexOf(value);
+  return index >= 0 ? index : undefined;
+}
+
+/** Resolve URL query parameters (`?scene=`, `?body=`, `?lesson=`) for startup. */
+export function resolveStartupPlan(search: string): StartupPlan {
+  const params = new URLSearchParams(search);
+  const requestedScene = parseSceneLink(params.get('scene'));
+  const body = implementedBodies.find(item => item.slug === params.get('body'));
+  const requestedBody = body && { name: body.name, scene: sceneIndexOf(body.scene) };
+  const lessonName = params.get('lesson');
+  const lessonIndex = lessonOptions.findIndex(([lesson]) => lesson === lessonName);
+  const requestedLesson = lessonIndex > 0 && !sceneIndices.includes(lessonIndex)
+    ? { index: lessonIndex, dt: lessonName === 'collision' ? 0.1 : 15 }
+    : undefined;
+  return { requestedBody, requestedLesson, requestedScene };
+}
+
+/** Build a shareable Date link preserving non-core `?scene=` and telescope view when active. */
+export function buildDateCopyUrl(
+  currentHref: string,
+  seconds: number,
+  activeScene: string | undefined,
+  sky?: { checked: boolean; fov?: string }
+): string {
+  const url = new URL(currentHref);
+  url.searchParams.set('at', linkForSceneSeconds(seconds));
+  if (activeScene && activeScene !== 'core' && sceneNames.includes(activeScene as LessonName)) {
+    url.searchParams.set('scene', activeScene);
+  } else {
+    url.searchParams.delete('scene');
+  }
+  if (sky?.checked && sky.fov) {
+    url.searchParams.set('from', 'earth');
+    url.searchParams.set('fov', linkForSkyField(Number(sky.fov)));
+  } else {
+    url.searchParams.delete('from');
+    url.searchParams.delete('fov');
+  }
+  return url.href;
+}
+
+export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: RuntimeReadouts, artifactUrl: URL, controls: RuntimeControls, requestedBody?: RequestedBody, requestedLesson?: RequestedLesson, requestedScene?: number) {
   let failed = false;
   let reportedBody = -1;
   let reportedSpeed = -1;
   let reportedConfig = '';
+  let activeScene: string | undefined = 'core';
   let hasParent = false;
   let activeBodyCount = 0;
   let shortTimescale = false, lastForceTime = -Infinity, lastForceBody = -1;
@@ -588,6 +673,9 @@ export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: Runti
     bodyIndex(name: string): number {
       return bodies.find(body => body.name === name)?.index ?? -1;
     },
+    activeScene(): string | undefined {
+      return activeScene;
+    },
     locateFile(path: string) {
       const url = new URL(path, artifactUrl);
       url.search = artifactUrl.search;
@@ -634,6 +722,8 @@ export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: Runti
     },
     reportLabState(state: LabState) {
       if (failed) return;
+      const slug = lessonOptions[state.lesson]?.[0];
+      activeScene = slug && sceneNames.includes(slug as LessonName) ? slug : undefined;
       const config = `${state.lesson}:${state.method}:${state.dt}:${state.factor}`;
       if (config !== reportedConfig) {
         // Family scenes are chosen in the scene picker, not the lesson list.
@@ -681,13 +771,25 @@ export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: Runti
     },
     reportState(state: RuntimeState) {
       if (failed) return;
+      // Resolve scene/lesson before body selection and `?at=`/`?from=` so startup
+      // commands never fire against the pre-switch core scene.
+      if (!initialSelectionApplied) {
+        initialSelectionApplied = true;
+        void loadRuntimeTextures(this, canvas, artifactUrl, () => loadRuntimeBelt(this, canvas, artifactUrl));
+        pendingBody = requestedBody?.name;
+        const startupScene = requestedScene !== undefined ? requestedScene : (requestedBody?.scene ?? 0);
+        if (startupScene > 0) {
+          if (this.ccall?.('solar_web_lesson', 'number', ['number', 'number', 'number', 'number'], [startupScene, 1, 0, 15])) return;
+        } else if (requestedLesson && requestedLesson.index > 0) {
+          if (this.ccall?.('solar_web_lesson', 'number', ['number', 'number', 'number', 'number'], [requestedLesson.index, 1, 0, requestedLesson.dt])) return;
+        }
+      }
       if (shortTimescale !== state.shortTimescale) {
         shortTimescale = state.shortTimescale;
         reportedSpeed = -1; // relabel the slider below
       }
       hasParent = state.hasParent;
       controls.panels.forEach(panel => { panel.disabled = false; });
-      controls.onState?.(state);
       controls.step.disabled = !state.paused;
       setText(controls.pause, state.paused ? 'Resume' : 'Pause');
       setSegment(controls.scale, button => button.dataset.scale === state.view);
@@ -742,27 +844,17 @@ export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: Runti
       setText(readouts.achieved, shortTimescale ? `${(state.paused ? 0 : state.achievedTimeScale).toFixed(2)} seconds / second`
         : `${(state.paused ? 0 : state.achievedTimeScale / 86400).toFixed(2)} days / second`);
       setText(readouts.pending, `${(state.pendingSeconds / 86400).toFixed(3)} days`);
-      // Resolve a catalog link once, after C has published its actual list.
-      // A small moon first loads its planet's family scene; the selection
-      // waits for that scene's body list. Later lesson changes and resets keep
-      // the runtime's own selection policy.
-      if (!initialSelectionApplied) {
-        initialSelectionApplied = true;
-        void loadRuntimeTextures(this, canvas, artifactUrl, () => loadRuntimeBelt(this, canvas, artifactUrl));
-        pendingBody = requestedBody?.name;
-        if (requestedBody && requestedBody.scene > 0)
-          this.ccall?.('solar_web_lesson', 'number', ['number', 'number', 'number', 'number'], [requestedBody.scene, 1, 0, 15]);
-        else if (requestedLesson && requestedLesson.index > 0)
-          this.ccall?.('solar_web_lesson', 'number', ['number', 'number', 'number', 'number'], [requestedLesson.index, 1, 0, requestedLesson.dt]);
-      }
       if (pendingBody) {
         const target = bodies.find(body => body.name === pendingBody);
         if (target) {
           pendingBody = undefined;
           this._solar_web_command!(runtimeCommands.select, target.index);
           this._solar_web_command!(runtimeCommands.frame, 0);
-        } else if (!requestedBody || requestedBody.scene === 0) pendingBody = undefined;
+          return;
+        }
+        if (requestedScene !== undefined || !requestedBody || requestedBody.scene === 0) pendingBody = undefined;
       }
+      if (!pendingBody) controls.onState?.(state);
     }
   };
 }
@@ -806,6 +898,7 @@ export function mountSimulator(root: HTMLElement): void {
     orbits: root.querySelector<HTMLButtonElement>('[data-command="orbits"]')!,
     contact: root.querySelector<HTMLButtonElement>('[data-command="contact"]')!
   };
+  const startup = resolveStartupPlan(location.search);
   const runtime = createSimulatorModule(canvas, {
     status: root.querySelector<HTMLElement>('[data-runtime-status]')!,
     controls: root.querySelector<HTMLElement>('[data-runtime-controls]')!,
@@ -838,14 +931,7 @@ export function mountSimulator(root: HTMLElement): void {
     magnification: root.querySelector<HTMLElement>('[data-magnification]')!,
     position: root.querySelector<HTMLElement>('[data-inspector-position]')!,
     velocity: root.querySelector<HTMLElement>('[data-inspector-velocity]')!
-  }, artifactUrl, controls, (() => {
-    const body = implementedBodies.find(item => item.slug === new URLSearchParams(location.search).get('body'));
-    return body && { name: body.name, scene: sceneIndexOf(body.scene) };
-  })(), (() => {
-    const name = new URLSearchParams(location.search).get('lesson');
-    const index = lessonOptions.findIndex(([lesson]) => lesson === name);
-    return index > 0 && !sceneIndices.includes(index) ? { index, dt: name === 'collision' ? 0.1 : 15 } : undefined;
-  })());
+  }, artifactUrl, controls, startup.requestedBody, startup.requestedLesson, startup.requestedScene);
 
   const send = (command: keyof typeof runtimeCommands, value = 0): void => {
     if (!controls.panels[0].disabled) runtime._solar_web_command!(runtimeCommands[command], value);
@@ -910,16 +996,13 @@ export function mountSimulator(root: HTMLElement): void {
     dateForm.querySelector<HTMLButtonElement>('[data-date-copy]')?.addEventListener('click', async () => {
       const seconds = target();
       if (!Number.isFinite(seconds)) { refresh(); return; }
-      const url = new URL(location.href);
-      url.searchParams.set('at', linkForSceneSeconds(seconds));
-      // From Earth, the link carries the telescope view too (A147).
       const sky = root.querySelector<HTMLElement>('[data-command="sky"]');
-      if (sky?.getAttribute('aria-checked') === 'true' && sky.dataset.fov) {
-        url.searchParams.set('from', 'earth');
-        url.searchParams.set('fov', linkForSkyField(Number(sky.dataset.fov)));
-      } else { url.searchParams.delete('from'); url.searchParams.delete('fov'); }
-      try { await navigator.clipboard.writeText(url.href); note.textContent = 'Link copied: it opens here and plays to this instant.'; }
-      catch { note.textContent = url.href; }
+      const href = buildDateCopyUrl(location.href, seconds, runtime.activeScene(), {
+        checked: sky?.getAttribute('aria-checked') === 'true',
+        fov: sky?.dataset.fov
+      });
+      try { await navigator.clipboard.writeText(href); note.textContent = 'Link copied: it opens here and plays to this instant.'; }
+      catch { note.textContent = href; }
     });
     dateForm.addEventListener('submit', event => {
       event.preventDefault();
@@ -981,10 +1064,19 @@ export function mountSimulator(root: HTMLElement): void {
     controls.search.value = ''; controls.group.value = ''; runtime.filterBodies(); controls.search.focus();
   });
   root.querySelector('[data-whole-system]')!.addEventListener('click', () => { send('select', 0); send('frame'); });
+  let restorePopoverFocus = true;
+  const closePopovers = (restoreFocus = false, except?: HTMLDialogElement): void => {
+    restorePopoverFocus = restoreFocus;
+    for (const popover of root.querySelectorAll<HTMLDialogElement>('dialog.popover[open]')) {
+      if (popover !== except) popover.close();
+    }
+    restorePopoverFocus = true;
+  };
+  canvas.addEventListener('click', () => closePopovers(false));
   root.querySelectorAll<HTMLButtonElement>('[data-open-panel]').forEach(button => {
     const panel = root.querySelector<HTMLDialogElement>(`#${button.dataset.openPanel}`)!;
     if (!panel.classList.contains('popover')) {
-      button.addEventListener('click', () => panel.showModal());
+      button.addEventListener('click', () => { closePopovers(false); panel.showModal(); });
       return;
     }
     // A128: popover panels are non-modal so the scene stays visible and
@@ -993,13 +1085,14 @@ export function mountSimulator(root: HTMLElement): void {
     button.setAttribute('aria-expanded', 'false');
     button.addEventListener('click', () => {
       if (panel.open) panel.close();
-      else { panel.show(); panel.querySelector<HTMLElement>('input, button:not([data-close-panel])')?.focus(); }
+      else { closePopovers(false, panel); panel.show(); panel.querySelector<HTMLElement>('input, button:not([data-close-panel])')?.focus(); }
       button.setAttribute('aria-expanded', String(panel.open));
     });
     // However it closes (Close, Escape, the opener), focus left inside the
     // panel goes back to the opener: non-modal dialogs do not restore it.
     panel.addEventListener('close', () => {
       button.setAttribute('aria-expanded', 'false');
+      if (!restorePopoverFocus) return;
       const focused = document.activeElement;
       if (!focused || focused === document.body || panel.contains(focused)) button.focus();
     });
@@ -1023,8 +1116,16 @@ export function mountSimulator(root: HTMLElement): void {
   // keys rest, so passing over a scene does not reload it.
   const loadScene = (): void => {
     if (!controls.scene.value) return;
+    const lessonIndex = Number(controls.scene.value);
     const accepted = runtime.ccall?.('solar_web_lesson', 'number', ['number', 'number', 'number', 'number'],
-      [Number(controls.scene.value), 1, 0, 15]);
+      [lessonIndex, 1, 0, 15]);
+    if (accepted && addressed()) {
+      const slug = lessonOptions[lessonIndex]?.[0];
+      const url = new URL(location.href);
+      if (slug && slug !== 'core' && sceneNames.includes(slug as LessonName)) url.searchParams.set('scene', slug);
+      else url.searchParams.delete('scene');
+      if (url.href !== location.href) history.replaceState(history.state, '', url);
+    }
     // The note fades after a few seconds instead of lingering over the view.
     window.clearTimeout(sceneStatusTimer);
     sceneStatusTimer = window.setTimeout(() => { sceneStatus.textContent = ''; }, 6000);
@@ -1150,6 +1251,8 @@ export function mountSimulator(root: HTMLElement): void {
   root.querySelector('[data-demo]')!.addEventListener('click',()=>{
     ++experimentAction;
     runtime.ccall?.('solar_web_demo',null,[],[]);
+    const url = new URL(location.href);
+    if (url.searchParams.has('scene')) { url.searchParams.delete('scene'); history.replaceState(history.state, '', url); }
     experimentStatus.textContent='Main scene restored.';
   });
 
@@ -1160,11 +1263,15 @@ export function mountSimulator(root: HTMLElement): void {
   // A120: "/" opens body search from the view; Backspace on the view goes
   // back to the previously viewed body (browser history, below). Registered
   // before routeKeyboard, which stops Backspace from reaching GLFW.
+  const keysPanel = root.querySelector<HTMLDialogElement>('#keys-panel')!;
   window.addEventListener('keydown', event => {
+    const otherModalOpen = Boolean(root.querySelector('dialog[open]:not(.popover):not(#keys-panel)'));
+    if (toggleHelpPanel(keysPanel, event, otherModalOpen, () => closePopovers(false), document.activeElement)) return;
     if (document.activeElement !== canvas) return;
     if (event.key === '/') {
       event.preventDefault();
       event.stopImmediatePropagation();
+      closePopovers(false);
       root.querySelector<HTMLDialogElement>('#find-panel')!.showModal();
       controls.search.focus();
     } else if (event.key === 'Backspace' && (history.state?.solarDepth ?? 0) > 0) {

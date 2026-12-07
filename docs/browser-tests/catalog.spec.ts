@@ -82,3 +82,13 @@ test('on a phone every catalog table fits without sideways scrolling (SPEC A140)
   // Group stays: it is the moon's family (Galilean, Norse, Inuit...).
   await expect(page.locator('[data-moon-section] th', { hasText: 'Group' }).first()).toBeVisible();
 });
+
+test('orbital-density map renders mapped records and AU ring labels without errors', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(`${base}catalog/small-bodies/`);
+  await page.getByText('Explore the orbital-density map', { exact: true }).click();
+  await expect(page.locator('[data-density]')).toBeVisible();
+  await expect(page.locator('[data-map-status]')).toContainText('mapped records', { timeout: 30000 });
+  expect(errors).toEqual([]);
+});

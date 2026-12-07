@@ -186,6 +186,13 @@ unsigned render_frustum_outcode(const RenderFrustum *frustum, Vec3d point);
  * at most one endpoint is inside, which holds for a body's own trail. */
 bool render_clip_segment_outside_sphere(Vec3d *a, Vec3d *b, Vec3d center, double radius);
 
+/* Trim a segment a->b to the part(s) outside a sphere, even when both
+ * endpoints lie outside it and the chord pierces through. Writes 0, 1 or 2
+ * outside sub-segments with parameter bounds t0, t1 in [0, 1]; returns the
+ * number of outside segments. Used only when own_fade is active. */
+int render_clip_chord_outside_sphere(Vec3d a, Vec3d b, Vec3d center, double radius,
+    Vec3d out_a[2], Vec3d out_b[2], double t0[2], double t1[2]);
+
 /* Opacity factor for a point of a body's own trail or orbit guide seen from
  * `camera`: 0 where the point lies in front of the body's drawn disc, rising
  * smoothly to 1 at 1.6 disc radii (angular). The path really does pass in
@@ -306,6 +313,10 @@ size_t render_trail_first_point(size_t point_count, double interval_s, double pe
  * orbit guide. False when the period is unknown. */
 bool render_trail_too_coarse(double interval_s, double period_s);
 double render_clear_above(const double (*rects)[4], int count, double x0, double x1, double bottom);
+/* Lift a bottom-aligned box [x0, x1] x [bottom - height, bottom] above any
+ * panel in `rects` it crosses and overlaps, keeping `gap` pixels clear. */
+double render_clear_box_above(const double (*rects)[4], int count, double x0, double x1,
+    double height, double gap, double bottom);
 
 /* Resolution governor (SPEC A116). The browser draws at up to 2 backing
  * pixels per CSS pixel; a phone GPU that cannot fill that many pixels would
@@ -474,6 +485,9 @@ void render_blackbody_rgb(double kelvin, float rgb[3]);
 /* The view from Earth (A149): a moon of the target is labelled however small
  * its disc, once it is `parent_separation_pixels` clear of the planet. */
 bool render_sky_moon_wants_label(bool known_radius, double parent_separation_pixels);
+/* Real scale: moons with a known radius that stand clear of their parent
+ * are labelled even as points of light, consistent with From Earth. */
+bool render_real_moon_wants_label(bool known_radius, double parent_separation_pixels);
 /* Illustrative spreading of a compact moon system (A155): the factor a moon's
  * true distance is multiplied by, past its enlarged parent's clearance. Mars
  * (Phobos and Deimos within seven Mars radii) gets 40, so the pair reads as
@@ -493,6 +507,25 @@ typedef struct RenderLabelBox {
 } RenderLabelBox;
 /* Sets `visible`; a rejected label's priority is overwritten with INT_MIN. */
 void render_declutter_labels(RenderLabelBox *boxes, size_t count);
+
+typedef struct RenderLabelDisc {
+    float x, y, radius;
+} RenderLabelDisc;
+
+typedef struct RenderLabelObstacles {
+    const double (*rects)[4];
+    int rect_count;
+    const RenderLabelDisc *discs;
+    size_t disc_count;
+    float disc_margin;
+} RenderLabelObstacles;
+
+bool render_rect_overlaps_circle(float x, float y, float width, float height, float cx, float cy, float radius);
+/* Priority-ordered declutter that also rejects or flips labels clear of fixed
+ * screen obstacles (HUD, panels, scale bar) and other bodies' discs (except
+ * `owner_disc[i]`, or -1 for none). `candidates` may be NULL. */
+void render_declutter_labels_with_obstacles(RenderLabelBox *boxes, const RenderLabelBox (*candidates)[4],
+    const int *candidate_counts, const int *owner_disc, size_t count, const RenderLabelObstacles *obstacles);
 
 /* Julian date of the J2000.0 epoch (2000 January 1, 12:00 TDB). */
 #define RENDER_J2000_JD 2451545.0

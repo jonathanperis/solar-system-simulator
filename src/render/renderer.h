@@ -53,7 +53,7 @@ typedef struct RenderResources {
     Material material;
     Texture2D textures[RENDER_TEXTURE_COUNT];
     bool texture_loaded[RENDER_TEXTURE_COUNT];
-    Texture2D white, glow;
+    Texture2D white, glow, dot;
     Font label_font;
     bool label_font_ready;
     bool ready;

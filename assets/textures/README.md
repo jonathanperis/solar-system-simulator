@@ -24,9 +24,10 @@ credit line: *Moon maps: USGS Astrogeology Science Center, NASA/JPL, ESA/DLR.*
 ## Files and processing
 
 Downloaded 2026-10-07 from the source page above, then re-encoded with Pillow
-(Lanczos resampling, baseline JPEG, metadata stripped) to keep the browser
-download near 2.9 MB in total. Every image is a power of two so WebGL 1 can
-build mipmaps.
+(Lanczos resampling, baseline JPEG, metadata stripped) so the 14 Solar System
+Scope maps (browser wave 1) total about 2.97 MB; together with the 14 USGS
+moon maps and 3 relief maps (wave 2), all 31 textures total about 6.80 MB. Every
+image is a power of two so WebGL 1 can build mipmaps.
 
 | File | Source file | Size | Notes |
 | --- | --- | --- | --- |

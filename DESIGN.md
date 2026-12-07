@@ -31,18 +31,25 @@ sentence about accuracy. Numbers carry units.
 - The canvas fills the viewport under a thin top bar: wordmark (links home),
   Learn, Catalog, About, Source.
 - A sky clock leads the top-left of the canvas: the scene date and time in
-  large mono numerals with an amber note of the days since 2026-06-09; in a
-  lesson, the elapsed time with the note "since the lesson started". Below it,
-  the scene and the running state.
-- One bottom dock, left to right: play/pause, restart, speed (1 h, 1 d, 5 d,
-  10 d, 15 d per second), scene picker (Solar system, Jupiter, Saturn, Uranus,
-  Neptune, Pluto, Didymos, Patroclus), then Find (body search), View, Keys and
-  Data.
-- Selecting a body opens a compact inspector on the right (bottom sheet on
-  phones): name, parent, distance, speed, period, mass, radius, data quality,
-  and two actions (Frame system, Frame body).
-- View settings (scale, trails, vectors, grid, labels) and keyboard help are
-  small popovers from the dock. Lessons add a one-line strip over the canvas.
+  large mono numerals with an amber note of the days since 2026-06-09 (and the
+  run destination while playing to a target) plus, in dated scenes, Today and
+  Date controls; in a lesson, the elapsed time with the note "since the lesson
+  started". Below it, the scene and the running state.
+- One bottom dock, left to right: play/pause, restart, speed slider (1 h, 1 d,
+  5 d, 10 d, 15 d per second; 1–50 s/s in collision), scene picker (Solar
+  system, Jupiter, Saturn, Uranus, Neptune, Pluto, Didymos, Patroclus), Tour,
+  then Find (body search), View, Keys and Data.
+- Selecting a body updates the compact inspector on the right (stacked below
+  the canvas on portrait phones, or in a scrolling right column alongside the
+  dock on short landscape phones): name, parent, distance, speed, period, mass,
+  radius, data quality, From Earth (distance and light time), and three actions
+  (Frame system, Frame body, Whole scene).
+- Find, Keys and Data open as modal sheets; View and Date open as non-modal
+  popovers so the scene stays visible and usable while settings change (bottom
+  sheets on phones). View holds Scale (Illustrative / Real), Trails around
+  (Parent / Sun), Show switches (Orbits, Asteroids, Constellations, Labels,
+  Grid, Vectors) and Camera controls (Rotate, Follow, zoom −/+, From Earth).
+  Lessons add a one-line strip over the canvas.
 - Under 150 words of visible copy. Loading, errors and status changes are
   always visible and announced.
 
@@ -57,7 +64,7 @@ opaque, not translucent.
 - Data goes in tables with units in the header. Sources are footnote-style
   links next to the claim they support.
 - In-page index at the top of long pages (About). No sidebars.
-- Every body name links to the simulator at that body (`/?body=slug`).
+- Every catalog row links to the simulator at that body (`?body=slug` under `/solar-system-simulator/`).
 
 ## Palette and type
 
@@ -73,7 +80,7 @@ opaque, not translucent.
 ## Interaction
 
 - Keyboard first: every dock control is reachable by Tab; canvas shortcuts
-  (Space, N, R, F, B, V, [ ]) work when the canvas has focus; `?` opens help.
+  (`Space`, `N`, `R`, `P`, `V`, `F`, `B`, `A`, `G`, `H`, `C`, `1`–`0`, `O`, `T`, `X`, `Q`, `S`, `W`, `Y`, `E`, `M`, `[ ]`, `/`, arrows, `Esc`, `Backspace`) work when the canvas has focus; `?` toggles Keys.
 - Visible focus rings in amber. Minimum target 24 px (44 px on touch).
 - `prefers-reduced-motion` stops camera auto-rotation and UI transitions.
 - Popovers and sheets close with Escape and return focus to their opener.
@@ -84,5 +91,5 @@ opaque, not translucent.
   computes physics.
 - Old URLs keep working through Astro redirect pages that preserve
   `?body=` and fragments.
-- Static Astro output at `/`, CSP without inline
+- Static Astro output under `/solar-system-simulator/` (Astro `base: '/solar-system-simulator/'`), CSP without inline
   code, base-path-safe links.

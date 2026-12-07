@@ -1,7 +1,8 @@
 #include "lab_config.h"
-#include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 bool lab_ticks_for(double seconds, double step, uint64_t *ticks)
@@ -32,25 +33,83 @@ bool lab_configuration_valid(const LabConfiguration *config)
     return true;
 }
 
+typedef struct LabToken { const char *text; size_t length; } LabToken;
+
+static bool token_equals(LabToken token, const char *literal)
+{
+    return strlen(literal) == token.length && memcmp(token.text, literal, token.length) == 0;
+}
+
+/* Numbers are plain finite decimals: optional sign, digits, optional fraction
+ * and exponent. Restricting the alphabet before strtod rejects leading
+ * whitespace, hex floats, "inf", and "nan"; checking end rejects trailing junk. */
+static bool parse_decimal(LabToken token, double *value)
+{
+    char buffer[64];
+    if (token.length == 0 || token.length >= sizeof(buffer)) return false;
+    memcpy(buffer, token.text, token.length);
+    buffer[token.length] = '\0';
+    if (strspn(buffer, "0123456789+-.eE") != token.length) return false;
+    char *end;
+    errno = 0;
+    *value = strtod(buffer, &end);
+    return errno == 0 && end == buffer + token.length && isfinite(*value);
+}
+
 bool lab_configuration_parse(const char *text, LabConfiguration *config)
 {
-    if (strlen(text) >= SOLAR_LAB_CONFIG_BYTES) return false;
-    LabConfiguration candidate = {.lesson = LESSON_CATALOG};
-    char scene[32], method[2][16], collision[2][16]; int consumed = 0;
-    if (sscanf(text, "SOLAR_LAB_V1 %31s %lf %15s %lf %15s %15s %lf %15s %lf %lf %n", scene,
-        &candidate.velocity_factor, method[0], &candidate.step_seconds[0], collision[0],
-        method[1], &candidate.step_seconds[1], collision[1], &candidate.sample_seconds,
-        &candidate.duration_seconds, &consumed) != 10 || !consumed) return false;
-    while (isspace((unsigned char)text[consumed])) ++consumed;
-    if (text[consumed]) return false;
-    for (int i = 0; i < LESSON_COUNT; ++i) if (!strcmp(scene, lesson_name((LessonPreset)i))) candidate.lesson = (LessonPreset)i;
-    for (size_t side = 0; side < 2; ++side) {
-        if (strcmp(method[side], "verlet") && strcmp(method[side], "euler")) return false;
-        candidate.integrator[side] = !strcmp(method[side], "euler") ? PHYSICS_EULER : PHYSICS_VERLET;
-        candidate.collision[side] = (CollisionMode)-1;
-        for (int mode = COLLISION_NONE; mode <= COLLISION_MERGE; ++mode)
-            if (!strcmp(collision[side], collision_mode_name((CollisionMode)mode))) candidate.collision[side] = (CollisionMode)mode;
+    if (!text || strlen(text) >= SOLAR_LAB_CONFIG_BYTES) return false;
+    static const char header[] = "SOLAR_LAB_V1 ";
+    const size_t header_length = sizeof(header) - 1;
+    if (strncmp(text, header, header_length) != 0) return false;
+    text += header_length;
+
+    LabToken tokens[10];
+    for (size_t i = 0; i < 10; ++i) {
+        size_t length = 0;
+        while (text[length] && text[length] != ' ' && text[length] != '\n') {
+            unsigned char c = (unsigned char)text[length];
+            if (c < 0x20 || c == 0x7f) return false;
+            ++length;
+        }
+        if (length == 0) return false;
+        tokens[i] = (LabToken){text, length};
+        char terminator = text[length];
+        if (i < 9) {
+            if (terminator != ' ') return false;
+            text += length + 1;
+        } else {
+            if (terminator == '\n') ++length;
+            if (text[length] != '\0') return false;
+        }
     }
+
+    LabConfiguration candidate = {.lesson = LESSON_CATALOG};
+    for (int i = 0; i < LESSON_COUNT; ++i) {
+        if (token_equals(tokens[0], lesson_name((LessonPreset)i))) {
+            candidate.lesson = (LessonPreset)i;
+            break;
+        }
+    }
+    if (candidate.lesson == LESSON_CATALOG || !parse_decimal(tokens[1], &candidate.velocity_factor)) return false;
+    for (size_t side = 0; side < 2; ++side) {
+        size_t base = 2 + side * 3;
+        if (token_equals(tokens[base], "verlet")) candidate.integrator[side] = PHYSICS_VERLET;
+        else if (token_equals(tokens[base], "euler")) candidate.integrator[side] = PHYSICS_EULER;
+        else return false;
+        if (!parse_decimal(tokens[base + 1], &candidate.step_seconds[side])) return false;
+        bool matched_collision = false;
+        for (int mode = COLLISION_NONE; mode <= COLLISION_MERGE; ++mode) {
+            if (token_equals(tokens[base + 2], collision_mode_name((CollisionMode)mode))) {
+                candidate.collision[side] = (CollisionMode)mode;
+                matched_collision = true;
+                break;
+            }
+        }
+        if (!matched_collision) return false;
+    }
+    if (!parse_decimal(tokens[8], &candidate.sample_seconds) ||
+        !parse_decimal(tokens[9], &candidate.duration_seconds)) return false;
     if (!lab_configuration_valid(&candidate)) return false;
     *config = candidate;
     return true;

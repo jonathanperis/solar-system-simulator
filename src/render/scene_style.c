@@ -152,6 +152,8 @@ RenderAtmosphere render_atmosphere_for_body(BodyId id)
         /* Titan: a 1.5-bar nitrogen atmosphere under thick orange haze, the
          * only moon whose limb glows. */
         case BODY_ID_TITAN: return (RenderAtmosphere){1.00f, 0.72f, 0.38f, 0.55f};
+        /* Pluto: tenuous nitrogen atmosphere and blue photochemical haze. */
+        case BODY_ID_PLUTO: return (RenderAtmosphere){0.45f, 0.68f, 1.00f, 0.14f};
         default: return (RenderAtmosphere){0, 0, 0, 0};
     }
 }
@@ -402,6 +404,78 @@ bool render_clip_segment_outside_sphere(Vec3d *a, Vec3d *b, Vec3d center, double
     return true;
 }
 
+int render_clip_chord_outside_sphere(Vec3d a, Vec3d b, Vec3d center, double radius,
+    Vec3d out_a[2], Vec3d out_b[2], double t0[2], double t1[2])
+{
+    if (!(radius > 0.0)) {
+        out_a[0] = a; out_b[0] = b; t0[0] = 0.0; t1[0] = 1.0;
+        return 1;
+    }
+    double r2 = radius * radius;
+    double fa = distance_squared(a, center) - r2;
+    double fb = distance_squared(b, center) - r2;
+    if (fa < 0.0 && fb < 0.0) return 0;
+
+    Vec3d d = vec3d_sub(b, a);
+    double qa = vec3d_dot(d, d);
+    if (!(qa > 0.0)) {
+        out_a[0] = a; out_b[0] = b; t0[0] = 0.0; t1[0] = 1.0;
+        return 1;
+    }
+    Vec3d f = vec3d_sub(a, center);
+    double qb = 2.0 * vec3d_dot(f, d);
+    if (fa >= 0.0 && fb >= 0.0) {
+        /* Both outside: the chord only enters the sphere when the closest
+         * point on the line lies strictly between a and b inside r. */
+        double s_mid = -qb / (2.0 * qa);
+        if (s_mid <= 0.0 || s_mid >= 1.0) {
+            out_a[0] = a; out_b[0] = b; t0[0] = 0.0; t1[0] = 1.0;
+            return 1;
+        }
+        double disc = qb * qb - 4.0 * qa * fa;
+        if (!(disc > 0.0)) {
+            out_a[0] = a; out_b[0] = b; t0[0] = 0.0; t1[0] = 1.0;
+            return 1;
+        }
+        double root = sqrt(disc);
+        double s1 = (-qb - root) / (2.0 * qa);
+        double s2 = (-qb + root) / (2.0 * qa);
+        s1 = s1 < 0.0 ? 0.0 : s1 > 1.0 ? 1.0 : s1;
+        s2 = s2 < 0.0 ? 0.0 : s2 > 1.0 ? 1.0 : s2;
+        int n = 0;
+        if (s1 > 0.0) {
+            out_a[n] = a;
+            out_b[n] = vec3d_add(a, vec3d_scale(d, s1));
+            t0[n] = 0.0; t1[n] = s1;
+            ++n;
+        }
+        if (s2 < 1.0) {
+            out_a[n] = vec3d_add(a, vec3d_scale(d, s2));
+            out_b[n] = b;
+            t0[n] = s2; t1[n] = 1.0;
+            ++n;
+        }
+        return n;
+    }
+
+    double disc = qb * qb - 4.0 * qa * fa;
+    double root = disc >= 0.0 ? sqrt(disc) : 0.0;
+    if (fa < 0.0) {
+        double s = (-qb + root) / (2.0 * qa);
+        s = s < 0.0 ? 0.0 : s > 1.0 ? 1.0 : s;
+        out_a[0] = vec3d_add(a, vec3d_scale(d, s));
+        out_b[0] = b;
+        t0[0] = s; t1[0] = 1.0;
+    } else {
+        double s = (-qb - root) / (2.0 * qa);
+        s = s < 0.0 ? 0.0 : s > 1.0 ? 1.0 : s;
+        out_a[0] = a;
+        out_b[0] = vec3d_add(a, vec3d_scale(d, s));
+        t0[0] = 0.0; t1[0] = s;
+    }
+    return 1;
+}
+
 float render_own_disc_fade(Vec3d point, Vec3d camera, Vec3d center, double radius)
 {
     Vec3d to_center = vec3d_sub(center, camera), to_point = vec3d_sub(point, camera);
@@ -441,6 +515,11 @@ bool render_sky_moon_wants_label(bool known_radius, double parent_separation_pix
     return known_radius && parent_separation_pixels >= RENDER_LABEL_MIN_SEPARATION_PIXELS;
 }
 
+bool render_real_moon_wants_label(bool known_radius, double parent_separation_pixels)
+{
+    return render_sky_moon_wants_label(known_radius, parent_separation_pixels);
+}
+
 bool render_body_wants_label(BodyKind kind, bool selected, bool known_radius, double radius_pixels,
     double parent_separation_pixels)
 {
@@ -455,11 +534,40 @@ static bool boxes_overlap(const RenderLabelBox *a, const RenderLabelBox *b)
         a->y < b->y + b->height + margin && b->y < a->y + a->height + margin;
 }
 
-void render_declutter_labels(RenderLabelBox *boxes, size_t count)
+bool render_rect_overlaps_circle(float x, float y, float width, float height, float cx, float cy, float radius)
 {
-    /* Greedy placement: visit labels from most to least important (ties in
-     * their original order) and keep each one that overlaps nothing kept so
-     * far. n is at most the scene size, so the O(n^2) passes are cheap. */
+    float nx = cx < x ? x : cx > x + width ? x + width : cx;
+    float ny = cy < y ? y : cy > y + height ? y + height : cy;
+    float dx = cx - nx, dy = cy - ny;
+    return dx * dx + dy * dy < radius * radius;
+}
+
+static bool box_hits_obstacles(const RenderLabelBox *box, int owner, const RenderLabelObstacles *obstacles)
+{
+    if (!obstacles) return false;
+    for (int r = 0; r < obstacles->rect_count; ++r) {
+        const double *rect = obstacles->rects[r];
+        if (box->x < rect[0] + rect[2] && rect[0] < box->x + box->width &&
+            box->y < rect[1] + rect[3] && rect[1] < box->y + box->height)
+            return true;
+    }
+    for (size_t d = 0; d < obstacles->disc_count; ++d) {
+        if ((int)d == owner) continue;
+        const RenderLabelDisc *disc = &obstacles->discs[d];
+        if (disc->radius <= 0.0f) continue;
+        if (render_rect_overlaps_circle(box->x, box->y, box->width, box->height,
+                disc->x, disc->y, disc->radius + obstacles->disc_margin))
+            return true;
+    }
+    return false;
+}
+
+void render_declutter_labels_with_obstacles(RenderLabelBox *boxes, const RenderLabelBox (*candidates)[4],
+    const int *candidate_counts, const int *owner_disc, size_t count, const RenderLabelObstacles *obstacles)
+{
+    /* Greedy placement in priority order: test up to 4 candidate offsets for
+     * each label so one blocked by a HUD panel or another body's disc flips
+     * to a free side before being dropped. */
     for (size_t i = 0; i < count; ++i) boxes[i].visible = false;
     for (size_t placed = 0; placed < count; ++placed) {
         size_t best = count;
@@ -468,11 +576,30 @@ void render_declutter_labels(RenderLabelBox *boxes, size_t count)
             if (best == count || boxes[i].priority > boxes[best].priority) best = i;
         }
         if (best == count) break;
-        bool clear = true;
-        for (size_t j = 0; j < count && clear; ++j) if (boxes[j].visible && boxes_overlap(&boxes[best], &boxes[j])) clear = false;
-        if (clear) boxes[best].visible = true;
-        else boxes[best].priority = INT_MIN; /* rejected: never revisit */
+        int owner = owner_disc ? owner_disc[best] : -1;
+        int n_cand = candidates && candidate_counts && candidate_counts[best] > 0 ? candidate_counts[best] : 1;
+        if (n_cand > 4) n_cand = 4;
+        bool placed_ok = false;
+        for (int c = 0; c < n_cand && !placed_ok; ++c) {
+            RenderLabelBox trial = candidates && candidate_counts ? candidates[best][c] : boxes[best];
+            trial.priority = boxes[best].priority;
+            if (box_hits_obstacles(&trial, owner, obstacles)) continue;
+            bool clear = true;
+            for (size_t j = 0; j < count && clear; ++j)
+                if (boxes[j].visible && boxes_overlap(&trial, &boxes[j])) clear = false;
+            if (clear) {
+                boxes[best] = trial;
+                boxes[best].visible = true;
+                placed_ok = true;
+            }
+        }
+        if (!placed_ok) boxes[best].priority = INT_MIN;
     }
+}
+
+void render_declutter_labels(RenderLabelBox *boxes, size_t count)
+{
+    render_declutter_labels_with_obstacles(boxes, NULL, NULL, NULL, count, NULL);
 }
 
 double render_world_units_per_pixel(double distance, double fovy_degrees, double viewport_height)
@@ -994,6 +1121,25 @@ double render_clear_above(const double (*rects)[4], int count, double x0, double
             const double *r = rects[k];
             bool crosses = r[0] < x1 && r[0] + r[2] > x0;
             if (crosses && r[1] < limit && r[1] + r[3] >= limit) { limit = r[1]; moved = true; }
+        }
+        if (!moved) break;
+    }
+    return limit;
+}
+
+double render_clear_box_above(const double (*rects)[4], int count, double x0, double x1,
+    double height, double gap, double bottom)
+{
+    double limit = bottom;
+    for (int pass = 0; pass <= count; ++pass) {
+        bool moved = false;
+        for (int k = 0; k < count; ++k) {
+            const double *r = rects[k];
+            bool crosses = r[0] < x1 && r[0] + r[2] > x0;
+            if (crosses && r[1] < limit && r[1] + r[3] > limit - height) {
+                limit = r[1] - gap;
+                moved = true;
+            }
         }
         if (!moved) break;
     }

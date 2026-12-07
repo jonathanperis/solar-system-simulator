@@ -164,8 +164,8 @@ size_t comparison_advance(ComparisonRun *run, size_t max_steps)
 
 size_t comparison_point_count(const ComparisonRun *run)
 {
-    if (!run->configured) return 0;
-    return run->stored_count + (run->points[run->stored_count-1].time_seconds < run->latest.time_seconds ? 1 : 0);
+    if (!run->configured || run->stored_count == 0) return 0;
+    return run->stored_count + (run->points[run->stored_count - 1].time_seconds < run->latest.time_seconds ? 1 : 0);
 }
 
 const ComparisonPoint *comparison_point_at(const ComparisonRun *run, size_t index)

@@ -92,22 +92,10 @@ static const char fragment_shader[] = SHADER_HEADER_FS
     "    vec4 surface = TEX(texture0, fragTexCoord) * colDiffuse;\n"
     "    vec3 n = normalize(fragNormal);\n"
     "    vec3 v = normalize(viewPos - fragPosition);\n"
-    /* Atmospheric halo (additive shell 3.5% above the surface). mu is the
-     * cosine between the shell normal and the eye. At the shell's own edge
-     * (mu = 0) there is no air left, so the glow is zero; the planet's limb
-     * sits at mu = sqrt(1 - (1/1.035)^2) ~ 0.26, where sight lines graze the
-     * thickest air, so the glow peaks there and fades across the disc. */
-    "    if (mode > 4.5) {\n"
-    "        float mu = max(dot(n, v), 0.0);\n"
-    "        float graze = smoothstep(0.0, 0.26, mu) * (1.0 - smoothstep(0.24, 0.75, mu));\n"
-    "        float day = smoothstep(-0.12, 0.45, dot(n, lightDir));\n"
-    "        FRAG_COLOR = vec4(atmosphere.rgb * atmosphere.a * graze * day * 1.6, 1.0);\n"
-    "        return;\n"
-    "    }\n"
     /* Sky backdrop (the real sky, A117): a contrast curve with a black point
      * just above the JPEG grain between stars, then a square, so the noise
      * goes black while stars and the Milky Way's band keep their light. */
-    "    if (mode > 3.5) { vec3 sky = max(surface.rgb - 0.035, 0.0); FRAG_COLOR = vec4(min(sky * sky * 2.2 + sky * 0.55, vec3(1.0)), 1.0); return; }\n"
+    "    if (mode > 3.5 && mode < 4.5) { vec3 sky = max(surface.rgb - 0.035, 0.0); FRAG_COLOR = vec4(min(sky * sky * 2.2 + sky * 0.55, vec3(1.0)), 1.0); return; }\n"
     /* Star: emissive. Limb darkening follows the linear law
      * I(mu) / I(1) = 1 - u (1 - mu), mu the cosine between the surface normal
      * and the sight line: near the limb we see only the cooler, higher
@@ -125,6 +113,37 @@ static const char fragment_shader[] = SHADER_HEADER_FS
      * shoulder as lit bodies toward a pale yellow-white. */
     "        sun = mix(sun, 1.0 - 0.04 / max(sun - 0.6, vec3(0.2)), step(0.8, sun));\n"
     "        FRAG_COLOR = vec4(toDisplay(sun), 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    /* Eclipses (SPEC A111): a moon's shadow on its planet, the planet's on
+     * its moons. Computed before halo/clouds/lit surfaces so atmospheric rims
+     * and clouds also dim in umbra and penumbra. */
+    "    float sunlight = 1.0;\n"
+    "    for (int k = 0; k < 4; ++k) {\n"
+    "        if (float(k) >= occluderCount) break;\n"
+    "        vec3 d = occluders[k].xyz - fragPosition;\n"
+    "        float along = dot(d, lightDir);\n"
+    "        if (along > 0.0) {\n"
+    "            float theta = sqrt(max(dot(d, d) - along * along, 0.0)) / along;\n"
+    "            float rho = occluders[k].w / along;\n"
+    "            float inner = abs(rho - sunRadius);\n"
+    "            float s = clamp((theta - inner) / max(rho + sunRadius - inner, 1e-12), 0.0, 1.0);\n"
+    "            float area = min(rho * rho / max(sunRadius * sunRadius, 1e-24), 1.0);\n"
+    "            sunlight *= 1.0 - (1.0 - s * s * (3.0 - 2.0 * s)) * area;\n"
+    "        }\n"
+    "    }\n"
+    /* Atmospheric halo (additive shell 3.5% above the surface). mu is the
+     * cosine between the shell normal and the eye: 0 at the shell edge, ~0.26
+     * at the planet's limb. Hugging the outer limb smoothly in linear light
+     * avoids detached ring halos and coastal blowouts. */
+    "    if (mode > 4.5) {\n"
+    "        float mu = max(dot(n, v), 0.0);\n"
+    "        float outer = smoothstep(0.0, 0.26, mu);\n"
+    "        float graze = outer * outer * (1.0 - smoothstep(0.24, 0.42, mu));\n"
+    "        float day = smoothstep(-0.12, 0.45, dot(n, lightDir));\n"
+    "        vec3 halo = toLinear(atmosphere.rgb) * atmosphere.a * graze * day * sunlight * 0.75;\n"
+    "        halo = mix(halo, 1.0 - 0.04 / max(halo - 0.6, vec3(0.2)), step(0.8, halo));\n"
+    "        FRAG_COLOR = vec4(toDisplay(halo), 1.0);\n"
     "        return;\n"
     "    }\n";
 
@@ -184,7 +203,13 @@ static const char fragment_shader_lit[] =
     /* Fade at grazing angles: the shell sits 1.2% above the ground, and seen
      * edge-on at the limb it would otherwise draw a thin grey outline. */
     "        float edge = smoothstep(0.0, 0.3, dot(n, v));\n"
-    "        FRAG_COLOR = vec4(toDisplay(vec3(0.004 + lit)), surface.r * (0.12 + 0.78 * smoothstep(-0.1, 0.3, ndl)) * edge);\n"
+    "        vec3 cloudColor = vec3(0.004 + lit * sunlight);\n"
+    "        float dusk = ndl / 0.12;\n"
+    "        cloudColor *= mix(vec3(1.0), vec3(1.45, 0.82, 0.55), exp(-dusk * dusk) * min(atmosphere.a * 1.2, 0.8));\n"
+    "        float muView = max(dot(n, v), 0.0);\n"
+    "        cloudColor *= mix(1.0, 0.35 + 0.65 * sqrt(muView), min(atmosphere.a * 1.6, 0.75));\n"
+    "        cloudColor = mix(cloudColor, 1.0 - 0.04 / max(cloudColor - 0.6, vec3(0.2)), step(0.8, cloudColor));\n"
+    "        FRAG_COLOR = vec4(toDisplay(cloudColor), surface.r * (0.12 + 0.78 * smoothstep(-0.1, 0.3, ndl)) * edge);\n"
     "        return;\n"
     "    }\n"
     /* The rings' shadow on Saturn: follow the ray toward the Sun to the ring
@@ -206,16 +231,19 @@ static const char fragment_shader_lit[] =
      * h tan(z) along the ground toward the Sun (z the Sun's zenith angle,
      * capped near the terminator), and read the cloud map's opacity there.
      * The offset becomes a texture shift through the local east and north
-     * directions (u grows eastward over 2 pi R cos(latitude), v southward
-     * over pi R). The branch is on a uniform, so the lookup stays valid. */
+     * directions (u grows eastward over 2 pi cos(latitude), v southward over
+     * pi). The branch is on a uniform, so the lookup stays valid. */
+    "    float cloud = 0.0;\n"
     "    if (cloudShadow > 0.5) {\n"
+    "        cloud = TEX(texture2, fragTexCoord).r;\n"
     "        vec3 east = cross(ringNormal, n);\n"
     "        float cosLat = max(length(east), 0.02);\n"
     "        east /= cosLat;\n"
     "        vec3 north = cross(n, east);\n"
-    "        vec3 drift = 0.012 * bodyRadius * (lightDir - n * ndl) / max(ndl, 0.15);\n"
-    "        vec2 shift = vec2(dot(drift, east) / (6.2831853 * bodyRadius * cosLat), -dot(drift, north) / (3.1415927 * bodyRadius));\n"
-    "        lit *= 1.0 - 0.6 * TEX(texture2, fragTexCoord + shift).r;\n"
+    "        vec3 drift = 0.012 * (lightDir - n * ndl) / max(ndl, 0.15);\n"
+    "        vec2 shift = vec2(dot(drift, east) / (6.2831853 * cosLat), -dot(drift, north) / 3.1415927);\n"
+    "        vec2 cloudUv = vec2(fragTexCoord.x + shift.x, clamp(fragTexCoord.y + shift.y, 0.001, 0.999));\n"
+    "        lit *= 1.0 - 0.6 * TEX(texture2, cloudUv).r;\n"
     "    }\n"
     /* Airless regolith (A160) scatters like the Lommel-Seeliger law,
      * 2 mu0 / (mu0 + mu) for Sun and eye cosines mu0 and mu, not Lambert's mu0:
@@ -229,25 +257,6 @@ static const char fragment_shader_lit[] =
 
 /* The third part of main(): shadows, light sources and display. */
 static const char fragment_shader_shadows[] =
-    /* Eclipses (SPEC A111): a moon's shadow on its planet, the planet's on
-     * its moons. From this point the Sun is a disc of angular radius
-     * sunRadius; each caster is a disc of angular radius R/t at angular
-     * distance miss/t from it (t along the Sun direction). The light lost is
-     * the overlap, as render_eclipse_fraction computes in C. */
-    "    float sunlight = 1.0;\n"
-    "    for (int k = 0; k < 4; ++k) {\n"
-    "        if (float(k) >= occluderCount) break;\n"
-    "        vec3 d = occluders[k].xyz - fragPosition;\n"
-    "        float along = dot(d, lightDir);\n"
-    "        if (along > 0.0) {\n"
-    "            float theta = sqrt(max(dot(d, d) - along * along, 0.0)) / along;\n"
-    "            float rho = occluders[k].w / along;\n"
-    "            float inner = abs(rho - sunRadius);\n"
-    "            float s = clamp((theta - inner) / max(rho + sunRadius - inner, 1e-12), 0.0, 1.0);\n"
-    "            float area = min(rho * rho / max(sunRadius * sunRadius, 1e-24), 1.0);\n"
-    "            sunlight *= 1.0 - (1.0 - s * s * (3.0 - 2.0 * s)) * area;\n"
-    "        }\n"
-    "    }\n"
     /* Direct sunlight, the ocean glint and the lit air of the rim all dim. */
     "    lit *= sunlight;\n"
     "    vec3 color = albedo * (0.004 + lit);\n"
@@ -268,17 +277,17 @@ static const char fragment_shader_shadows[] =
     "    float muView = max(dot(n, v), 0.0);\n"
     "    color *= mix(1.0, 0.35 + 0.65 * sqrt(muView), min(atmosphere.a * 1.6, 0.75));\n"
     "    if (nightLights > 0.5) {\n"
-    /* City lights fade in across the terminator. */
-    "        float night = 1.0 - smoothstep(-0.18, 0.06, ndl);\n"
-    "        color += toLinear(TEX(texture1, fragTexCoord).rgb) * night * 2.0;\n"
+    /* City lights fade in past twilight and dim beneath overcast clouds. */
+    "        float night = 1.0 - smoothstep(-0.22, -0.02, ndl);\n"
+    "        color += toLinear(TEX(texture1, fragTexCoord).rgb) * night * (1.0 - 0.85 * cloud) * 2.0;\n"
     /* Sun glint: a Blinn-Phong highlight (half vector between Sun and eye)
-     * masked to water, found where the day map is clearly bluer than it is
-     * red or green. Land and ice stay matte. */
+     * masked to clear water, found where the day map is clearly bluer than
+     * it is red or green. Land, ice and clouds stay matte. */
     "        float water = smoothstep(0.04, 0.16, surface.b - max(surface.r, surface.g));\n"
     "        vec3 h = normalize(lightDir + v);\n"
     "        float nh = max(dot(n, h), 0.0);\n"
-    /* A sharp core plus a faint wide sheen, like sunlight on a rippled sea. */
-    "        color += vec3(1.0, 0.93, 0.8) * (pow(nh, 300.0) * 1.2 + pow(nh, 24.0) * 0.05) * water * max(ndl, 0.0) * sunlight;\n"
+    /* A sharp core plus a subtle sheen on clear water. */
+    "        color += vec3(1.0, 0.93, 0.8) * (pow(nh, 380.0) * 1.2 + pow(nh, 64.0) * 0.015) * water * (1.0 - cloud) * max(ndl, 0.0) * sunlight;\n"
     "    }\n"
     /* Atmosphere rim: grazing sight lines cross more air (Fresnel-like
      * falloff), lit mostly on the day side. */
@@ -522,6 +531,31 @@ static Texture2D build_glow(void)
     return texture;
 }
 
+/* A soft circular 32x32 Gaussian dot so sub-pixel bodies and distant markers
+ * never render as square quads. */
+static Texture2D build_dot(void)
+{
+    const int size = 32;
+    Image image = GenImageColor(size, size, BLANK);
+    Color *pixels = image.data;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            double dx = (x + 0.5) / size * 2.0 - 1.0;
+            double dy = (y + 0.5) / size * 2.0 - 1.0;
+            double r2 = dx * dx + dy * dy;
+            double t = r2 <= 0.45 ? 0.0 : r2 >= 1.0 ? 1.0 : (r2 - 0.45) / 0.55;
+            double edge = 1.0 - t * t * (3.0 - 2.0 * t);
+            double alpha = exp(-1.6 * r2) * edge;
+            pixels[y * size + x] = (Color){255, 255, 255, (unsigned char)lround(alpha * 255.0)};
+        }
+    }
+    Texture2D texture = LoadTextureFromImage(image);
+    UnloadImage(image);
+    SetTextureFilter(texture, TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(texture, TEXTURE_WRAP_CLAMP);
+    return texture;
+}
+
 bool renderer_resources_init(RenderResources *resources)
 {
     *resources = (RenderResources){0};
@@ -575,6 +609,7 @@ bool renderer_resources_init(RenderResources *resources)
     resources->white = LoadTextureFromImage(white);
     UnloadImage(white);
     resources->glow = build_glow();
+    resources->dot = build_dot();
     /* Rasterize at 32 px once and draw scaled down with bilinear filtering,
      * which stays crisp at label sizes; raylib's built-in font is pixel art. */
     resources->label_font = LoadFontFromMemory(".ttf", label_font, label_font_size, 32, NULL, 95);
@@ -625,6 +660,7 @@ void renderer_resources_unload(RenderResources *resources)
     }
     if (resources->white.id) UnloadTexture(resources->white);
     if (resources->glow.id) UnloadTexture(resources->glow);
+    if (resources->dot.id) UnloadTexture(resources->dot);
     if (resources->label_font_ready) UnloadFont(resources->label_font);
     for (int k = 0; k < resources->belt_mesh_count; ++k) UnloadMesh(resources->belt_meshes[k]);
     if (resources->belt_shader.id) {
@@ -659,7 +695,14 @@ bool renderer_load_texture_memory(RenderResources *resources, RenderTextureSlot 
      * clamps so its inner and outer edges never bleed into each other. */
     GenTextureMipmaps(&texture);
     SetTextureFilter(texture, TEXTURE_FILTER_TRILINEAR);
-    SetTextureWrap(texture, slot == RENDER_TEXTURE_SATURN_RING ? TEXTURE_WRAP_CLAMP : TEXTURE_WRAP_REPEAT);
+    if (slot == RENDER_TEXTURE_SATURN_RING) {
+        SetTextureWrap(texture, TEXTURE_WRAP_CLAMP);
+    } else {
+        /* Repeat longitude (S) across the date line while clamping latitude (T)
+         * so opposite poles cannot bleed into each other through mipmapping. */
+        rlTextureParameters(texture.id, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_REPEAT);
+        rlTextureParameters(texture.id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+    }
     if (resources->texture_loaded[slot]) UnloadTexture(resources->textures[slot]);
     resources->textures[slot] = texture;
     resources->texture_loaded[slot] = true;

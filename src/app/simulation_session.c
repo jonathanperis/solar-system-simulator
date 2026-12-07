@@ -206,7 +206,7 @@ void simulation_session_run_until(SimulationSession *session, double target_seco
     }
     /* A run started mid-run keeps the speed the first one found. */
     if (session->run_return_speed < 0) session->run_return_speed = session->speed_preset;
-    simulation_session_set_speed(session, SOLAR_SPEED_PRESET_COUNT - 1);
+    session->speed_preset = SOLAR_SPEED_PRESET_COUNT - 1;
     session->run_until_seconds = target_seconds;
     session->paused = false;
 }
@@ -228,7 +228,11 @@ void simulation_session_advance_tick(SimulationSession *session, bool record_his
 
 void simulation_session_set_speed(SimulationSession *session, int preset)
 {
-    if (preset >= 0 && preset < SOLAR_SPEED_PRESET_COUNT) session->speed_preset = preset;
+    if (preset >= 0 && preset < SOLAR_SPEED_PRESET_COUNT) {
+        session->speed_preset = preset;
+        /* A manual speed change overrides any saved pre-run speed. */
+        session->run_return_speed = -1;
+    }
 }
 
 void simulation_session_select_body(SimulationSession *session, int index)

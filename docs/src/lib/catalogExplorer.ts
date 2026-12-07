@@ -1,11 +1,44 @@
-import { createProgressAnnouncer, experimentText, fetchPacked, integrityUnavailableMessage, physicalValues, type CatalogHit, type CatalogRecord, type Manifest } from './catalog';
-import { downloadText, errorMessage } from './browser';
+import { createProgressAnnouncer, experimentText, fetchPacked, integrityUnavailableMessage, physicalValues, type CatalogHit, type CatalogRecord, type Manifest } from './catalog.ts';
+import { downloadText, errorMessage } from './browser.ts';
 type Density = Record<string,number[][]>;
 type Kernel = {catalog_coordinate:(...v:number[])=>number; catalog_period_days:(q:number,e:number)=>number; _initialize?:()=>void};
 type SearchReply = {type:'search'; request:number; done:boolean; hits?:CatalogHit[]; total?:number; waiting?:boolean; error?:string;
   cancelled?:boolean; needsFullScan?:{bytes:number; files:number}; source?:string};
 type BuildReply = {type:'build'; buildId:number; state:'progress'|'done'|'cancelled'|'error'; files:number; totalFiles:number; bytes:number; totalBytes:number; error?:string};
 type RecordReply = {type:'record'; request:number; record?:CatalogRecord; error?:string};
+
+export interface RingLabel {
+  au: number;
+  label: string;
+  radius: number;
+  x: number;
+  y: number;
+  width: number;
+}
+
+/** Place logarithmic AU ring labels cleanly so inner rings (`1 AU`, `3 AU`) never overlap. */
+export function computeRingLabels(scale: number, measureWidth: (label: string) => number = label => label.length * 8.5): RingLabel[] {
+  const aus = [1, 3, 10, 30, 100, 1000];
+  const labels: RingLabel[] = [];
+  const labelHeight = 15;
+  const paddingX = 6;
+  const evenLanes = [294, 312, 276, 330, 258, 348];
+  const oddLanes = [312, 294, 330, 276, 348, 258];
+  aus.forEach((au, index) => {
+    const radius = Math.log10(1 + au) * 60 * scale;
+    if (radius > 260) return;
+    const label = `${au} AU`;
+    const width = measureWidth(label);
+    const x = 404 + radius;
+    const candidates = index % 2 === 0 ? evenLanes : oddLanes;
+    const y = candidates.find(candidateY => labels.every(placed =>
+      x + width + paddingX <= placed.x || placed.x + placed.width + paddingX <= x
+      || Math.abs(candidateY - placed.y) >= labelHeight
+    ));
+    if (y !== undefined) labels.push({ au, label, radius, x, y, width });
+  });
+  return labels;
+}
 
 export async function mountCatalog(root: HTMLElement): Promise<void> {
   const get = <T extends HTMLElement>(selector:string) => root.querySelector<T>(selector)!;
@@ -52,7 +85,9 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
       const radius = Math.log10(1+au)*60*scale;
       if (radius > 260) continue;
       context.beginPath(); context.arc(400,300,radius,0,Math.PI*2); context.stroke();
-      context.fillText(`${au} AU`,404+radius,295);
+    }
+    for (const ring of computeRingLabels(scale, label => context.measureText(label).width)) {
+      context.fillText(ring.label, ring.x, ring.y);
     }
     for (const [x,z,count] of cells) {
       context.fillStyle=`rgba(197,173,112,${Math.min(.95,.15+Math.log10(1+count)/5)})`;

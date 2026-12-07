@@ -82,7 +82,9 @@ const activeRoute = primaryRoutes.find(route => currentPath.startsWith(withBase(
   <body>
     <a class="skip-link" href="#main-content">Skip to content</a>
     <header class="site-header">
-      <a class="wordmark" href={base} aria-current={currentPath === base ? 'page' : undefined}>{siteName}</a>
+      {variant === 'instrument'
+        ? <h1 class="wordmark-heading"><a class="wordmark" href={base} aria-current={currentPath === base ? 'page' : undefined}>{siteName}</a></h1>
+        : <a class="wordmark" href={base} aria-current={currentPath === base ? 'page' : undefined}>{siteName}</a>}
       <nav aria-label="Main">
         {primaryRoutes.map((route) => (
           <a data-primary-nav-link href={withBase(base, route.href)} aria-current={activeRoute === route ? 'page' : undefined}>{route.label}</a>

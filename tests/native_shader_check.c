@@ -197,6 +197,135 @@ int main(void)
         printf("airless full phase: centre %.0f limb %.0f\n", centre, limb);
         EXPECT(limb > centre * 0.85, "an airless body at full phase stays bright to its limb (lunar-Lambert)");
         free(airless);
+        glDeleteTextures(1, &white);
+    }
+    {
+        /* SHADE_HALO (mode = 5) in linear light: hugs outer limb cleanly (no
+         * wide detached ring inside the disc) and dims under eclipse shadow. */
+        unsigned char *halo_px = malloc((size_t)W * H * 4), *halo_ecl = malloc((size_t)W * H * 4);
+        GLuint white; unsigned char texel[4] = {255, 255, 255, 255};
+        glGenTextures(1, &white); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, white);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        float halo_scale = 1.035f;
+        float halo_model[16] = {halo_scale,0,0,0, 0,halo_scale,0,0, 0,0,halo_scale,0, 0,0,0,1};
+        float halo_mvp[16] = {0}; for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) for (int k = 0; k < 4; ++k) halo_mvp[c*4+r] += mvp[k*4+r] * halo_model[c*4+k];
+        glUniformMatrix4fv(glGetUniformLocation(prog, "mvp"), 1, 0, halo_mvp);
+        glUniformMatrix4fv(glGetUniformLocation(prog, "matModel"), 1, 0, halo_model);
+        glUniformMatrix4fv(glGetUniformLocation(prog, "matNormal"), 1, 0, halo_model);
+        glUniform1f(glGetUniformLocation(prog, "mode"), 5.0f);
+        RenderAtmosphere titan = render_atmosphere_for_body(BODY_ID_TITAN);
+        glUniform4f(glGetUniformLocation(prog, "atmosphere"), titan.r, titan.g, titan.b, titan.strength);
+        glUniform3f(glGetUniformLocation(prog, "lightDir"), lx, 0.0f, lz);
+        glUniform1f(glGetUniformLocation(prog, "occluderCount"), 0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_SHORT, 0);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, halo_px);
+
+        float caster[4] = {lx * 10.0f, 0.0f, lz * 10.0f, 2.0f};
+        glUniform4fv(glGetUniformLocation(prog, "occluders"), 1, caster);
+        glUniform1f(glGetUniformLocation(prog, "occluderCount"), 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_SHORT, 0);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, halo_ecl);
+
+        double outer_limb = luma(halo_px, W, H, 588, 320), inner_disc = luma(halo_px, W, H, 540, 320);
+        double eclipsed_limb = luma(halo_ecl, W, H, 588, 320);
+        printf("halo: limb %.0f inner %.0f eclipsed %.0f\n", outer_limb, inner_disc, eclipsed_limb);
+        EXPECT(outer_limb > 25 && inner_disc < outer_limb * 0.25, "SHADE_HALO hugs the outer limb without an interior ring blowout");
+        EXPECT(eclipsed_limb < 6, "SHADE_HALO dims during an eclipse");
+        free(halo_px); free(halo_ecl); glDeleteTextures(1, &white);
+    }
+    {
+        /* SHADE_CLOUDS (mode = 2) dims in eclipse and shows dusk/limb shading;
+         * Earth cloud masking suppresses ocean glint and night city lights. */
+        GLuint white; unsigned char texel[4] = {255, 255, 255, 255};
+        glGenTextures(1, &white); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, white);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glUniformMatrix4fv(glGetUniformLocation(prog, "mvp"), 1, 0, mvp2);
+        glUniformMatrix4fv(glGetUniformLocation(prog, "matModel"), 1, 0, model);
+        glUniformMatrix4fv(glGetUniformLocation(prog, "matNormal"), 1, 0, model);
+        glUniform1f(glGetUniformLocation(prog, "mode"), 2.0f);
+        glUniform4f(glGetUniformLocation(prog, "atmosphere"), air.r, air.g, air.b, air.strength);
+        glUniform3f(glGetUniformLocation(prog, "lightDir"), lx, 0.0f, lz);
+        glUniform1f(glGetUniformLocation(prog, "occluderCount"), 0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_SHORT, 0);
+        unsigned char *clouds_lit = malloc((size_t)W * H * 4), *clouds_ecl = malloc((size_t)W * H * 4);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, clouds_lit);
+        float caster[4] = {lx * 10.0f, 0.0f, lz * 10.0f, 2.0f};
+        glUniform4fv(glGetUniformLocation(prog, "occluders"), 1, caster);
+        glUniform1f(glGetUniformLocation(prog, "occluderCount"), 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_SHORT, 0);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, clouds_ecl);
+        double cloud_day = luma(clouds_lit, W, H, 400, 330), cloud_eclipsed = luma(clouds_ecl, W, H, 400, 330);
+        printf("clouds: day %.0f eclipsed %.0f\n", cloud_day, cloud_eclipsed);
+        EXPECT(cloud_day > 120 && cloud_eclipsed < 25, "SHADE_CLOUDS dims in eclipse umbra");
+
+        /* Earth glint & night city lights under solid cloud cover (texture2 = white). */
+        glUniform1f(glGetUniformLocation(prog, "mode"), 0.0f);
+        glUniform1f(glGetUniformLocation(prog, "occluderCount"), 0);
+        glUniform1f(glGetUniformLocation(prog, "nightLights"), 1.0f);
+        glUniform1f(glGetUniformLocation(prog, "cloudShadow"), 1.0f);
+        glUniform1f(glGetUniformLocation(prog, "bodyRadius"), 1.0f);
+        glUniform3f(glGetUniformLocation(prog, "ringNormal"), 0.0f, 1.0f, 0.0f);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, texture_from("assets/textures/earth_day.jpg"));
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, white);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, white);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_SHORT, 0);
+        unsigned char *cloudy_earth = malloc((size_t)W * H * 4);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, cloudy_earth);
+        double cloudy_glint = luma(cloudy_earth, W, H, 453, 318), cloudy_night = luma(cloudy_earth, W, H, 85, 320);
+
+        glUniform1f(glGetUniformLocation(prog, "cloudShadow"), 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_SHORT, 0);
+        unsigned char *clear_earth = malloc((size_t)W * H * 4);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, clear_earth);
+        double clear_glint = luma(clear_earth, W, H, 453, 318), clear_night = luma(clear_earth, W, H, 85, 320);
+        printf("cloud masking: glint clear %.0f cloudy %.0f | night clear %.0f cloudy %.0f\n",
+            clear_glint, cloudy_glint, clear_night, cloudy_night);
+        EXPECT(cloudy_glint < clear_glint * 0.4, "overcast clouds suppress Earth ocean specular glint");
+        EXPECT(cloudy_night < clear_night * 0.7, "overcast clouds attenuate night city lights");
+        free(clouds_lit); free(clouds_ecl); free(cloudy_earth); free(clear_earth);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, 0);
+        glDeleteTextures(1, &white);
+    }
+    {
+        /* Per-axis texture wrap: S repeats in longitude, T clamps at the poles
+         * so Uranus's north pole shows no dark spot bled from the south pole. */
+        GLuint uranus = texture_from("assets/textures/uranus.jpg");
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, uranus);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, uranus);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, uranus);
+        glActiveTexture(GL_TEXTURE0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        /* Rotate +Y (north pole) toward +Z (camera). */
+        float pole_model[16] = {1,0,0,0, 0,0,1,0, 0,-1,0,0, 0,0,0,1};
+        float pole_mvp[16] = {0}; for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) for (int k = 0; k < 4; ++k) pole_mvp[c*4+r] += mvp[k*4+r] * pole_model[c*4+k];
+        glUniformMatrix4fv(glGetUniformLocation(prog, "mvp"), 1, 0, pole_mvp);
+        glUniformMatrix4fv(glGetUniformLocation(prog, "matModel"), 1, 0, pole_model);
+        glUniformMatrix4fv(glGetUniformLocation(prog, "matNormal"), 1, 0, pole_model);
+        glUniform1f(glGetUniformLocation(prog, "mode"), 0.0f);
+        glUniform1f(glGetUniformLocation(prog, "nightLights"), 0.0f);
+        glUniform1f(glGetUniformLocation(prog, "cloudShadow"), 0.0f);
+        RenderAtmosphere uair = render_atmosphere_for_body(BODY_ID_URANUS);
+        glUniform4f(glGetUniformLocation(prog, "atmosphere"), uair.r, uair.g, uair.b, uair.strength);
+        glUniform3f(glGetUniformLocation(prog, "lightDir"), 0.0f, 0.0f, 1.0f);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, uranus);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_SHORT, 0);
+        unsigned char *uranus_px = malloc((size_t)W * H * 4);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, uranus_px);
+        double pole_luma = luma(uranus_px, W, H, 320, 320), ring_luma = luma(uranus_px, W, H, 355, 320);
+        printf("uranus pole: center %.0f near-pole %.0f\n", pole_luma, ring_luma);
+        EXPECT(pole_luma >= ring_luma - 5, "clamped T wrap eliminates Uranus north-pole dark spot");
+        free(uranus_px); glDeleteTextures(1, &uranus);
     }
     if (getenv("SOLAR_SHADER_PPM")) {
         FILE *out = fopen(getenv("SOLAR_SHADER_PPM"), "wb"); fprintf(out, "P6 %d %d 255\n", W, H);

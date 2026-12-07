@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { plotSegments, comparisonInputIssue, sharedRevisionLabel } from '../src/lib/comparison.ts';
+import { plotBounds, plotSegments, comparisonInputIssue, sharedRevisionLabel } from '../src/lib/comparison.ts';
 
 test('plotting preserves unavailable gaps and periodic angle seams', () => {
   assert.equal(plotSegments([{x:0,y:1},{x:1,y:NaN},{x:2,y:2}], [0,2,0,2]).length, 2);
@@ -33,4 +33,36 @@ test('shared-link revisions are shown only when they look like a commit hash', (
   assert.equal(sharedRevisionLabel('ad43708-dirty'), 'ad43708-dirty');
   for (const value of ['', 'abc', 'Click here to claim', 'ad43708; rm -rf', 'AD43708', 'g'.repeat(7), 'a'.repeat(41)])
     assert.equal(sharedRevisionLabel(value), 'unrecognized revision', value);
+});
+
+test('plotBounds clamps floating-point noise on flat curves without distorting real trajectories', () => {
+  const r0 = 1.495978707e11;
+  const flatNoisy = [
+    [{ x: 0, y: r0 }, { x: 3600, y: r0 + 1.5 }, { x: 7200, y: r0 - 1.5 }],
+    [{ x: 0, y: r0 }, { x: 3600, y: r0 + 0.5 }, { x: 7200, y: r0 - 0.5 }]
+  ];
+  const bounds = plotBounds(flatNoisy, false);
+  assert.ok(bounds);
+  const [xmin, xmax, ymin, ymax] = bounds;
+  assert.equal(xmin, 0);
+  assert.equal(xmax, 7200);
+  assert.ok(Math.abs((ymax - ymin) - 1e-9 * r0) < 1e-3);
+  assert.ok(Math.abs((ymin + ymax) / 2 - r0) < 1);
+  // Points stay centered near y = 100 CSS units instead of filling 25..175.
+  const segments = plotSegments(flatNoisy[0], bounds);
+  const ys = segments[0].split(' ').map(pair => Number(pair.split(',')[1]));
+  assert.ok(ys.every(y => Math.abs(y - 100) < 3), `noisy curve points should stay flat near 100: ${ys}`);
+
+  // Exact zero and extreme-magnitude flat lines also get non-zero symmetric padding.
+  const zeroBounds = plotBounds([[{ x: 0, y: 0 }, { x: 1, y: 0 }]], false);
+  assert.deepEqual(zeroBounds, [0, 1, -5e-10, 5e-10]);
+  const huge = -5.3e33;
+  const hugeBounds = plotBounds([[{ x: 0, y: huge }, { x: 1, y: huge }]], false);
+  assert.ok(hugeBounds && hugeBounds[3] > hugeBounds[2]);
+
+  // Real physical variation (> 1e-9 relative) keeps exact bounds, and trajectory keeps equal aspect.
+  assert.deepEqual(plotBounds([[{ x: 0, y: 1.4e11 }, { x: 1, y: 1.6e11 }]], false), [0, 1, 1.4e11, 1.6e11]);
+  const traj = plotBounds([[{ x: -1, y: -1 }, { x: 1, y: 1 }]], true);
+  assert.ok(traj);
+  assert.ok(Math.abs((traj[1] - traj[0]) / (traj[3] - traj[2]) - 435 / 150) < 1e-9);
 });
