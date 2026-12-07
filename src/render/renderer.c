@@ -489,11 +489,12 @@ typedef enum ShadeMode { SHADE_LIT = 0, SHADE_STAR = 1, SHADE_CLOUDS = 2, SHADE_
  * (it is not batched), so per-body uniforms take effect immediately. */
 static void draw_shaded(const RenderResources *resources, const Mesh *mesh, const Matrix *transform, ShadeMode mode,
     Texture2D surface, Color tint, Vector3 light_direction, RenderAtmosphere atmosphere, const Texture2D *night,
-    const RingShadow *rings)
+    const RingShadow *rings, float ice_sheen)
 {
     float ring_flag = rings && !rings->clouds && !rings->relief ? 1.0f : 0.0f, cloud_flag = rings && rings->clouds ? 1.0f : 0.0f;
     float relief_flag = rings && rings->relief ? 1.0f : 0.0f;
     if (resources->loc_relief >= 0) SetShaderValue(resources->shader, resources->loc_relief, &relief_flag, SHADER_UNIFORM_FLOAT);
+    if (resources->loc_ice_sheen >= 0) SetShaderValue(resources->shader, resources->loc_ice_sheen, &ice_sheen, SHADER_UNIFORM_FLOAT);
     SetShaderValue(resources->shader, resources->loc_ring_shadow, &ring_flag, SHADER_UNIFORM_FLOAT);
     if (resources->loc_cloud_shadow >= 0)
         SetShaderValue(resources->shader, resources->loc_cloud_shadow, &cloud_flag, SHADER_UNIFORM_FLOAT);
@@ -1690,26 +1691,49 @@ static void draw_constellations(const FrameContext *ctx)
     rlDrawRenderBatchActive();
 }
 
-/* Catalogue stars (SPEC A165) on a sphere around the eye, just inside the
- * constellation lines; added to the sky map, whose own stars are blurred at
- * a few pixels per degree, they keep every star a sharp point at any zoom. */
-static void draw_catalogue_stars(const FrameContext *ctx)
+/* Catalogue stars (SPEC A165) and telescopic faint stars (C9) on a sphere
+ * around the eye, just inside the constellation lines; added to the sky map,
+ * whose own stars are blurred at a few pixels per degree, they keep every star
+ * a sharp point at any zoom. Faint stars (6.0 < V <= 8.0) draw ONLY below 15 deg
+ * vertical field so wide scenes keep the 921-star 60 fps budget. */
+static void draw_stars(const FrameContext *ctx)
 {
     const RenderResources *resources = ctx->resources;
     if (!resources->star_shader.id || !resources->star_mesh.vertexCount) return;
     float eye[3] = {ctx->camera.position.x, ctx->camera.position.y, ctx->camera.position.z};
     float radius = ctx->view->far_plane * 0.44f;
     float viewport[2] = {(float)GetRenderWidth(), (float)GetRenderHeight()};
+    float star_gain = ctx->camera.fovy < 15.0f
+        ? 1.0f + 2.5f * fminf(1.0f, (15.0f - ctx->camera.fovy) / 13.0f)
+        : 1.0f;
     SetShaderValue(resources->star_shader, resources->loc_star_eye, eye, SHADER_UNIFORM_VEC3);
     SetShaderValue(resources->star_shader, resources->loc_star_radius, &radius, SHADER_UNIFORM_FLOAT);
     SetShaderValue(resources->star_shader, resources->loc_star_viewport, viewport, SHADER_UNIFORM_VEC2);
     SetShaderValue(resources->star_shader, resources->loc_star_pixel_scale, &pixel_scale, SHADER_UNIFORM_FLOAT);
+    if (resources->loc_star_gain >= 0)
+        SetShaderValue(resources->star_shader, resources->loc_star_gain, &star_gain, SHADER_UNIFORM_FLOAT);
     /* The table is brightest first: draw the prefix the field calls for. */
     Mesh stars = resources->star_mesh;
     stars.triangleCount = (int)(render_star_draw_count(ctx->camera.fovy) * 2);
     rlDrawRenderBatchActive();
     BeginBlendMode(BLEND_ADDITIVE);
-    DrawMesh(stars, resources->star_material, (Matrix){1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+    Matrix identity = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    DrawMesh(stars, resources->star_material, identity);
+    if (ctx->camera.fovy < (float)RENDER_FAINT_STAR_DRAW_MAX_FOVY && resources->faint_star_mesh_num > 0
+        && resources->faint_star_mag_centi) {
+        double limit = render_star_limit_magnitude(ctx->camera.fovy);
+        size_t remaining = render_faint_star_draw_count(resources->faint_star_mag_centi,
+            resources->faint_star_total, limit);
+        for (int m = 0; m < resources->faint_star_mesh_num && remaining > 0; ++m) {
+            size_t chunk_stars = resources->faint_star_counts[m];
+            size_t take = remaining < chunk_stars ? remaining : chunk_stars;
+            if (take == 0) break;
+            Mesh faint = resources->faint_star_meshes[m];
+            faint.triangleCount = (int)(take * 2);
+            DrawMesh(faint, resources->star_material, identity);
+            remaining -= take;
+        }
+    }
     EndBlendMode();
 }
 
@@ -1720,7 +1744,7 @@ static void draw_backdrop(const FrameContext *ctx)
         rlDisableDepthMask();
         if (resources->ready) {
             rlDisableBackfaceCulling();
-            draw_catalogue_stars(ctx);
+            draw_stars(ctx);
             rlEnableBackfaceCulling();
         }
         if (ctx->view->show_constellations) draw_constellations(ctx);
@@ -1734,8 +1758,8 @@ static void draw_backdrop(const FrameContext *ctx)
      * and the Milky Way sit in their true directions (A117). */
     Matrix sky = body_matrix(render_sky_orientation(), ctx->camera.position, ctx->view->far_plane * 0.5f);
     draw_shaded(resources, &resources->sphere_detailed, &sky, SHADE_SKY, resources->textures[RENDER_TEXTURE_STARS],
-        WHITE, (Vector3){0, 1, 0}, (RenderAtmosphere){0}, NULL, NULL);
-    draw_catalogue_stars(ctx);
+        WHITE, (Vector3){0, 1, 0}, (RenderAtmosphere){0}, NULL, NULL, 0.0f);
+    draw_stars(ctx);
     if (ctx->view->show_constellations) draw_constellations(ctx);
     rlEnableBackfaceCulling();
     rlEnableDepthMask();
@@ -1935,7 +1959,7 @@ static void draw_opaque_bodies(const FrameContext *ctx)
         Color tint = textured ? WHITE : renderer_body_color(body);
         if ((int)i == ctx->star) {
             draw_shaded(resources, mesh, &transform, SHADE_STAR, texture_or_white(resources, slot), tint,
-                (Vector3){0, 1, 0}, (RenderAtmosphere){0}, NULL, NULL);
+                (Vector3){0, 1, 0}, (RenderAtmosphere){0}, NULL, NULL, 0.0f);
             continue;
         }
         bool city_lights = body->id == BODY_ID_EARTH && resources->texture_loaded[RENDER_TEXTURE_EARTH_NIGHT];
@@ -1963,7 +1987,7 @@ static void draw_opaque_bodies(const FrameContext *ctx)
         set_eclipse_casters(ctx, i);
         set_planetshine(ctx, i, orientation);
         draw_shaded(resources, mesh, &transform, SHADE_LIT, texture_or_white(resources, slot), tint, light_toward_star(ctx, i),
-            render_atmosphere_for_body(body->id), second_map, ringed ? &saturn_rings : NULL);
+            render_atmosphere_for_body(body->id), second_map, ringed ? &saturn_rings : NULL, render_icy_sheen_for_body(body->id));
     }
     rlDrawRenderBatchActive();
 }
@@ -2003,11 +2027,13 @@ static void draw_translucent_layers(const FrameContext *ctx)
             Matrix ring_transform = body_matrix(orientation, position, radius);
             rlDisableBackfaceCulling();
             bool adds_light = faint_rings >= 0 && render_ring_system_adds_light(render_ring_system_at((size_t)faint_rings));
+            Color ring_tint = !ring_map ? (Color){205, 184, 145, 150}
+                : faint_rings >= 0 && render_ring_system_at((size_t)faint_rings)->planet == BODY_ID_URANUS
+                    ? (Color){158, 162, 168, 255} : WHITE;
             if (adds_light) BeginBlendMode(BLEND_ADDITIVE);
             draw_shaded(resources, faint_rings >= 0 ? &resources->ring_meshes[faint_rings] : &resources->ring, &ring_transform, SHADE_RING,
                 faint_rings >= 0 ? ring_strip(resources, faint_rings, ctx->mode) : texture_or_white(resources, RENDER_TEXTURE_SATURN_RING),
-                ring_map ? WHITE : (Color){205, 184, 145, 150},
-                light_toward_star(ctx, i), (RenderAtmosphere){0}, NULL, &planet_shadow);
+                ring_tint, light_toward_star(ctx, i), (RenderAtmosphere){0}, NULL, &planet_shadow, 0.0f);
             if (adds_light) EndBlendMode();
             rlEnableBackfaceCulling();
         }
@@ -2016,7 +2042,7 @@ static void draw_translucent_layers(const FrameContext *ctx)
             Matrix cloud_transform = body_matrix(orientation, position, radius * 1.012f);
             draw_shaded(resources, &resources->sphere_detailed, &cloud_transform, SHADE_CLOUDS,
                 resources->textures[RENDER_TEXTURE_EARTH_CLOUDS], WHITE, light_toward_star(ctx, i),
-                render_atmosphere_for_body(body->id), NULL, NULL);
+                render_atmosphere_for_body(body->id), NULL, NULL, 0.0f);
         }
     }
 
@@ -2039,7 +2065,7 @@ static void draw_translucent_layers(const FrameContext *ctx)
             air.strength *= 0.55f;
         set_eclipse_casters(ctx, i);
         Matrix halo = body_matrix(render_body_orientation(body->id, ctx->view->orientation_days), ctx->position[i], ctx->radius[i] * 1.035f);
-        draw_shaded(resources, &resources->sphere_detailed, &halo, SHADE_HALO, resources->white, WHITE, light_toward_star(ctx, i), air, NULL, NULL);
+        draw_shaded(resources, &resources->sphere_detailed, &halo, SHADE_HALO, resources->white, WHITE, light_toward_star(ctx, i), air, NULL, NULL, 0.0f);
     }
     EndBlendMode();
 }
@@ -2049,23 +2075,24 @@ static Color scaled_color(Color color, float scale)
     return (Color){(unsigned char)(color.r * scale), (unsigned char)(color.g * scale), (unsigned char)(color.b * scale), color.a};
 }
 
-/* Phase 5. The Sun's halo, added on top of everything. Far away it keeps a
- * small minimum apparent size so the Sun still reads as a bright star; this
- * is presentation only. */
+/* Phase 5. The Sun's halo, split into a permanent inner K-corona radial glow
+ * (~1.0-2.2 R_sun) for close-ups and total solar eclipses, plus a distance-fading
+ * wide glare layer for stellar and wide-field From Earth solar presence. */
 static void draw_sun_glow(const FrameContext *ctx)
 {
     if (ctx->star < 0) return;
-    /* Two layers: a tight bright corona and a wide, faint scattered halo
-     * (the glare a camera or eye sees around a bright star). */
-    /* From Earth (A143) the floor follows the Sun's own distance: the aim
-     * point may be a planet many AU away. */
-    double reference = observer_body >= 0 ? ctx->distance[ctx->star] : ctx->camera_distance;
-    float size = fmaxf(ctx->radius[ctx->star] * 7.0f, (float)reference * 0.05f);
-    /* Framed close up, the resolved disc needs no glare (A158). */
-    float glare = render_sun_glare_strength(body_pixels(ctx, (size_t)ctx->star, ctx->radius[ctx->star]));
+    bool from_earth = observer_body >= 0;
+    double reference = from_earth ? ctx->distance[ctx->star] : ctx->camera_distance;
+    float sun_radius = ctx->radius[ctx->star];
+    float corona_size = sun_radius * 4.4f;
+    Texture2D corona = ctx->resources->corona.id ? ctx->resources->corona : ctx->resources->glow;
+    float size = render_sun_glare_size(sun_radius, reference, ctx->camera.fovy, from_earth);
+    float glare = render_sun_glare_strength(body_pixels(ctx, (size_t)ctx->star, sun_radius));
+    Color wide_tint = from_earth ? (Color){150, 120, 86, 255} : (Color){110, 92, 70, 255};
     BeginBlendMode(BLEND_ADDITIVE);
+    DrawBillboard(ctx->camera, corona, ctx->star_position, corona_size, scaled_color((Color){255, 240, 210, 255}, 0.68f));
     DrawBillboard(ctx->camera, ctx->resources->glow, ctx->star_position, size, scaled_color(WHITE, glare));
-    DrawBillboard(ctx->camera, ctx->resources->glow, ctx->star_position, size * 4.0f, scaled_color((Color){110, 92, 70, 255}, glare));
+    DrawBillboard(ctx->camera, ctx->resources->glow, ctx->star_position, size * 4.0f, scaled_color(wide_tint, glare));
     EndBlendMode();
 }
 

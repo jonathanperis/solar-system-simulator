@@ -177,9 +177,10 @@ docs-assets: web docs-textures
 
 # assets/textures/ is the single source; the site copy is an ignored build output.
 docs-textures:
-	@mkdir -p docs/public/textures docs/public/belt
+	@mkdir -p docs/public/textures docs/public/belt docs/public/sky
 	cp assets/textures/*.jpg assets/textures/*.png docs/public/textures/
 	cp assets/belt/small_bodies.bin docs/public/belt/
+	cp assets/sky/stars_faint.bin docs/public/sky/
 
 raylib-web:
 	$(MAKE) PLATFORM=PLATFORM_WEB -C $(RAYLIB_WEB_SRC)

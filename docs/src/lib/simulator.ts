@@ -434,29 +434,52 @@ type TextureRuntime = {
   _solar_web_texture_count?: () => number;
   _solar_web_load_texture?: (slot: number, pointer: number, length: number) => number;
   _solar_web_load_belt?: (pointer: number, length: number) => number;
+  _solar_web_load_faint_stars?: (pointer: number, length: number) => number;
   HEAPU8?: Uint8Array;
 };
 
-/** Fetch the small-body sample (SPEC A121) and hand it to C. It is optional:
- * a failure leaves the cloud off and is reported on the canvas. */
-export async function loadRuntimeBelt(runtime: TextureRuntime, canvas: HTMLCanvasElement, artifactUrl: URL): Promise<void> {
-  if (!runtime._malloc || !runtime._free || !runtime._solar_web_load_belt) return;
+async function loadRuntimeBinary(
+  runtime: TextureRuntime,
+  canvas: HTMLCanvasElement,
+  artifactUrl: URL,
+  relativePath: string,
+  loader: ((pointer: number, length: number) => number) | undefined,
+  datasetKey: 'belt' | 'faintStars',
+  label: string
+): Promise<void> {
+  if (!runtime._malloc || !runtime._free || !loader) return;
   try {
-    const response = await fetch(new URL('../belt/small_bodies.bin', artifactUrl));
+    const response = await fetch(new URL(relativePath, artifactUrl));
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const bytes = new Uint8Array(await response.arrayBuffer());
     const pointer = runtime._malloc(bytes.length);
     if (!pointer) throw new Error('out of WebAssembly memory');
     try {
+      // Read HEAPU8 after malloc: memory growth replaces the heap view.
       runtime.HEAPU8!.set(bytes, pointer);
-      canvas.dataset.belt = runtime._solar_web_load_belt(pointer, bytes.length) ? 'loaded' : 'invalid';
+      canvas.dataset[datasetKey] = loader(pointer, bytes.length) ? 'loaded' : 'invalid';
     } finally {
       runtime._free(pointer);
     }
   } catch (error) {
-    canvas.dataset.belt = 'unavailable';
-    console.warn(`Small-body cloud unavailable (${errorMessage(error)}).`);
+    canvas.dataset[datasetKey] = 'unavailable';
+    console.warn(`${label} unavailable (${errorMessage(error)}).`);
   }
+}
+
+/** Fetch the small-body sample (SPEC A121) and hand it to C. It is optional:
+ * a failure leaves the cloud off and is reported on the canvas. */
+export async function loadRuntimeBelt(runtime: TextureRuntime, canvas: HTMLCanvasElement, artifactUrl: URL): Promise<void> {
+  return loadRuntimeBinary(runtime, canvas, artifactUrl, '../belt/small_bodies.bin',
+    runtime._solar_web_load_belt, 'belt', 'Small-body cloud');
+}
+
+/** Fetch the telescopic faint-star tier (6.0 < V <= 8.0) and hand it to C
+ * after Wave 2 textures finish. It is optional: a failure keeps bright stars
+ * and is reported on the canvas via `data-faint-stars`. */
+export async function loadRuntimeFaintStars(runtime: TextureRuntime, canvas: HTMLCanvasElement, artifactUrl: URL): Promise<void> {
+  return loadRuntimeBinary(runtime, canvas, artifactUrl, '../sky/stars_faint.bin',
+    runtime._solar_web_load_faint_stars, 'faintStars', 'Telescopic faint stars');
 }
 
 /**
@@ -471,9 +494,11 @@ export async function loadRuntimeBelt(runtime: TextureRuntime, canvas: HTMLCanva
 export const firstWaveTextures = 14;
 
 export async function loadRuntimeTextures(runtime: TextureRuntime, canvas: HTMLCanvasElement, artifactUrl: URL,
-  afterFirstWave?: () => Promise<void>): Promise<void> {
-  // The callback (the belt) runs exactly once on every path: between the
-  // waves normally, or at the end when texture setup gave up early.
+  afterFirstWave?: () => Promise<void>, afterSecondWave?: () => Promise<void>): Promise<void> {
+  // The first-wave callback (the belt) runs exactly once on every path: between
+  // the waves normally, or at the end when texture setup gave up early. Any
+  // second-wave callback (telescopic faint stars) runs once Wave 2 finishes
+  // (all 32 maps including vesta_relief.jpg).
   let started = false;
   const between = (): Promise<void> => {
     if (started || !afterFirstWave) return Promise.resolve();
@@ -482,6 +507,7 @@ export async function loadRuntimeTextures(runtime: TextureRuntime, canvas: HTMLC
   };
   await loadTexturesInWaves(runtime, canvas, artifactUrl, between);
   await between();
+  if (afterSecondWave) await afterSecondWave().catch(() => undefined);
 }
 
 async function loadTexturesInWaves(runtime: TextureRuntime, canvas: HTMLCanvasElement, artifactUrl: URL,
@@ -499,11 +525,12 @@ async function loadTexturesInWaves(runtime: TextureRuntime, canvas: HTMLCanvasEl
   const folder = new URL('../textures/', artifactUrl);
   let loaded = 0;
   canvas.dataset.textures = `0/${count}`;
-  // Download in two waves (A131): the Sun, planet, ring and sky maps first,
-  // which every view shows, then the moon maps, so on a slow connection the
-  // planets are not starved by maps of moons too small to see yet. Within a
-  // wave the network overlaps; maps go to C one at a time in inventory order
-  // so decoded pixels never pile up in WASM.
+  // Download in two waves (A131): the 14 Solar System Scope Sun, planet, ring
+  // and sky maps first, which every view shows, then the remaining 18 Wave 2
+  // moon and measured relief maps (through vesta_relief.jpg, 32 textures in
+  // all), so on a slow connection the planets are not starved by maps of moons
+  // too small to see yet. Within a wave the network overlaps; maps go to C
+  // one at a time in inventory order so decoded pixels never pile up in WASM.
   const fetchMap = async (file: string): Promise<Uint8Array> => {
     if (!/^[a-z_]+\.(jpg|png)$/.test(file)) throw new Error(`unexpected texture name ${JSON.stringify(file)}`);
     const response = await fetch(new URL(file, folder));
@@ -512,8 +539,8 @@ async function loadTexturesInWaves(runtime: TextureRuntime, canvas: HTMLCanvasEl
   };
   const firstWave = files.slice(0, Math.min(firstWaveTextures, files.length)).map(fetchMap);
   // The overview shows the asteroid belt long before any moon is big enough
-  // to show its map, so the belt comes between the waves: the moon maps
-  // start once it has arrived (or failed).
+  // to show its map, so the belt comes between the waves: the Wave 2 moon
+  // and relief maps start once it has arrived (or failed).
   const settled = Promise.allSettled(firstWave).then(between);
   const downloads = [...firstWave, ...files.slice(firstWave.length).map(file => settled.then(() => fetchMap(file)))];
   downloads.forEach(download => download.catch(() => undefined)); // reported below, in order
@@ -661,6 +688,8 @@ export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: Runti
     _free: undefined as ((pointer: number) => void) | undefined,
     _solar_web_texture_count: undefined as (() => number) | undefined,
     _solar_web_load_texture: undefined as ((slot: number, pointer: number, length: number) => number) | undefined,
+    _solar_web_load_belt: undefined as ((pointer: number, length: number) => number) | undefined,
+    _solar_web_load_faint_stars: undefined as ((pointer: number, length: number) => number) | undefined,
     HEAPU8: undefined as Uint8Array | undefined,
     addBody(index: number, name: string, group: string) {
       bodies.push({ index, name, group });
@@ -777,7 +806,13 @@ export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: Runti
       // commands never fire against the pre-switch core scene.
       if (!initialSelectionApplied) {
         initialSelectionApplied = true;
-        void loadRuntimeTextures(this, canvas, artifactUrl, () => loadRuntimeBelt(this, canvas, artifactUrl));
+        void loadRuntimeTextures(
+          this,
+          canvas,
+          artifactUrl,
+          () => loadRuntimeBelt(this, canvas, artifactUrl),
+          () => loadRuntimeFaintStars(this, canvas, artifactUrl)
+        );
         pendingBody = requestedBody?.name;
         const startupScene = requestedScene !== undefined ? requestedScene : (requestedBody?.scene ?? 0);
         if (startupScene > 0) {

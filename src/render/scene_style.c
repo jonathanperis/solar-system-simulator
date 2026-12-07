@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -48,6 +49,7 @@ static const char *const texture_files[RENDER_TEXTURE_COUNT] = {
     [RENDER_TEXTURE_MOON_RELIEF] = "moon_relief.jpg",
     [RENDER_TEXTURE_MARS_RELIEF] = "mars_relief.jpg",
     [RENDER_TEXTURE_MERCURY_RELIEF] = "mercury_relief.jpg",
+    [RENDER_TEXTURE_VESTA_RELIEF] = "vesta_relief.jpg",
 };
 
 const char *render_texture_file(RenderTextureSlot slot)
@@ -62,7 +64,17 @@ RenderTextureSlot render_relief_for_body(BodyId id)
         case BODY_ID_MOON: return RENDER_TEXTURE_MOON_RELIEF;
         case BODY_ID_MARS: return RENDER_TEXTURE_MARS_RELIEF;
         case BODY_ID_MERCURY: return RENDER_TEXTURE_MERCURY_RELIEF;
+        case BODY_ID_VESTA: return RENDER_TEXTURE_VESTA_RELIEF;
         default: return RENDER_TEXTURE_NONE;
+    }
+}
+
+float render_icy_sheen_for_body(BodyId id)
+{
+    switch (id) {
+        case BODY_ID_ENCELADUS: return 0.45f;
+        case BODY_ID_EUROPA: return 0.35f;
+        default: return 0.0f;
     }
 }
 
@@ -625,6 +637,28 @@ float render_glow_intensity(double r)
     return (float)((1 - r) * (1 - r) * (0.3 + 0.7 * exp(-14.0 * r * r)));
 }
 
+float render_sun_corona_intensity(double r)
+{
+    if (!(r >= 0.0)) return 0.0f; /* NaN -> 0 */
+    if (r >= 1.0) return 0.0f;
+    /* Billboard radius spans 2.2 R_sun, so the solar limb sits at r = 1/2.2.
+     * Keep a flat peak behind the solar disc (hidden by depth) so bilinear
+     * filtering never dims the limb, then taper gently over 1.0..2.2 R_sun. */
+    const double limb = 1.0 / 2.2;
+    if (r <= limb) return 1.0f;
+    double excess = r * 2.2 - 1.0;
+    double taper = (1.0 - r) / (1.0 - limb);
+    return (float)(taper * taper * exp(-1.5 * excess));
+}
+
+float render_sun_glare_size(double sun_radius, double reference_distance, double fovy_degrees, bool from_earth)
+{
+    if (!from_earth || !(fovy_degrees > 0.0) || !isfinite(fovy_degrees))
+        return (float)fmax(sun_radius * 7.0, reference_distance * 0.05);
+    double viewport_h = 2.0 * reference_distance * tan(fovy_degrees * DEG * 0.5);
+    return (float)fmax(sun_radius * 7.0, viewport_h * 0.14);
+}
+
 size_t render_sphere_vertex_count(int slices, int rings)
 {
     return slices < 3 || rings < 2 ? 0 : (size_t)(slices + 1) * (size_t)(rings + 1);
@@ -1064,9 +1098,9 @@ bool render_star(size_t index, Vec3d *direction, float *magnitude, float *bv)
 double render_star_limit_magnitude(double fovy_degrees)
 {
     if (!(fovy_degrees < 30.0)) return 4.5;
-    if (fovy_degrees <= 3.0) return 6.0;
-    double t = (log(30.0) - log(fovy_degrees)) / (log(30.0) - log(3.0));
-    return 4.5 + 1.5 * t * t * (3 - 2 * t);
+    if (fovy_degrees <= 1.0) return 8.0;
+    double t = (log(30.0) - log(fovy_degrees)) / (log(30.0) - log(1.0));
+    return 4.5 + 3.5 * t * t * (3 - 2 * t);
 }
 
 size_t render_star_draw_count(double fovy_degrees)
@@ -1076,6 +1110,73 @@ size_t render_star_draw_count(double fovy_degrees)
     while (lo < hi) { /* first star fainter than the limit */
         size_t mid = lo + (hi - lo) / 2;
         if (star_catalog[mid][2] <= limit) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+static int read_le_i16(const unsigned char *p)
+{
+    unsigned u = (unsigned)p[0] | ((unsigned)p[1] << 8);
+    return (int)(u ^ 0x8000u) - 32768;
+}
+
+bool render_faint_stars_header(const unsigned char *bytes, size_t length, size_t capacity, size_t *out_count)
+{
+    if (!bytes || length < 8 || memcmp(bytes, "SSTF", 4) != 0) return false;
+    size_t count = (size_t)bytes[4] | ((size_t)bytes[5] << 8) | ((size_t)bytes[6] << 16) | ((size_t)bytes[7] << 24);
+    if (count == 0 || count > capacity || count > (SIZE_MAX - 8) / 8 || length != 8 + count * 8) return false;
+    if (out_count) *out_count = count;
+    return true;
+}
+
+size_t render_faint_stars_decode(const unsigned char *bytes, size_t length, RenderFaintStar *out, size_t capacity)
+{
+    size_t count = 0;
+    if (!out || !render_faint_stars_header(bytes, length, capacity, &count)) return 0;
+    int prev_mag = -32768;
+    for (size_t k = 0; k < count; ++k) {
+        const unsigned char *r = bytes + 8 + k * 8;
+        unsigned ra_u16 = read_u16(r);
+        int dec_i16 = read_le_i16(r + 2);
+        int mag_centi = read_le_i16(r + 4);
+        int bv_milli = read_le_i16(r + 6);
+        if (dec_i16 < -32767 || dec_i16 > 32767) return 0;
+        if (mag_centi < 600 || mag_centi > 800) return 0;
+        if (bv_milli < -1000 || bv_milli > 5000) return 0;
+        if (k > 0 && mag_centi < prev_mag) return 0;
+        prev_mag = mag_centi;
+        double ra_deg = (double)ra_u16 * (360.0 / 65535.0);
+        double dec_deg = (double)dec_i16 * (90.0 / 32767.0);
+        out[k] = (RenderFaintStar){
+            orbit_icrf_direction(ra_deg, dec_deg),
+            (float)mag_centi * 0.01f,
+            (float)bv_milli * 0.001f,
+            (short)mag_centi,
+        };
+    }
+    return count;
+}
+
+int render_faint_star_chunks(size_t total, size_t chunk_capacity, size_t *chunk_counts, int max_chunks)
+{
+    if (total == 0 || chunk_capacity == 0 || max_chunks <= 0 || !chunk_counts) return 0;
+    if (total > (size_t)max_chunks * chunk_capacity) return 0;
+    int n = 0;
+    for (size_t remaining = total; remaining > 0; ++n) {
+        size_t take = remaining < chunk_capacity ? remaining : chunk_capacity;
+        chunk_counts[n] = take;
+        remaining -= take;
+    }
+    return n;
+}
+
+size_t render_faint_star_draw_count(const short *mag_centi, size_t total, double limit_magnitude)
+{
+    if (!mag_centi || total == 0 || !(limit_magnitude > 6.0)) return 0;
+    size_t lo = 0, hi = total;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if ((double)mag_centi[mid] * 0.01 <= limit_magnitude) lo = mid + 1; else hi = mid;
     }
     return lo;
 }
@@ -1098,13 +1199,24 @@ RenderStarLook render_star_look(float magnitude, float bv)
 {
     /* log10 of the flux over a 6th-magnitude star (Pogson: 0.4 per mag). */
     double s = 0.4 * (6.0 - magnitude);
-    s = s < 0 ? 0 : s > 3.5 ? 3.5 : s;
+    double radius_px, intensity;
+    if (s >= 0.0) {
+        if (s > 3.5) s = 3.5;
+        radius_px = 1.1 + 0.75 * s;
+        intensity = fmin(1.0, 0.22 + 0.26 * s);
+    } else {
+        /* Telescopic faint stars (6.0 < V <= 8.0): pinpoint size and gentler
+         * dimming so 8th-magnitude stars stay visible without crowding bright ones. */
+        double dim = fmin(1.0, (magnitude - 6.0) / 2.0);
+        radius_px = 1.09 - 0.14 * dim;
+        intensity = 0.21 - 0.09 * dim;
+    }
     /* Ballesteros (2012): T = 4600 (1 / (0.92 BV + 1.7) + 1 / (0.92 BV + 0.62)). */
     double index = bv < -0.4 ? -0.4 : bv > 2.0 ? 2.0 : bv;
     double kelvin = 4600.0 * (1.0 / (0.92 * index + 1.7) + 1.0 / (0.92 * index + 0.62));
     float rgb[3];
     render_blackbody_rgb(kelvin, rgb);
-    RenderStarLook look = {(float)(1.1 + 0.75 * s), (float)fmin(1.0, 0.22 + 0.26 * s),
+    RenderStarLook look = {(float)radius_px, (float)intensity,
         0.5f + 0.5f * rgb[0], 0.5f + 0.5f * rgb[1], 0.5f + 0.5f * rgb[2]};
     return look;
 }

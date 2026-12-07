@@ -31,7 +31,7 @@ typedef struct RenderResources {
     int loc_mode, loc_light_dir, loc_view_pos, loc_atmosphere, loc_night_lights;
     int loc_body_center, loc_body_radius, loc_ring_normal, loc_ring_radii, loc_ring_shadow, loc_ring_dust;
     int loc_occluders, loc_occluder_count, loc_sun_radius;
-    int loc_shine, loc_shine_color, loc_cloud_shadow, loc_relief; /* A161, A162, A164 */
+    int loc_shine, loc_shine_color, loc_cloud_shadow, loc_relief, loc_ice_sheen; /* A161, A162, A164, C9 */
     /* Small-body cloud (A121): its own point shader and up to
      * RENDER_BELT_MESHES meshes of quads (16-bit indices cap a mesh). */
     Shader belt_shader;
@@ -40,10 +40,17 @@ typedef struct RenderResources {
     int belt_mesh_count;
     size_t belt_count;
     Material belt_material;
-    /* Bright stars (A165): one static mesh of catalogue points. */
+    /* Bright stars (A165) and chunked telescopic faint stars (6.0 < V <= 8.0, C9):
+     * each faint chunk stays <= 16,000 quads to respect 16-bit WebGL indices. */
     Shader star_shader;
-    int loc_star_eye, loc_star_radius, loc_star_viewport, loc_star_pixel_scale;
+    int loc_star_eye, loc_star_radius, loc_star_viewport, loc_star_pixel_scale, loc_star_gain;
     Mesh star_mesh;
+    Mesh faint_star_meshes[8];
+    int faint_star_mesh_counts[8];
+    size_t faint_star_counts[8];
+    int faint_star_mesh_num;
+    size_t faint_star_total;
+    short *faint_star_mag_centi;
     Material star_material;
     Mesh sphere_detailed, sphere_simple, ring;
     /* Faint ring systems (A122, A126), indexed like render_ring_system_at:
@@ -53,7 +60,7 @@ typedef struct RenderResources {
     Material material;
     Texture2D textures[RENDER_TEXTURE_COUNT];
     bool texture_loaded[RENDER_TEXTURE_COUNT];
-    Texture2D white, glow, dot;
+    Texture2D white, glow, corona, dot;
     Font label_font;
     bool label_font_ready;
     bool ready;
@@ -93,6 +100,9 @@ int renderer_loaded_texture_count(const RenderResources *resources);
 /* Decode the small-body sample (assets/belt/small_bodies.bin) and upload its
  * meshes; false keeps the cloud off. */
 bool renderer_load_belt_memory(RenderResources *resources, const unsigned char *bytes, size_t length);
+/* Decode the telescopic faint-star catalogue (assets/sky/stars_faint.bin) into
+ * chunked star meshes (<= 16,000 quads each); false leaves faint stars off. */
+bool renderer_load_faint_stars_memory(RenderResources *resources, const unsigned char *bytes, size_t length);
 
 RenderSystemFrame renderer_system_frame(const SolarSystem *system, size_t selected, RenderScaleMode mode);
 RenderSystemFrame renderer_body_frame(const SolarSystem *system, size_t selected, RenderScaleMode mode);

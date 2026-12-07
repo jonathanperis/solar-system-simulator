@@ -1,25 +1,51 @@
-"""Generate src/render/star_catalog.inc from the vendored bright-star catalogue
-(SPEC A165).
+"""Generate src/render/star_catalog.inc and assets/sky/stars_faint.bin from
+the d3-celestial catalogues (SPEC A165, Milestone C).
 
-Source: assets/sky/stars.6.json from d3-celestial by Olaf Frohn (BSD 3-Clause,
-assets/sky/LICENSE-d3-celestial; commit 7e720a3 of ofrohn/d3-celestial), every
-star to visual magnitude 6 (5,044, Hipparcos-derived) as GeoJSON points with
-[longitude, latitude] = [right ascension wrapped to +-180 deg, declination] in
-degrees, J2000 (ICRF), plus V magnitude and B-V colour index. Two stars carry
-no colour index; they are written as 0.65 (Sun-like white). Rows are sorted
-brightest first.
+Bright tier (V <= 6.0):
+  Source: assets/sky/stars.6.json from d3-celestial by Olaf Frohn (BSD 3-Clause,
+  assets/sky/LICENSE-d3-celestial; commit 7e720a3 of ofrohn/d3-celestial), every
+  star to visual magnitude 6 (5,044, Hipparcos-derived) as GeoJSON points with
+  [longitude, latitude] = [right ascension wrapped to +-180 deg, declination] in
+  degrees, J2000 (ICRF), plus V magnitude and B-V colour index. Two stars carry
+  no colour index; they are written as 0.65 (Sun-like white). Rows are sorted
+  brightest first.
 
-Usage: python3 tools/stars.py [--check]
+Faint telescopic tier (6.0 < V <= 8.0):
+  Source: stars.8.json at commit 7e720a3 of ofrohn/d3-celestial, cached in
+  ignored build/sky/stars.8.json when fetched with --refresh.
+  Output: assets/sky/stars_faint.bin, little-endian:
+    header (8 bytes): b"SSTF", uint32 count
+    record (8 bytes): uint16 ra_u16, int16 dec_i16, int16 mag_centi, int16 bv_milli
+      ra_u16    = round((ra_deg % 360.0) / 360.0 * 65535.0)
+      dec_i16   = round(clamp(dec_deg, -90.0, 90.0) / 90.0 * 32767.0)
+      mag_centi = round(mag * 100.0)
+      bv_milli  = round(clamp(bv, -0.5, 3.5) * 1000.0)  # default 0.65 -> 650
+  Sorted brightest first (mag ascending), covering only 6.0 < V <= 8.0.
+
+Usage: python3 tools/stars.py [--refresh] [--check]
 """
 import argparse
+import hashlib
 import json
+import struct
 import sys
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "assets" / "sky" / "stars.6.json"
 LICENSE = ROOT / "assets" / "sky" / "LICENSE-d3-celestial"
 OUTPUT = ROOT / "src" / "render" / "star_catalog.inc"
+
+FAINT_URL = "https://raw.githubusercontent.com/ofrohn/d3-celestial/7e720a3/data/stars.8.json"
+FAINT_CACHE = ROOT / "build" / "sky" / "stars.8.json"
+FAINT_OUTPUT = ROOT / "assets" / "sky" / "stars_faint.bin"
+FAINT_MAGIC = b"SSTF"
+FAINT_SHA256 = "11cb45f8ec30d2e8a0b075b48e17fe3bde6953469843a9393eb1e8f36478265b"
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
 
 
 def generate() -> str:
@@ -47,18 +73,114 @@ def generate() -> str:
     )
 
 
+def fetch_faint_source() -> None:
+    if FAINT_CACHE.exists() and FAINT_CACHE.stat().st_size > 0:
+        return
+    FAINT_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    partial = FAINT_CACHE.with_suffix(".part")
+    with urllib.request.urlopen(FAINT_URL, timeout=120) as response, open(partial, "wb") as out:
+        while chunk := response.read(1 << 20):
+            out.write(chunk)
+    partial.replace(FAINT_CACHE)
+
+
+def build_faint() -> tuple[bytes, int]:
+    features = json.loads(FAINT_CACHE.read_text())["features"]
+    faint = [f for f in features if 6.0 < float(f["properties"]["mag"]) <= 8.0]
+    # Brightest first so the renderer can draw a magnitude-limited prefix across chunks.
+    faint.sort(key=lambda feature: float(feature["properties"]["mag"]))
+    chunks = [struct.pack("<4sI", FAINT_MAGIC, len(faint))]
+    for feature in faint:
+        ra_deg, dec_deg = feature["geometry"]["coordinates"]
+        props = feature["properties"]
+        mag = float(props["mag"])
+        bv_raw = props.get("bv")
+        bv = float(bv_raw) if bv_raw not in (None, "") else 0.65
+        ra_u16 = min(65535, max(0, round((float(ra_deg) % 360.0) / 360.0 * 65535.0)))
+        dec_i16 = round(clamp(float(dec_deg), -90.0, 90.0) / 90.0 * 32767.0)
+        mag_centi = round(mag * 100.0)
+        bv_milli = round(clamp(bv, -0.5, 3.5) * 1000.0)
+        chunks.append(struct.pack("<Hhhh", ra_u16, dec_i16, mag_centi, bv_milli))
+    return b"".join(chunks), len(faint)
+
+
+def write_faint() -> None:
+    data, count = build_faint()
+    FAINT_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    partial = FAINT_OUTPUT.with_suffix(".part")
+    partial.write_bytes(data)
+    partial.replace(FAINT_OUTPUT)
+    digest = hashlib.sha256(data).hexdigest()
+    print(f"{FAINT_OUTPUT.relative_to(ROOT)}: {count} stars, {len(data)} bytes, sha256 {digest}")
+
+
+def check_faint() -> bool:
+    rel = FAINT_OUTPUT.relative_to(ROOT)
+    if not FAINT_OUTPUT.is_file():
+        print(f"{rel} is missing; run tools/stars.py --refresh", file=sys.stderr)
+        return False
+    data = FAINT_OUTPUT.read_bytes()
+    if len(data) < 8 or data[:4] != FAINT_MAGIC:
+        print(f"{rel} has invalid header or magic", file=sys.stderr)
+        return False
+    (count,) = struct.unpack_from("<I", data, 4)
+    if count == 0:
+        print(f"{rel} has zero stars", file=sys.stderr)
+        return False
+    if len(data) != 8 + 8 * count:
+        print(f"{rel} size {len(data)} does not match 8 + 8 * {count}", file=sys.stderr)
+        return False
+    prev_mag = -32768
+    for index, (ra_u16, dec_i16, mag_centi, bv_milli) in enumerate(struct.iter_unpack("<Hhhh", data[8:])):
+        if not (0 <= ra_u16 <= 65535):
+            print(f"{rel} record {index} invalid ra_u16 {ra_u16}", file=sys.stderr)
+            return False
+        if not (-32767 <= dec_i16 <= 32767):
+            print(f"{rel} record {index} invalid dec_i16 {dec_i16}", file=sys.stderr)
+            return False
+        if not (600 < mag_centi <= 800):
+            print(f"{rel} record {index} mag_centi {mag_centi} outside (600, 800]", file=sys.stderr)
+            return False
+        if not (-500 <= bv_milli <= 3500):
+            print(f"{rel} record {index} bv_milli {bv_milli} outside [-500, 3500]", file=sys.stderr)
+            return False
+        if mag_centi < prev_mag:
+            print(f"{rel} record {index} mag_centi {mag_centi} is not monotonic after {prev_mag}", file=sys.stderr)
+            return False
+        prev_mag = mag_centi
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != FAINT_SHA256:
+        print(f"{rel} sha256 {digest} does not match pinned {FAINT_SHA256}; run tools/stars.py --refresh", file=sys.stderr)
+        return False
+    print(f"{rel}: {count} stars, {len(data)} bytes, sha256 {digest} OK")
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--refresh", action="store_true", help="fetch stars.8.json into build/sky/ if missing and rebuild stars_faint.bin")
+    parser.add_argument("--check", action="store_true", help="verify generated bright catalog and faint binary offline")
+    args = parser.parse_args()
+    if args.refresh:
+        fetch_faint_source()
+        write_faint()
+        if not args.check:
+            return 0
     text = generate()
-    if parser.parse_args().check:
+    if args.check:
+        ok = True
         if not OUTPUT.exists() or OUTPUT.read_text() != text:
             print(f"{OUTPUT.relative_to(ROOT)} is stale; run tools/stars.py", file=sys.stderr)
-            return 1
-        print(f"{OUTPUT.relative_to(ROOT)} matches the source")
-        return 0
+            ok = False
+        else:
+            print(f"{OUTPUT.relative_to(ROOT)} matches the source")
+        if not check_faint():
+            ok = False
+        return 0 if ok else 1
     OUTPUT.write_text(text)
     print(f"{OUTPUT.relative_to(ROOT)}: {text.count('f},')} stars")
+    if FAINT_CACHE.exists():
+        write_faint()
     return 0
 
 

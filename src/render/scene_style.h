@@ -47,11 +47,12 @@ typedef enum RenderTextureSlot {
     RENDER_TEXTURE_TRITON = 25,
     RENDER_TEXTURE_PLUTO = 26,
     RENDER_TEXTURE_CHARON = 27,
-    /* Relief (tangent-space normal) maps from measured topography (A164). */
+    /* Relief (tangent-space normal) maps from measured topography (A164, C9). */
     RENDER_TEXTURE_MOON_RELIEF = 28,
     RENDER_TEXTURE_MARS_RELIEF = 29,
     RENDER_TEXTURE_MERCURY_RELIEF = 30,
-    RENDER_TEXTURE_COUNT = 31
+    RENDER_TEXTURE_VESTA_RELIEF = 31,
+    RENDER_TEXTURE_COUNT = 32
 } RenderTextureSlot;
 
 /* File name (no directory) of a slot, or NULL for an invalid slot. */
@@ -59,10 +60,13 @@ const char *render_texture_file(RenderTextureSlot slot);
 /* The surface map a body wears, or RENDER_TEXTURE_NONE for bodies without a
  * source-backed map (they stay honest lit colours rather than borrowed art). */
 RenderTextureSlot render_texture_for_body(BodyId id);
-/* The relief map a body wears (SPEC A164: LOLA, MOLA and MESSENGER heights
- * as tangent-space normals, built by tools/relief_maps.py), or
+/* The relief map a body wears (SPEC A164, C9: LOLA, MOLA, MESSENGER and Dawn
+ * heights as tangent-space normals, built by tools/relief_maps.py), or
  * RENDER_TEXTURE_NONE. */
 RenderTextureSlot render_relief_for_body(BodyId id);
+/* Subtle icy specular sheen strength (0 = none): Europa and Enceladus wear
+ * young water-ice crusts that catch specular glint; other bodies stay 0. */
+float render_icy_sheen_for_body(BodyId id);
 
 /* Atmosphere rim glow: tint (0-1 RGB) and strength (0 = airless). */
 typedef struct RenderAtmosphere {
@@ -454,11 +458,31 @@ bool render_star(size_t index, Vec3d *direction, float *magnitude, float *bv);
 /* Faintest magnitude drawn for a vertical field of `fovy_degrees`: 4.5 from
  * 30 degrees up (the sky map already carries the faint stars as a glow, and
  * each catalogue point costs fill rate: drawing all 5,044 halved a software
- * renderer's frame rate), rising smoothly in log field to 6 at 3 degrees and
- * below, so a narrowing field reveals fainter stars, as a telescope does. */
+ * renderer's frame rate), rising smoothly in log field to 8.0 at 1 degree and
+ * below, so a narrowing telescope field reveals faint stars down to V = 8.0. */
 double render_star_limit_magnitude(double fovy_degrees);
 /* How many catalogue stars (stored brightest first) reach that limit. */
 size_t render_star_draw_count(double fovy_degrees);
+
+/* Faint telescopic star catalogue (6.0 < V <= 8.0, "SSTF" binary in
+ * assets/sky/stars_faint.bin). Chunked into <= 16,000-quad meshes (<= 64,000
+ * vertices) to stay within 16-bit WebGL vertex indices, and drawn only when
+ * vertical field of view is below 15 degrees so wide views keep 921 stars. */
+#define RENDER_FAINT_STAR_CHUNK_CAPACITY 16000u
+#define RENDER_FAINT_STAR_MAX_CHUNKS 8u
+#define RENDER_FAINT_STAR_CAPACITY (RENDER_FAINT_STAR_CHUNK_CAPACITY * RENDER_FAINT_STAR_MAX_CHUNKS)
+#define RENDER_FAINT_STAR_DRAW_MAX_FOVY 15.0
+
+typedef struct RenderFaintStar {
+    Vec3d direction;
+    float magnitude, bv;
+    short mag_centi;
+} RenderFaintStar;
+
+bool render_faint_stars_header(const unsigned char *bytes, size_t length, size_t capacity, size_t *out_count);
+size_t render_faint_stars_decode(const unsigned char *bytes, size_t length, RenderFaintStar *out, size_t capacity);
+int render_faint_star_chunks(size_t total, size_t chunk_capacity, size_t *chunk_counts, int max_chunks);
+size_t render_faint_star_draw_count(const short *mag_centi, size_t total, double limit_magnitude);
 /* How a star is drawn: a soft point `radius_px` CSS pixels in half-width with
  * peak `intensity` (0-1) and colour `r, g, b` (0-1). Flux follows Pogson's
  * scale, 10^(-0.4 m); size and intensity grow with its logarithm (log10 of
@@ -539,6 +563,13 @@ float render_sun_glare_strength(double disc_pixels);
 /* Normalized glow intensity at fraction `r` (0 = centre, 1 = edge) of the
  * Sun's halo billboard; 0 at and beyond the edge. */
 float render_glow_intensity(double r);
+/* Normalized inner K-corona intensity at fraction `r` (0 = centre, 1 = edge
+ * at 2.2 R_sun) of the permanent solar corona billboard; 0 at and beyond 1. */
+float render_sun_corona_intensity(double r);
+/* Width in render units of the Sun's wide glare billboard: at least 7 R_sun
+ * close up, with an angular floor in wide-field From Earth views so the Sun
+ * keeps its presence across 40-70 deg skies without bloating zoomed views. */
+float render_sun_glare_size(double sun_radius, double reference_distance, double fovy_degrees, bool from_earth);
 
 /* UV sphere with radius 1, +Y north. Longitude λ (east-positive) maps to
  * position (cos λ cos φ, sin φ, -sin λ cos φ), matching the simulation's

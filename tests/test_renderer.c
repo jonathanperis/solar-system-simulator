@@ -658,8 +658,53 @@ static void test_scale_morph_blends_sizes_and_places(void)
     assert(vec3d_length(vec3d_sub(renderer_body_position(&system, moon, RENDER_SCALE_REAL), m_real)) < 1e-12);
 }
 
+static void test_vesta_relief_and_icy_sheen_mapping(void)
+{
+    assert(RENDER_TEXTURE_VESTA_RELIEF == 31);
+    assert(RENDER_TEXTURE_COUNT == 32);
+    assert(render_relief_for_body(BODY_ID_VESTA) == RENDER_TEXTURE_VESTA_RELIEF);
+    assert(strcmp(render_texture_file(RENDER_TEXTURE_VESTA_RELIEF), "vesta_relief.jpg") == 0);
+    assert(render_icy_sheen_for_body(BODY_ID_EUROPA) > 0.0f);
+    assert(render_icy_sheen_for_body(BODY_ID_ENCELADUS) > 0.0f);
+    assert(render_icy_sheen_for_body(BODY_ID_IO) == 0.0f);
+    assert(render_icy_sheen_for_body(BODY_ID_GANYMEDE) == 0.0f);
+    assert(render_icy_sheen_for_body(BODY_ID_CALLISTO) == 0.0f);
+    assert(render_icy_sheen_for_body(BODY_ID_TITAN) == 0.0f);
+}
+
+static void test_faint_star_loader_validation_and_chunk_slicing(void)
+{
+    assert(sizeof(((RenderResources *)0)->faint_star_meshes) == 8 * sizeof(Mesh));
+    assert(sizeof(((RenderResources *)0)->faint_star_mesh_counts) == 8 * sizeof(int));
+    assert(sizeof(((RenderResources *)0)->faint_star_counts) == 8 * sizeof(size_t));
+    assert(sizeof(((RenderResources *)0)->corona) == sizeof(Texture2D));
+
+    /* Reject malformed headers/payloads cleanly. */
+    unsigned char bad[16] = {'B', 'A', 'D', '!', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    size_t count = 99;
+    assert(!render_faint_stars_header(bad, sizeof(bad), RENDER_FAINT_STAR_CAPACITY, &count));
+    unsigned char empty[8] = {'S', 'S', 'T', 'F', 0, 0, 0, 0};
+    assert(!render_faint_stars_header(empty, sizeof(empty), RENDER_FAINT_STAR_CAPACITY, &count));
+    unsigned char truncated[12] = {'S', 'S', 'T', 'F', 1, 0, 0, 0, 0, 0, 0, 0};
+    assert(!render_faint_stars_header(truncated, sizeof(truncated), RENDER_FAINT_STAR_CAPACITY, &count));
+
+    /* Only draw faint stars when fovy < 15 deg; slice matches chunk boundaries. */
+    assert(render_star_limit_magnitude(15.0) < 6.0);
+    assert(render_star_limit_magnitude(45.0) == 4.5);
+    assert(render_star_limit_magnitude(0.5) == 8.0);
+    const short mags[5] = {605, 620, 680, 740, 800};
+    assert(render_faint_star_draw_count(mags, 5, render_star_limit_magnitude(15.0)) == 0);
+    assert(render_faint_star_draw_count(mags, 5, 6.80) == 3);
+    assert(render_faint_star_draw_count(mags, 5, render_star_limit_magnitude(0.5)) == 5);
+    size_t chunks[RENDER_FAINT_STAR_MAX_CHUNKS] = {0};
+    int n_chunks = render_faint_star_chunks(40000, RENDER_FAINT_STAR_CHUNK_CAPACITY, chunks, RENDER_FAINT_STAR_MAX_CHUNKS);
+    assert(n_chunks == 3 && chunks[0] == 16000 && chunks[1] == 16000 && chunks[2] == 8000);
+}
+
 int main(void)
 {
+    test_vesta_relief_and_icy_sheen_mapping();
+    test_faint_star_loader_validation_and_chunk_slicing();
     test_scale_morph_blends_sizes_and_places();
     test_navigation_neighbors_hop_through_the_family_tree();
     test_charon_casts_no_shadow_on_pluto_in_2026();

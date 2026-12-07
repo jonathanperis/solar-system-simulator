@@ -14,7 +14,7 @@ test('the cinematic renderer loads every texture without console errors', async 
   await expect(canvas).toHaveAttribute('data-textures', /^(\d+)\/\1$/, { timeout: 45000 });
   const [loaded, total] = (await canvas.getAttribute('data-textures'))!.split('/').map(Number);
   expect(loaded).toBe(total);
-  expect(total).toBe(31); // 14 Solar System Scope maps + 14 USGS moon maps (A109) + 3 relief maps (A164)
+  expect(total).toBe(32); // 14 Solar System Scope maps + 14 USGS moon maps (A109) + 4 relief maps (A164, C9)
   expect(problems).toEqual([]);
 });
 
@@ -23,7 +23,7 @@ test('missing textures fall back to lit colours and the simulation keeps running
   await page.goto(base);
   await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
   const canvas = page.locator('canvas').first();
-  await expect(canvas).toHaveAttribute('data-textures', '0/31', { timeout: 45000 });
+  await expect(canvas).toHaveAttribute('data-textures', '0/32', { timeout: 45000 });
   const elapsed = page.locator('[data-runtime-elapsed]');
   const before = await elapsed.textContent();
   await expect.poll(async () => elapsed.textContent(), { timeout: 10000 }).not.toBe(before);
@@ -210,6 +210,30 @@ test('arrows, address, Back, search, tour and follow drive navigation', async ({
   await follow.click();
   await expect(follow).toBeChecked();
   await expect(follow).toBeChecked();
+});
+
+test('the telescopic faint-star catalog loads after textures without console errors', async ({ page }) => {
+  const problems: string[] = [];
+  page.on('console', message => { if (message.type() === 'error' || /Content Security Policy|Refused to/i.test(message.text())) problems.push(message.text()); });
+  page.on('pageerror', error => problems.push(error.message));
+  await page.goto(base);
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
+  const canvas = page.locator('canvas').first();
+  await expect(canvas).toHaveAttribute('data-textures', '32/32', { timeout: 45000 });
+  await expect(canvas).toHaveAttribute('data-faint-stars', 'loaded', { timeout: 60000 });
+  expect(problems).toEqual([]);
+});
+
+test('missing faint stars fall back gracefully and the simulation keeps running', async ({ page }) => {
+  await page.route(/\/sky\/stars_faint\.bin$/, route => route.fulfill({ status: 404, body: '' }));
+  await page.goto(base);
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
+  const canvas = page.locator('canvas').first();
+  await expect(canvas).toHaveAttribute('data-faint-stars', 'unavailable', { timeout: 60000 });
+  const elapsed = page.locator('[data-runtime-elapsed]');
+  const before = await elapsed.textContent();
+  await expect.poll(async () => elapsed.textContent(), { timeout: 10000 }).not.toBe(before);
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
 });
 
 // SPEC A121: the small-body sample loads after the textures and the cloud

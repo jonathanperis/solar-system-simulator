@@ -1,38 +1,56 @@
-"""Build the relief (tangent-space normal) maps in assets/textures/ (SPEC A164).
+"""Build the relief (tangent-space normal) maps in assets/textures/ (SPEC A164, C9).
 
-Sources are measured global topography, all public-domain NASA/USGS works:
+Sources are measured global topography, all public-domain NASA/USGS/DLR works:
 
   Moon     LRO LOLA, 16 px/degree float32 kilometres (NASA SVS CGI Moon Kit,
            ldem_16.tif; area-averaged from the LOLA LDEM).
   Mars     MGS MOLA MEGDR, 16 px/degree big-endian int16 metres
            (PDS Geosciences Node, megt90n000eb.img; left edge 0 E).
-  Mercury  MESSENGER USGS global DEM 665 m, little-endian int16 metres
+  Mercury  MESSENGER USGS global DEM 665 m, little-endian int16
            (USGS Astrogeology, PDS Imaging Node bucket). The file is 530 MB
            of uncompressed strips, so only the rows needed are range-read
            (two per output row, ~94 MB).
+  Vesta    Dawn FC/HAMO DLR global DTM, 48 px/degree little-endian float32
+           planetocentric radii in metres (PDS Imaging Node bucket). The file is
+           597 MB of uncompressed strips, range-read at two rows per output row
+           (~142 MB). Because the DLR DTM stores total radius from Vesta's
+           centre rather than elevation above an areoid, the best-fit degree-2
+           triaxial ellipsoid is subtracted before computing slopes so flat
+           terrain on our sphere stays neutral instead of saturating with
+           Vesta's ~55 km oblate flattening.
 
-Each height field is reduced to 2048 x 1024 (Mercury 1024 x 512) by area averaging, recentred on
-longitude 0 with east to the right (the layout render_build_sphere expects),
-turned into slopes on the sphere (east: dh / (R cos(lat) dlon), north:
-dh / (R dlat)) and stored as a tangent-space normal (east, north, up) in RGB,
-n = normalize(-k dh/dx, -k dh/dy, 1), encoded n * 0.5 + 0.5. At ~5 km per
-texel the true slopes of all but the largest structures are a few degrees, so
-the relief is exaggerated by k (RELIEF_EXAGGERATION below) to read on screen;
-the shapes and their placement are measured, the height scale is
-presentation. Near the poles, where a texel's east-west width shrinks to
-nothing, the east slope is faded out with cos(latitude).
+Each height field is reduced to 2048 x 1024 by area averaging (with normalized
+convolution across any nodata pixels so missing tiles never leave dark seams),
+recentred on longitude 0 with east to the right (the layout render_build_sphere
+expects), turned into slopes on the sphere (east: dh / (R cos(lat) dlon),
+north: dh / (R dlat)) and stored as a tangent-space normal (east, north, up) in
+RGB, n = normalize(-k dh/dx, -k dh/dy, 1), encoded n * 0.5 + 0.5. On planets
+(~5 km per texel) true slopes are a few degrees, so relief is exaggerated by
+k = 4.0; Vesta's craters and Rheasilvia scarps span ~5-8% of its 261 km radius
+already, so k = 1.0 preserves true slopes without clipping. The shapes and
+their placement are measured; the height scale is presentation. Near the poles,
+where a texel's east-west width shrinks to nothing, the east slope is faded
+out with cos(latitude).
 
 Usage:
-  python3 tools/relief_maps.py            # convert from the cache in build/relief-maps/
-  python3 tools/relief_maps.py --refresh  # download missing sources first (~200 MB)
+  python3 tools/relief_maps.py                     # convert from build/relief-maps/
+  python3 tools/relief_maps.py --refresh           # download missing sources first
+  python3 tools/relief_maps.py --only vesta mercury
 """
 import argparse
+import array
 import concurrent.futures
+import http.client
+import json
 import math
 import struct
 import sys
+import threading
+import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
 from PIL import Image
 
@@ -45,16 +63,29 @@ RELIEF_EXAGGERATION = 4.0
 MOON_URL = "https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/ldem_16.tif"
 MARS_URL = "https://pds-geosciences.wustl.edu/mgs/mgs-m-mola-5-megdr-l3-v1/mgsl_300x/meg016/megt90n000eb.img"
 MERCURY_URL = "https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Mercury_Messenger_USGS_DEM_Global_665m_v2.tif"
+VESTA_URL = "https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Vesta_Dawn_HAMO_DTM_DLR_Global_48ppd.tif"
 
-# name, mean radius (m) for the slope scale, left-edge east longitude, size.
-# Mercury is rarely framed up close, so its map is halved to save download.
+
+class BodyReliefSpec(NamedTuple):
+    radius_m: float
+    left_east: float
+    size: tuple[int, int]
+    exaggeration: float
+    detrend_ellipsoid: bool
+
+
 BODIES = {
-    "moon": (1737.4e3, -180.0, SIZE),
-    "mars": (3389.5e3, 0.0, SIZE),
-    # The DEM's equirectangular projection is centred on 180 E, so its
-    # left edge (tiepoint -pi R) is 0 E: Caloris (31 N, 170 E) sits there.
-    "mercury": (2439.4e3, 0.0, (1024, 512)),
+    "moon": BodyReliefSpec(1737.4e3, -180.0, SIZE, RELIEF_EXAGGERATION, False),
+    "mars": BodyReliefSpec(3389.5e3, 0.0, SIZE, RELIEF_EXAGGERATION, False),
+    # The DEM's equirectangular projection is centred on 180 E (GeoKey 3088),
+    # so its left edge (tiepoint -pi R) is 0 E: Caloris (31 N, 170 E) wraps there.
+    "mercury": BodyReliefSpec(2439.4e3, 0.0, SIZE, RELIEF_EXAGGERATION, False),
+    # DLR HAMO DTM is SimpleCylindrical centred on 0 E (left edge -180 E),
+    # holding total planetocentric radius in float32 metres (212-293 km).
+    "vesta": BodyReliefSpec(261385.0, -180.0, SIZE, 1.0, True),
 }
+
+_HTTP_LOCAL = threading.local()
 
 
 def fetch(url: str, path: Path) -> None:
@@ -69,23 +100,45 @@ def fetch(url: str, path: Path) -> None:
 
 
 def read_range(url: str, start: int, length: int) -> bytes:
-    request = urllib.request.Request(url, headers={"Range": f"bytes={start}-{start + length - 1}"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        data = response.read()
-    if len(data) != length:
-        raise RuntimeError(f"short range read at {start}: {len(data)} of {length} bytes")
-    return data
+    """Range-read bytes over a thread-local keep-alive HTTP/1.1 connection."""
+    parsed = urllib.parse.urlsplit(url)
+    target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    for attempt in range(4):
+        conns = getattr(_HTTP_LOCAL, "conns", None)
+        if conns is None:
+            conns = {}
+            _HTTP_LOCAL.conns = conns
+        key = (parsed.scheme, parsed.netloc)
+        conn = conns.get(key)
+        if conn is None:
+            cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+            conn = cls(parsed.netloc, timeout=60)
+            conns[key] = conn
+        try:
+            conn.request("GET", target, headers={"Range": f"bytes={start}-{start + length - 1}"})
+            response = conn.getresponse()
+            data = response.read()
+            if response.status not in (200, 206) or len(data) != length:
+                raise RuntimeError(f"short range read at {start}: HTTP {response.status}, {len(data)} of {length} bytes")
+            return data
+        except Exception:
+            conn.close()
+            conns.pop(key, None)
+            if attempt == 3:
+                raise
+            time.sleep(0.25 * (attempt + 1))
+    raise AssertionError("unreachable")
 
 
 def tiff_layout(head: bytes, url: str) -> dict:
-    """Width, height, strip offsets and rows per strip of a classic or Big
-    TIFF holding one uncompressed band (the only layout these sources use)."""
+    """Width, height, strip offsets, rows per strip, sample format and nodata
+    of a classic or BigTIFF holding one uncompressed band."""
     order = "<" if head[:2] == b"II" else ">"
     big = struct.unpack(order + "H", head[2:4])[0] == 43
     offset = struct.unpack(order + ("Q" if big else "I"), head[8:16] if big else head[4:8])[0]
     count_size, entry_size = (8, 20) if big else (2, 12)
     count = struct.unpack(order + ("Q" if big else "H"), head[offset:offset + count_size])[0]
-    sizes = {3: 2, 4: 4, 16: 8}
+    sizes = {2: 1, 3: 2, 4: 4, 16: 8}
     tags = {}
     for k in range(count):
         entry = head[offset + count_size + k * entry_size: offset + count_size + (k + 1) * entry_size]
@@ -93,61 +146,247 @@ def tiff_layout(head: bytes, url: str) -> dict:
         n = struct.unpack(order + ("Q" if big else "I"), entry[4:12] if big else entry[4:8])[0]
         value = entry[12:20] if big else entry[8:12]
         if kind not in sizes:
-            continue  # only the integer tags below are needed
+            continue  # only ASCII and integer tags below are needed
         width = sizes[kind]
         if n * width <= len(value):
-            items = [struct.unpack(order + {2: "H", 4: "I", 8: "Q"}[width], value[i * width:(i + 1) * width])[0] for i in range(n)]
+            blob = value[:n * width]
         else:
             where = struct.unpack(order + ("Q" if big else "I"), value[:8] if big else value[:4])[0]
             blob = head[where:where + n * width] if where + n * width <= len(head) else read_range(url, where, n * width)
-            items = list(struct.unpack(order + {2: "H", 4: "I", 8: "Q"}[width] * n, blob))
-        tags[tag] = items
+        if kind == 2:
+            tags[tag] = blob.rstrip(b"\x00").decode("ascii", errors="replace").strip()
+        else:
+            tags[tag] = list(struct.unpack(order + {2: "H", 4: "I", 8: "Q"}[width] * n, blob))
     if tags.get(259, [1])[0] != 1:
         raise RuntimeError("compressed TIFF: unsupported")
-    return {"order": order, "width": tags[256][0], "height": tags[257][0], "offsets": tags[273],
-            "rows_per_strip": tags.get(278, [tags[257][0]])[0], "bits": tags[258][0]}
+    nodata = None
+    if 42113 in tags:
+        try:
+            nodata = float(tags[42113])
+        except ValueError:
+            nodata = None
+    return {
+        "order": order,
+        "width": tags[256][0],
+        "height": tags[257][0],
+        "offsets": tags[273],
+        "rows_per_strip": tags.get(278, [tags[257][0]])[0],
+        "bits": tags[258][0],
+        "sample_format": tags.get(339, [1])[0],  # 1=uint, 2=int, 3=float
+        "nodata": nodata,
+    }
 
 
-def mercury_rows() -> Image.Image:
-    """Range-read two rows per output row of the USGS DEM (int16 metres)."""
-    path = CACHE / "mercury_rows.raw"
-    head = read_range(MERCURY_URL, 0, 1 << 20)
-    layout = tiff_layout(head, MERCURY_URL)
+def _raw_format(layout: dict) -> tuple[str, int, str]:
+    """Return Pillow raw mode, bytes per sample, and struct format char."""
+    order = layout["order"]
+    bits = layout["bits"]
+    sf = layout["sample_format"]
+    big_endian = order == ">"
+    if bits == 32 and sf == 3:
+        return ("F;32BF" if big_endian else "F;32F"), 4, order + "f"
+    if bits == 16 and sf in (1, 2):
+        if sf == 1:
+            return ("F;16B" if big_endian else "F;16"), 2, order + "H"
+        return ("F;16BS" if big_endian else "F;16S"), 2, order + "h"
+    raise RuntimeError(f"unsupported TIFF sample format: bits={bits}, sample_format={sf}")
+
+
+def range_read_rows(name: str, url: str, target_height: int, refresh: bool) -> tuple[Image.Image, float | None]:
+    """Range-read two rows per output row from a large uncompressed GeoTIFF."""
+    raw_path = CACHE / f"{name}_rows.raw"
+    meta_path = CACHE / f"{name}_rows.json"
+    row_count = target_height * 2
+    if not refresh and raw_path.exists() and meta_path.exists():
+        meta = json.loads(meta_path.read_text())
+        expected = meta["row_count"] * meta["width"] * meta["sample_bytes"]
+        if meta["row_count"] == row_count and raw_path.stat().st_size == expected:
+            return Image.frombytes("F", (meta["width"], row_count), raw_path.read_bytes(), "raw", meta["raw_mode"]), meta["nodata"]
+    if not refresh:
+        raise FileNotFoundError(f"missing {raw_path}; run with --refresh")
+
+    head = read_range(url, 0, 1 << 20)
+    layout = tiff_layout(head, url)
     width, height = layout["width"], layout["height"]
-    rows = [min(height - 1, int((y + 0.5) * height / (SIZE[1] * 2))) for y in range(SIZE[1] * 2)]
-    if not (path.exists() and path.stat().st_size == len(rows) * width * 2):
+    raw_mode, sample_bytes, _ = _raw_format(layout)
+    row_bytes_len = width * sample_bytes
+    rows = [min(height - 1, int((y + 0.5) * height / row_count)) for y in range(row_count)]
+    if not (raw_path.exists() and raw_path.stat().st_size == len(rows) * row_bytes_len):
         CACHE.mkdir(parents=True, exist_ok=True)
 
-        def row_bytes(row: int) -> bytes:
+        def fetch_row(row: int) -> bytes:
             strip, within = divmod(row, layout["rows_per_strip"])
-            return read_range(MERCURY_URL, layout["offsets"][strip] + within * width * 2, width * 2)
+            return read_range(url, layout["offsets"][strip] + within * row_bytes_len, row_bytes_len)
 
-        with concurrent.futures.ThreadPoolExecutor(16) as pool:
-            data = list(pool.map(row_bytes, rows))
-        path.with_suffix(".part").write_bytes(b"".join(data))
-        path.with_suffix(".part").replace(path)
-    raw = "F;16S" if layout["order"] == "<" else "F;16BS"
-    return Image.frombytes("F", (width, len(rows)), path.read_bytes(), "raw", raw)
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            data = list(pool.map(fetch_row, rows))
+        partial = raw_path.with_suffix(".part")
+        partial.write_bytes(b"".join(data))
+        partial.replace(raw_path)
+    meta = {
+        "width": width,
+        "row_count": row_count,
+        "sample_bytes": sample_bytes,
+        "raw_mode": raw_mode,
+        "nodata": layout["nodata"],
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    return Image.frombytes("F", (width, row_count), raw_path.read_bytes(), "raw", raw_mode), layout["nodata"]
 
 
-def height_field(name: str) -> Image.Image:
-    """Heights in metres as a 32-bit float image, before recentring."""
+def _is_nodata(value: float, nodata: float | None) -> bool:
+    if not math.isfinite(value):
+        return True
+    if nodata is None:
+        return False
+    tol = max(1e-6 * abs(nodata), 1e-6) if abs(nodata) > 1e6 else 0.5
+    return abs(value - nodata) <= tol
+
+
+def _resize_clean(image: Image.Image, size: tuple[int, int], nodata: float | None) -> Image.Image:
+    """Area-average heights to `size`, masking and filling any nodata cleanly."""
+    raw = array.array("f")
+    raw.frombytes(image.tobytes())
+    lo, hi = image.getextrema()
+    needs_clean = not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(sum(raw)))
+    if not needs_clean and nodata is not None:
+        tol = max(1e-6 * abs(nodata), 1e-6) if abs(nodata) > 1e6 else 0.5
+        if lo <= nodata + tol and hi >= nodata - tol:
+            needs_clean = True
+    if not needs_clean:
+        return image.resize(size, Image.Resampling.BOX)
+
+    valid = array.array("f", [0.0]) * len(raw)
+    clean = array.array("f", raw)
+    has_invalid = False
+    for i, v in enumerate(raw):
+        if _is_nodata(v, nodata):
+            clean[i] = 0.0
+            has_invalid = True
+        else:
+            valid[i] = 1.0
+    if not has_invalid:
+        return image.resize(size, Image.Resampling.BOX)
+
+    clean_img = Image.frombytes("F", image.size, clean.tobytes())
+    mask_img = Image.frombytes("F", image.size, valid.tobytes())
+    clean_box = clean_img.resize(size, Image.Resampling.BOX)
+    mask_box = mask_img.resize(size, Image.Resampling.BOX)
+    sum_px = list(getattr(clean_box, "get_flattened_data", clean_box.getdata)())
+    cov_px = list(getattr(mask_box, "get_flattened_data", mask_box.getdata)())
+
+    w, h = size
+    out = [None] * (w * h)
+    total = 0.0
+    count = 0
+    for idx, (s, c) in enumerate(zip(sum_px, cov_px)):
+        if c > 1e-6:
+            v = s / c
+            out[idx] = v
+            total += v
+            count += 1
+    mean = total / count if count else 0.0
+    work = [v if v is not None else mean for v in out]
+    if count < w * h:
+        # Harmonic relaxation with wrapped longitude so missing cells glide smoothly.
+        for _ in range(32):
+            nxt = list(work)
+            for y in range(h):
+                up, dn = max(y - 1, 0), min(y + 1, h - 1)
+                row = y * w
+                for x in range(w):
+                    if out[row + x] is not None:
+                        continue
+                    nxt[row + x] = 0.25 * (
+                        work[row + (x - 1) % w] + work[row + (x + 1) % w] + work[up * w + x] + work[dn * w + x]
+                    )
+            work = nxt
+    res = Image.new("F", size)
+    res.putdata(work)
+    return res
+
+
+def _subtract_ellipsoid(heights: Image.Image) -> Image.Image:
+    """Remove the cos(lat)-weighted best-fit degree <= 2 spherical harmonic
+    shape (triaxial ellipsoid + offset) so raw radii read as local relief."""
+    w, h = heights.size
+    px = list(getattr(heights, "get_flattened_data", heights.getdata)())
+    d_lon, d_lat = 2 * math.pi / w, math.pi / h
+    A = [[0.0] * 9 for _ in range(9)]
+    b = [0.0] * 9
+    for y in range(0, h, 4):
+        lat = math.pi / 2 - (y + 0.5) * d_lat
+        sl, cl = math.sin(lat), math.cos(lat)
+        for x in range(0, w, 4):
+            lon = -math.pi + (x + 0.5) * d_lon
+            clon, slon = math.cos(lon), math.sin(lon)
+            c2lon, s2lon = math.cos(2 * lon), math.sin(2 * lon)
+            phi = (1.0, sl, cl * clon, cl * slon, 1.5 * sl * sl - 0.5, cl * cl * c2lon, cl * cl * s2lon, sl * cl * clon, sl * cl * slon)
+            val = px[y * w + x]
+            for i in range(9):
+                b[i] += cl * phi[i] * val
+                for j in range(9):
+                    A[i][j] += cl * phi[i] * phi[j]
+    for i in range(9):
+        piv = max(range(i, 9), key=lambda r: abs(A[r][i]))
+        A[i], A[piv] = A[piv], A[i]
+        b[i], b[piv] = b[piv], b[i]
+        for r in range(i + 1, 9):
+            f = A[r][i] / A[i][i]
+            for c in range(i, 9):
+                A[r][c] -= f * A[i][c]
+            b[r] -= f * b[i]
+    coeffs = [0.0] * 9
+    for i in range(8, -1, -1):
+        coeffs[i] = (b[i] - sum(A[i][c] * coeffs[c] for c in range(i + 1, 9))) / A[i][i]
+
+    detrended = [0.0] * (w * h)
+    for y in range(h):
+        lat = math.pi / 2 - (y + 0.5) * d_lat
+        sl, cl = math.sin(lat), math.cos(lat)
+        for x in range(w):
+            lon = -math.pi + (x + 0.5) * d_lon
+            clon, slon = math.cos(lon), math.sin(lon)
+            c2lon, s2lon = math.cos(2 * lon), math.sin(2 * lon)
+            phi = (1.0, sl, cl * clon, cl * slon, 1.5 * sl * sl - 0.5, cl * cl * c2lon, cl * cl * s2lon, sl * cl * clon, sl * cl * slon)
+            detrended[y * w + x] = px[y * w + x] - sum(coeffs[i] * phi[i] for i in range(9))
+    out = Image.new("F", (w, h))
+    out.putdata(detrended)
+    return out
+
+
+def height_field(name: str, spec: BodyReliefSpec, refresh: bool) -> tuple[Image.Image, float | None]:
+    """Heights in metres as a 32-bit float image and optional nodata value."""
     if name == "moon":
         path = CACHE / "ldem_16.tif"
+        if refresh:
+            fetch(MOON_URL, path)
+        if not path.exists():
+            raise FileNotFoundError(f"missing {path}; run with --refresh")
         data = path.read_bytes()
         layout = tiff_layout(data, MOON_URL)  # its directory sits at the end
         width, height = layout["width"], layout["height"]
+        raw_mode, sample_bytes, _ = _raw_format(layout)
         rows = bytearray()
         for row in range(height):
             strip, within = divmod(row, layout["rows_per_strip"])
-            start = layout["offsets"][strip] + within * width * 4
-            rows += data[start:start + width * 4]
-        raw = "F;32F" if layout["order"] == "<" else "F;32BF"
-        image = Image.frombytes("F", (width, height), bytes(rows), "raw", raw)
-        return image.point(lambda km: km * 1000.0)
+            start = layout["offsets"][strip] + within * width * sample_bytes
+            rows += data[start:start + width * sample_bytes]
+        image = Image.frombytes("F", (width, height), bytes(rows), "raw", raw_mode)
+        nodata = layout["nodata"]
+        return image.point(lambda km: km * 1000.0), (nodata * 1000.0 if nodata is not None else None)
     if name == "mars":
-        return Image.frombytes("F", (5760, 2880), (CACHE / "megt90n000eb.img").read_bytes(), "raw", "F;16BS")
-    return mercury_rows()
+        path = CACHE / "megt90n000eb.img"
+        if refresh:
+            fetch(MARS_URL, path)
+        if not path.exists():
+            raise FileNotFoundError(f"missing {path}; run with --refresh")
+        return Image.frombytes("F", (5760, 2880), path.read_bytes(), "raw", "F;16BS"), -32768.0
+    if name == "mercury":
+        return range_read_rows("mercury", MERCURY_URL, spec.size[1], refresh)
+    if name == "vesta":
+        return range_read_rows("vesta", VESTA_URL, spec.size[1], refresh)
+    raise ValueError(f"unknown body: {name}")
 
 
 def recentre(image: Image.Image, left_east: float) -> Image.Image:
@@ -161,13 +400,13 @@ def recentre(image: Image.Image, left_east: float) -> Image.Image:
     return rolled
 
 
-def normal_map(heights: Image.Image, radius_m: float) -> Image.Image:
+def normal_map(heights: Image.Image, radius_m: float, exaggeration: float) -> Image.Image:
     width, height = heights.size
     h = list(heights.get_flattened_data()) if hasattr(heights, "get_flattened_data") else list(heights.getdata())
     d_lon = 2 * math.pi / width
     d_lat = math.pi / height
     out = bytearray(width * height * 3)
-    k = RELIEF_EXAGGERATION
+    k = exaggeration
     for y in range(height):
         latitude = math.pi / 2 - (y + 0.5) * d_lat
         cos_lat = math.cos(latitude)
@@ -191,15 +430,20 @@ def normal_map(heights: Image.Image, radius_m: float) -> Image.Image:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--refresh", action="store_true", help="download missing sources into build/relief-maps/")
+    parser.add_argument("--only", nargs="+", choices=list(BODIES), help="regenerate only the named maps")
     args = parser.parse_args()
-    if args.refresh:
-        fetch(MOON_URL, CACHE / "ldem_16.tif")
-        fetch(MARS_URL, CACHE / "megt90n000eb.img")
-        mercury_rows()
-    for name, (radius, left_east, size) in BODIES.items():
-        heights = height_field(name).resize(size, Image.Resampling.BOX)
-        heights = recentre(heights, left_east)
-        image = normal_map(heights, radius)
+    selected = [(name, BODIES[name]) for name in (args.only or BODIES)]
+    for name, spec in selected:
+        try:
+            raw_heights, nodata = height_field(name, spec, args.refresh)
+        except FileNotFoundError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        heights = _resize_clean(raw_heights, spec.size, nodata)
+        heights = recentre(heights, spec.left_east)
+        if spec.detrend_ellipsoid:
+            heights = _subtract_ellipsoid(heights)
+        image = normal_map(heights, spec.radius_m, spec.exaggeration)
         target = OUTPUT / f"{name}_relief.jpg"
         image.save(target, "JPEG", quality=90, subsampling=0, optimize=True)
         print(f"{target.relative_to(ROOT)}: {image.width} x {image.height}, {target.stat().st_size // 1024} KB")
