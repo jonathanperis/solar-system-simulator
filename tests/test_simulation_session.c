@@ -301,6 +301,20 @@ static void test_run_until_stops_on_the_target_within_one_tick(void)
         simulation_session_run_until(&speedy, 7.0 * SOLAR_DAY_SECONDS);
         for (int frame = 0; frame < 900 && !speedy.paused; ++frame) simulation_session_update(&speedy, 1.0 / 60.0);
         assert(speedy.paused && speedy.speed_preset == 1);
+        /* A manual speed change mid-run is preserved on arrival and pause,
+         * while an out-of-range speed call leaves the return speed intact. */
+        simulation_session_run_until(&speedy, 8.0 * SOLAR_DAY_SECONDS);
+        simulation_session_set_speed(&speedy, 99);
+        assert(speedy.run_return_speed == 1 && speedy.speed_preset == SOLAR_SPEED_PRESET_COUNT - 1);
+        simulation_session_set_speed(&speedy, 2);
+        assert(speedy.run_return_speed == -1 && speedy.speed_preset == 2);
+        for (int frame = 0; frame < 900 && !speedy.paused; ++frame) simulation_session_update(&speedy, 1.0 / 60.0);
+        assert(speedy.paused && speedy.speed_preset == 2);
+        simulation_session_run_until(&speedy, 10.0 * SOLAR_DAY_SECONDS);
+        simulation_session_set_speed(&speedy, 3);
+        speedy.paused = true;
+        simulation_session_update(&speedy, 1.0 / 60.0);
+        assert(speedy.speed_preset == 3);
         simulation_session_destroy(&speedy);
     }
     assert(session.paused);

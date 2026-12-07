@@ -70,6 +70,8 @@ static void test_atmospheres_only_where_bodies_have_air(void)
     assert(render_atmosphere_for_body(BODY_ID_MERCURY).strength == 0);
     RenderAtmosphere earth = render_atmosphere_for_body(BODY_ID_EARTH);
     assert(earth.b > earth.r); /* Rayleigh scattering reads blue */
+    RenderAtmosphere pluto = render_atmosphere_for_body(BODY_ID_PLUTO);
+    assert(pluto.strength > 0.0f && pluto.strength < 0.25f && pluto.b > pluto.r);
 }
 
 static void test_orientation_vectors_are_orthonormal(void)
@@ -224,6 +226,9 @@ static void test_labels_name_planets_and_zoomed_in_moons(void)
     assert(render_sky_moon_wants_label(true, RENDER_LABEL_MIN_SEPARATION_PIXELS + 1));
     assert(!render_sky_moon_wants_label(true, RENDER_LABEL_MIN_SEPARATION_PIXELS - 1));
     assert(!render_sky_moon_wants_label(false, 500));
+    assert(render_real_moon_wants_label(true, RENDER_LABEL_MIN_SEPARATION_PIXELS + 1));
+    assert(!render_real_moon_wants_label(true, RENDER_LABEL_MIN_SEPARATION_PIXELS - 1));
+    assert(!render_real_moon_wants_label(false, 500));
     /* A moon tucked against its parent in the overview stays unnamed... */
     assert(!render_body_wants_label(BODY_KIND_MOON, false, true, 5, 10));
     /* ...as does a sub-pixel one, but a visible moon of a framed family is named. */
@@ -247,6 +252,39 @@ static void test_declutter_keeps_the_most_important_labels(void)
     RenderLabelBox apart[2] = {{0, 0, 10, 10, 1, false}, {30, 0, 10, 10, 1, false}};
     render_declutter_labels(apart, 2);
     assert(apart[0].visible && apart[1].visible);
+}
+
+static void test_declutter_avoids_panels_and_other_discs(void)
+{
+    assert(render_rect_overlaps_circle(90, 90, 20, 20, 100, 100, 5));
+    assert(render_rect_overlaps_circle(105, 95, 20, 10, 100, 100, 8));
+    assert(!render_rect_overlaps_circle(110, 110, 20, 10, 100, 100, 8));
+
+    const double panels[2][4] = {{0, 0, 300, 80}, {900, 80, 300, 250}};
+    const RenderLabelDisc discs[2] = {{400, 200, 40}, {600, 200, 20}};
+    const RenderLabelObstacles obstacles = {panels, 2, discs, 2, 2.0f};
+    RenderLabelBox boxes[3] = {
+        {100, 40, 60, 16, 800, false},  /* hits HUD panel -> flips to candidate below */
+        {380, 190, 50, 16, 700, false}, /* overlaps disc 0 (another body) -> flips clear */
+        {950, 120, 50, 16, 600, false}, /* trapped inside inspector -> hidden */
+    };
+    RenderLabelBox cands[3][4] = {
+        {{100, 40, 60, 16, 800, false}, {100, 90, 60, 16, 800, false}},
+        {{380, 190, 50, 16, 700, false}, {580, 230, 50, 16, 700, false}},
+        {{950, 120, 50, 16, 600, false}, {950, 150, 50, 16, 600, false}},
+    };
+    const int cand_counts[3] = {2, 2, 2};
+    const int owners[3] = {-1, 1, -1};
+    render_declutter_labels_with_obstacles(boxes, cands, cand_counts, owners, 3, &obstacles);
+    assert(boxes[0].visible && boxes[0].y == 90);
+    assert(boxes[1].visible && boxes[1].x == 580 && boxes[1].y == 230);
+    assert(!boxes[2].visible);
+
+    /* A label may stay on its own large disc when no outside slot exists. */
+    RenderLabelBox self_label = {380, 190, 40, 16, 1000, false};
+    int self_owner = 0;
+    render_declutter_labels_with_obstacles(&self_label, NULL, NULL, &self_owner, 1, &obstacles);
+    assert(self_label.visible);
 }
 
 static void test_trail_detail_follows_screen_extent(void)
@@ -315,6 +353,28 @@ static void test_trail_segments_stop_at_the_body_surface(void)
     assert(render_clip_segment_outside_sphere(&a, &b, center, 1.0) && a.x == 5 && b.x == 6);
     a = (Vec3d){0.1, 0, 0}; b = (Vec3d){0.2, 0, 0};
     assert(!render_clip_segment_outside_sphere(&a, &b, center, 1.0));
+}
+
+static void test_chord_clip_splits_segments_piercing_a_sphere(void)
+{
+    Vec3d center = {0, 0, 0}, out_a[2], out_b[2];
+    double t0[2], t1[2];
+    /* Both endpoints outside, chord pierces straight through the unit sphere. */
+    int parts = render_clip_chord_outside_sphere((Vec3d){-3, 0, 0}, (Vec3d){3, 0, 0}, center, 1.0, out_a, out_b, t0, t1);
+    assert(parts == 2);
+    assert(fabs(out_a[0].x + 3) < 1e-12 && fabs(out_b[0].x + 1) < 1e-12 && fabs(t0[0]) < 1e-12 && fabs(t1[0] - 1.0 / 3.0) < 1e-12);
+    assert(fabs(out_a[1].x - 1) < 1e-12 && fabs(out_b[1].x - 3) < 1e-12 && fabs(t0[1] - 2.0 / 3.0) < 1e-12 && fabs(t1[1] - 1.0) < 1e-12);
+    /* Both outside, chord misses sphere cleanly. */
+    parts = render_clip_chord_outside_sphere((Vec3d){-3, 2, 0}, (Vec3d){3, 2, 0}, center, 1.0, out_a, out_b, t0, t1);
+    assert(parts == 1 && out_a[0].x == -3 && out_b[0].x == 3 && t0[0] == 0 && t1[0] == 1);
+    /* Both outside beyond one side of sphere: no split. */
+    parts = render_clip_chord_outside_sphere((Vec3d){2, 0, 0}, (Vec3d){5, 0, 0}, center, 1.0, out_a, out_b, t0, t1);
+    assert(parts == 1 && out_a[0].x == 2 && out_b[0].x == 5);
+    /* One inside, one outside: single clipped piece with matching t bounds. */
+    parts = render_clip_chord_outside_sphere((Vec3d){0, 0, 0}, (Vec3d){2, 0, 0}, center, 1.0, out_a, out_b, t0, t1);
+    assert(parts == 1 && fabs(out_a[0].x - 1) < 1e-12 && fabs(out_b[0].x - 2) < 1e-12 && fabs(t0[0] - 0.5) < 1e-12 && t1[0] == 1);
+    /* Both inside: dropped. */
+    assert(render_clip_chord_outside_sphere((Vec3d){-0.2, 0, 0}, (Vec3d){0.2, 0, 0}, center, 1.0, out_a, out_b, t0, t1) == 0);
 }
 
 static void test_sun_glare_fades_once_the_disc_is_resolved(void)
@@ -877,6 +937,12 @@ static void test_captions_clear_page_panels_they_would_cross(void)
     const double high[1][4] = {{0, 0, 400, 100}};
     assert(render_clear_above(high, 1, 16, 400, 850) == 850);
     assert(render_clear_above(NULL, 0, 16, 400, 850) == 850);
+
+    /* Tablet 820x1080: floating bottom dock above screen bottom overlaps the
+     * bottom-left scale bar box and must lift it clear above the dock. */
+    const double tablet_dock[1][4] = {{16, 990, 788, 72}};
+    assert(fabs(render_clear_box_above(tablet_dock, 1, 10, 130, 32, 4, 1068) - 986) < 1e-9);
+    assert(fabs(render_clear_box_above(dock, 2, 10, 130, 32, 4, 888) - 888) < 1e-9);
 }
 
 /* Trails about a parent show the last 1.5 orbits (A152): a hundred loops of
@@ -914,10 +980,12 @@ int main(void)
     test_projected_radius_follows_pinhole_camera();
     test_labels_name_planets_and_zoomed_in_moons();
     test_declutter_keeps_the_most_important_labels();
+    test_declutter_avoids_panels_and_other_discs();
     test_trail_detail_follows_screen_extent();
     test_frustum_outcodes_skip_only_invisible_segments();
     test_small_wire_markers_become_dots();
     test_trail_segments_stop_at_the_body_surface();
+    test_chord_clip_splits_segments_piercing_a_sphere();
     test_own_path_fades_over_its_disc();
     test_star_catalogue_and_looks();
     test_planetshine_orders_sources_physically();

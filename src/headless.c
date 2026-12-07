@@ -125,7 +125,7 @@ int main(int argc, char **argv)
             LessonPreset scene = LESSON_COUNT;
             for (int j = 0; j < LESSON_COUNT; ++j) if (!strcmp(argv[2], lesson_name((LessonPreset)j))) scene = (LessonPreset)j;
             if (scene == LESSON_COUNT || !lesson_is_scene(scene) || !lesson_create(scene, 1, &system)) {
-                fprintf(stderr, "--catalog accepts a scene: core, jupiter-system, saturn-system, uranus-system or neptune-system\n");
+                fprintf(stderr, "--catalog accepts a scene: core, jupiter-system, saturn-system, uranus-system, neptune-system, pluto-system, didymos-system or patroclus-system\n");
                 return 2;
             }
         }

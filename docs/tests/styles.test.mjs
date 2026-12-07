@@ -24,3 +24,13 @@ test('every CSS custom property the site uses is defined in global.css', () => {
     .map(match => `${path.slice(root.length)}: ${match[1]}`));
   assert.deepEqual(missing, []);
 });
+
+test('instrument styles preserve readable labels, crisp HUD contrast, and accessible phone Keys', () => {
+  const global = readFileSync(join(root, 'public/styles/global.css'), 'utf8');
+  assert.doesNotMatch(global, /0\.6875rem/);
+  assert.match(global, /\.date-form label\s*\{[^}]*0\.75rem/);
+  assert.match(global, /\.group-label\s*\{[^}]*0\.75rem/);
+  assert.match(global, /\.hud\s*\{[^}]*text-shadow:/);
+  assert.doesNotMatch(global, /\.dock\s+\[data-open-panel="keys-panel"\]\s*\{\s*display:\s*none/);
+  assert.match(global, /min-height:\s*2\.75rem/);
+});

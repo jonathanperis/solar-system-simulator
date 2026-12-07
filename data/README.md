@@ -1,11 +1,12 @@
-# Giant-planet satellite snapshots
+# Satellite snapshots, scene epoch, and provenance
 
 `tools/satellite_catalog.py` maintains one snapshot per system:
 `jovian_moons.json` (115 moons, checked 2026-09-10), `saturnian_moons.json` (291),
 `uranian_moons.json` (29), `neptunian_moons.json` (16), `plutonian_moons.json` (5)
 and `didymos_moons.json` (1), all checked 2026-10-07, and `patroclus_moons.json`
 (1), checked 2026-10-08.
-The Jovian description below is the shared policy for the four giant planets. System-specific rules:
+The Jovian description below sets the shared satellite-table policy (units,
+missing-value handling, and coordinate frames). System-specific rules:
 
 - Saturn: 24 regular moons use SAT441/SAT415 Laplace planes; 267 irregular moons
   use the ecliptic. NASA's Saturn page states both 274 and 293 recognized moons;
@@ -49,12 +50,18 @@ epochs are never presented as a dated snapshot.
 
 ## Scene epoch snapshot
 
-`scene_epoch.json` pins the real sky every scene starts from: JPL Horizons
-vectors at JD 2461200.5 TDB (2026-06-09) in the J2000 ecliptic. It holds each
-catalogued moon relative to its primary's centre (Earth's Moon, Phobos and
+`scene_epoch.json` (compiled into `src/sim/scene_epoch.inc`, checked 2026-10-08)
+and `planet_epoch.json` (compiled into `src/sim/planet_epoch.inc`, checked
+2026-10-06) pin the real sky every astronomy scene (`core` and `*-system`) and
+the `barycentric-core` lesson start from: JPL Horizons geometric vectors at
+JD 2461200.5 TDB (2026-06-09) in the J2000 ecliptic (`REF_PLANE=ECLIPTIC`,
+`REF_SYSTEM=ICRF`, `VEC_CORR=NONE`, `OUT_UNITS=KM-S`). `scene_epoch.json` holds
+each catalogued moon relative to its primary's centre (Earth's Moon, Phobos and
 Deimos under their legacy scene IDs 4, 6 and 7), and the heliocentric states of
 Vesta and the Pluto, Didymos and Patroclus system barycenters; the planetary-system
-barycenters come from `planet_epoch.json`. `tools/scene_epoch.py --refresh`
+barycenters come from `planet_epoch.json` (see [SMALL_BODIES.md](SMALL_BODIES.md)).
+Other guided lessons retain their synthetic `*_at_perihelion` states or the
+Horizons DART s547 pre-impact orbit (`dart`). `tools/scene_epoch.py --refresh`
 makes one serialized Horizons request per body and accepts a result only when
 Horizons names the same body ("Io (501)", "S2023_S01" for S/2023 S 1); two
 bodies are undated and keep mean elements: Daphnis (no Horizons data at the
@@ -108,12 +115,14 @@ reviewed. Generated `src/sim/*_moons.inc` files are committed and checked in CI.
 
 | Data group | Versioned evidence | Epoch / retrieval | Precision and uncertainty |
 | --- | --- | --- | --- |
-| Legacy Sun/inner planets/Earth-Mars moons | `src/sim/constants.h`, numeric initialization tests, NASA [fact sheets](https://nssdc.gsfc.nasa.gov/planetary/factsheet/) and JPL [satellite physical parameters](https://ssd.jpl.nasa.gov/sats/phys_par/) | Original retrieval date not recorded for radii/orbits; Sun, Mercury, Venus, Earth, Moon and Mars masses re-derived 2026-10-06 as DE440 GM / CODATA 2018 G ([astrodynamic parameters](https://ssd.jpl.nasa.gov/astro_par.html), [planetary physical parameters](https://ssd.jpl.nasa.gov/planets/phys_par.html)); Mars radius is the JPL 3389.5 km mean radius; demonstration has no common source epoch | GM-derived masses are tested against the cited GM within 1e-9; other decimal counts are not uncertainty claims |
-| Vesta demonstration | Constants and tests pin selected values attributed to JPL SBDB solution 36 | Original retrieval date and solution epoch not recorded; the live API can change | GM-to-mass and diameter-to-radius conversions are explicit; original uncertainty is unavailable in this legacy subset |
-| Jupiter through Neptune | JPL [physical parameters](https://ssd.jpl.nasa.gov/planets/phys_par.html) and [approximate elements](https://ssd.jpl.nasa.gov/planets/approx_pos.html), pinned in constants/tests | J2000 approximate elements; demonstration phase is deliberately synthetic | Preserve published significant digits; derived speeds do not add measured precision |
+| Legacy Sun/inner planets/Earth-Mars moons | `src/sim/constants.h`, numeric initialization tests, NASA [fact sheets](https://nssdc.gsfc.nasa.gov/planetary/factsheet/) and JPL [satellite physical parameters](https://ssd.jpl.nasa.gov/sats/phys_par/) | Original retrieval date not recorded for radii/orbits; Sun, Mercury, Venus, Earth, Moon and Mars masses re-derived 2026-10-06 as DE440 GM / CODATA 2018 G ([astrodynamic parameters](https://ssd.jpl.nasa.gov/astro_par.html), [planetary physical parameters](https://ssd.jpl.nasa.gov/planets/phys_par.html)); Mars radius is the JPL 3389.5 km mean radius; planar perihelion states serve guided lessons and legacy tests | GM-derived masses are tested against the cited GM within 1e-9; other decimal counts are not uncertainty claims |
+| 4 Vesta | `src/sim/constants.h` (JPL SBDB solution 36) and `scene_epoch.json` (Horizons `4;`) | SBDB retrieval date not recorded for legacy perihelion values; Horizons state checked 2026-10-08 at JD 2461200.5 TDB | GM-to-mass and diameter-to-radius conversions are explicit; original SBDB uncertainty is unavailable in this legacy subset |
+| Jupiter through Neptune | Planet-only Horizons GMs (`599`, `699`, `799`, `899`), JPL [physical parameters](https://ssd.jpl.nasa.gov/planets/phys_par.html), NASA [fact sheets](https://nssdc.gsfc.nasa.gov/planetary/factsheet/) (J2, equatorial radii), IAU WGCCRE 2015 spin poles, `planet_epoch.json`, and [approximate elements](https://ssd.jpl.nasa.gov/planets/approx_pos.html) | Planet-only GMs checked 2026-10-07; system barycenters in astronomy scenes use JD 2461200.5 TDB (`planet_epoch.json`); `approx_pos.html` planar perihelia serve lessons and legacy tests | Planet-only GMs exclude moon mass (`astro_par.html` lists system GMs); derived speeds do not add measured precision |
 | Jovian moons | `jovian_moons.json` | Checked 2026-09-10; individual frame/epoch fields retained | GM/radius uncertainties and references retained when available; missing values remain unknown |
-| Saturnian, Uranian and Neptunian moons | `saturnian_moons.json`, `uranian_moons.json`, `neptunian_moons.json` | Checked 2026-10-07; per-moon ephemeris, frame and epoch retained (2000, 2020 and 2025 epochs) | Same policy; GM quality from the published 1σ |
-| Selected small-body experiments | `planet_epoch.json`, `small_body_physical.json`, compressed catalog manifest/shards | See [SMALL_BODIES.md](SMALL_BODIES.md); source records retain epochs, and experiments align to JD 2461200.5 TDB | Quality and snapshot hashes remain explicit; no invented density/albedo estimates |
+| Saturnian, Uranian and Neptunian moons | `saturnian_moons.json`, `uranian_moons.json`, `neptunian_moons.json` | Checked 2026-10-07; per-moon ephemeris, frame and epoch retained (2000, 2020 and 2025 epochs) | Same policy; GM quality from the published 1σ; Nereid's GM is unknown (7 of 16 Neptunian moons carry GM) |
+| Pluto, Didymos and Patroclus systems | `plutonian_moons.json`, `didymos_moons.json`, `patroclus_moons.json`, `src/sim/constants.h` | Pluto/Didymos checked 2026-10-07, Patroclus checked 2026-10-08; elements at 2000-01-01.5 (PLU060) or 2024-01-01 TDB (s547, JPL#82) | Pluto GM/radius from Horizons `999`; Kerberos/Styx have upper-limit GMs (unknown); Didymos/Dimorphos and Patroclus/Menoetius GMs and radii have no published 1σ and are labeled estimated |
+| Scene epoch snapshot | `planet_epoch.json`, `scene_epoch.json`, `src/sim/planet_epoch.inc`, `src/sim/scene_epoch.inc` | Horizons vectors at JD 2461200.5 TDB (2026-06-09); checked 2026-10-06 (`planet_epoch.json`) and 2026-10-08 (`scene_epoch.json`) | Exact J2000 ecliptic state vectors; Daphnis (`635`) and S/2025 U 1 (`75052`) are undated and fall back to mean elements |
+| Selected small-body experiments | `planet_epoch.json`, `small_body_physical.json`, compressed catalog manifest/shards | See [SMALL_BODIES.md](SMALL_BODIES.md); dwarf-planet supplements checked 2026-09-14; experiments align to JD 2461200.5 TDB with DE440 system GMs | Quality and snapshot hashes remain explicit; no invented density/albedo estimates |
 
 The versioned constants make legacy runs reproducible, but do not reconstruct an original source response whose epoch or retrieval date was never saved. Refresh such data only with a reviewed source snapshot and uncertainty record. Guided lessons reuse physical masses/radii while explicitly changing orbital initial conditions; they are not additional astronomical measurements.
 
@@ -121,10 +130,11 @@ The versioned constants make legacy runs reproducible, but do not reconstruct an
 
 The MIT [`LICENSE`](../LICENSE) covers this repository's code and original
 writing. It does not relicense third-party data. The files in `data/`,
-`src/sim/*_moons.inc`, `src/sim/planet_epoch.inc` and the small-body
-shards in `docs/public/catalog/` are transformed extracts of NASA and
-JPL/Caltech Solar System Dynamics products (SBDB, satellite mean elements and
-physical parameters, planetary constants) and NASA Science pages.
+`src/sim/*_moons.inc`, `src/sim/planet_epoch.inc`, `src/sim/scene_epoch.inc`,
+and the small-body shards in `docs/public/catalog/` are transformed extracts of
+NASA and JPL/Caltech Solar System Dynamics products (Horizons vectors and
+physical data, SBDB, satellite mean elements and physical parameters, planetary
+constants) and NASA Science / Planetary Fact Sheet pages.
 
 These sources publish their data for public use and ask that NASA/JPL be
 credited. Their own pages, not this repository, set the terms. When reusing

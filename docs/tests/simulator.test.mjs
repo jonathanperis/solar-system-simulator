@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { createSimulatorModule, loadRuntimeTextures, filterRuntimeBodies, runtimeBodyFilterStatus, moveSelectByKey, routeSimulatorKeyboard, parsePreparedExperiment, experimentTextLimitBytes, sceneDate, sceneSecondsAt, sceneSecondsAtDate, dateRunNote, dateRunArrived, sceneSecondsAtLink, linkForSceneSeconds, skyFieldAtLink, linkForSkyField, skyReadout, clockNote, speedLabels, findMatches, formatSpacing, formatDistance, formatSpeed, formatMass, formatRadius, formatPeriod, formatFromEarth } from '../src/lib/simulator.ts';
+import { createSimulatorModule, loadRuntimeTextures, filterRuntimeBodies, runtimeBodyFilterStatus, moveSelectByKey, routeSimulatorKeyboard, isEditableTarget, toggleHelpPanel, parseSceneLink, resolveStartupPlan, buildDateCopyUrl, parsePreparedExperiment, experimentTextLimitBytes, sceneDate, sceneSecondsAt, sceneSecondsAtDate, dateRunNote, dateRunArrived, sceneSecondsAtLink, linkForSceneSeconds, skyFieldAtLink, linkForSkyField, skyReadout, clockNote, speedLabels, findMatches, formatSpacing, formatDistance, formatSpeed, formatMass, formatRadius, formatPeriod, formatFromEarth } from '../src/lib/simulator.ts';
 import { errorMessage, downloadText } from '../src/lib/browser.ts';
 
 test('browser form keys and Tab bypass GLFW; canvas Space pauses without scrolling', () => {
@@ -415,4 +415,133 @@ test('the view from Earth reads its captions out as one sentence (SPEC A154)', (
   // The Sun has no elongation or phase from Earth.
   assert.equal(skyReadout({ sky: true, skyFov: 0.02, skyTarget: 'Sun', skyDisc: 1891, skyElongation: NaN, skyLit: NaN }),
     'From Earth: Sun, disc 31.5 arcminutes; field 72 arcseconds.');
+});
+
+test('? toggles #keys-panel outside editable fields and respects other open modals', () => {
+  assert.equal(isEditableTarget({ tagName: 'input' }), true);
+  assert.equal(isEditableTarget({ tagName: 'TEXTAREA' }), true);
+  assert.equal(isEditableTarget({ tagName: 'SELECT' }), true);
+  assert.equal(isEditableTarget({ tagName: 'DIV', isContentEditable: true }), true);
+  assert.equal(isEditableTarget({ tagName: 'CANVAS' }), false);
+  assert.equal(isEditableTarget({ tagName: 'BODY' }), false);
+
+  const panel = { open: false, showModal() { this.open = true; }, close() { this.open = false; } };
+  const makeEvent = (overrides = {}) => {
+    const state = { prevented: false, stopped: false };
+    return {
+      state,
+      event: {
+        key: '?', ctrlKey: false, metaKey: false, altKey: false,
+        target: { tagName: 'CANVAS' },
+        preventDefault() { state.prevented = true; },
+        stopImmediatePropagation() { state.stopped = true; },
+        ...overrides
+      }
+    };
+  };
+
+  let beforeOpens = 0;
+  const first = makeEvent();
+  assert.equal(toggleHelpPanel(panel, first.event, false, () => { beforeOpens++; }, { tagName: 'CANVAS' }), true);
+  assert.equal(panel.open, true);
+  assert.equal(beforeOpens, 1);
+  assert.deepEqual(first.state, { prevented: true, stopped: true });
+
+  // Pressing ? again toggles it closed even when focus is inside the dialog.
+  const second = makeEvent({ target: { tagName: 'BUTTON' } });
+  assert.equal(toggleHelpPanel(panel, second.event, false, () => { beforeOpens++; }, { tagName: 'BUTTON' }), true);
+  assert.equal(panel.open, false);
+  assert.equal(beforeOpens, 1);
+
+  // Ignored inside inputs/selects, with modifier keys, for unshifted '/', or over another modal.
+  for (const [overrides, otherModal, active] of [
+    [{ target: { tagName: 'INPUT' } }, false, { tagName: 'INPUT' }],
+    [{ target: { tagName: 'BUTTON' } }, false, { tagName: 'SELECT' }],
+    [{ key: '/' }, false, { tagName: 'CANVAS' }],
+    [{ ctrlKey: true }, false, { tagName: 'CANVAS' }],
+    [{ metaKey: true }, false, { tagName: 'CANVAS' }],
+    [{ altKey: true }, false, { tagName: 'CANVAS' }],
+    [{}, true, { tagName: 'BUTTON' }]
+  ]) {
+    const ignored = makeEvent(overrides);
+    assert.equal(toggleHelpPanel(panel, ignored.event, otherModal, () => { beforeOpens++; }, active), false);
+    assert.equal(panel.open, false);
+    assert.deepEqual(ignored.state, { prevented: false, stopped: false });
+  }
+});
+
+test('?scene= resolves before ?body= and ?at= on startup, and Date Copy link preserves non-core scenes', t => {
+  const originalOption = globalThis.Option;
+  t.after(() => { globalThis.Option = originalOption; });
+  globalThis.Option = function(text, value) { return { text, value }; };
+  const saturnIndex = parseSceneLink('saturn-system');
+  assert.ok(saturnIndex && saturnIndex > 0);
+  assert.equal(parseSceneLink('core'), 0);
+  assert.equal(parseSceneLink('collision'), undefined);
+  assert.equal(parseSceneLink('not-a-scene'), undefined);
+
+  const plan = resolveStartupPlan('?scene=saturn-system&body=titan&at=2026-06-12T06:30');
+  assert.equal(plan.requestedScene, saturnIndex);
+  assert.deepEqual(plan.requestedBody, { name: 'Titan', scene: 0 });
+  assert.equal(plan.requestedLesson, undefined);
+
+  // Build Copy link with and without a non-core scene and telescope view.
+  assert.equal(
+    buildDateCopyUrl('https://site.test/solar-system-simulator/?body=titan', 86400, 'saturn-system'),
+    'https://site.test/solar-system-simulator/?body=titan&at=2026-06-10T00%3A00&scene=saturn-system'
+  );
+  assert.equal(
+    buildDateCopyUrl('https://site.test/solar-system-simulator/?body=earth&scene=saturn-system', 86400, 'core', { checked: true, fov: '0.05' }),
+    'https://site.test/solar-system-simulator/?body=earth&at=2026-06-10T00%3A00&from=earth&fov=0.05'
+  );
+
+  // Startup sequence: ?scene=saturn-system loads before selecting ?body=titan or running onState (?at=).
+  const readouts = Object.fromEntries(['status', 'controls', 'elapsed', 'interval', 'parent', 'distance', 'speed', 'mass', 'radius', 'camera', 'achieved', 'pending', 'scene', 'acceleration', 'specificEnergy', 'energy', 'energyChange', 'momentum', 'angularMomentum', 'integration', 'magnification', 'position', 'velocity']
+    .map(key => [key, { textContent: '' }]));
+  const events = [];
+  const controls = {
+    panels: [{ disabled: true, closest: () => null }],
+    filterStatus: { textContent: '' }, pause: { textContent: '' }, step: { disabled: true },
+    rotate: { attrs: {}, setAttribute(n, v) { this.attrs[n] = v; }, getAttribute(n) { return this.attrs[n] ?? null; } },
+    body: { value: '', replaceChildren() {}, add() {} },
+    speed: { value: '' }, search: { value: '' },
+    group: { value: '', replaceChildren() {}, add() {} },
+    lesson: { value: '' }, scene: { value: '' }, method: { value: '' }, dt: { value: '' }, factor: { value: '' },
+    vectors: { attrs: {}, setAttribute() {}, getAttribute() { return null; } },
+    grid: { attrs: {}, setAttribute() {}, getAttribute() { return null; } },
+    labels: { attrs: {}, setAttribute() {}, getAttribute() { return null; } },
+    orbits: { attrs: {}, setAttribute() {}, getAttribute() { return null; } },
+    contact: { textContent: '', hidden: true },
+    onState: state => events.push(`onState:${state.body}`)
+  };
+  const runtime = createSimulatorModule({ closest: () => null }, readouts, new URL('https://example.test/runtime.js'), controls, plan.requestedBody, plan.requestedLesson, plan.requestedScene);
+  const baseState = {
+    body: 'Sun', parent: 'None', view: 'Illustrative', cameraTarget: 'Sun', selected: 0,
+    paused: false, speedPreset: 1, autoRotate: false, elapsedSeconds: 0, intervalSeconds: 300,
+    trailsFailed: false, hasParent: false, distanceM: 0, speedMps: 0, massKg: 1.989e30, radiusM: 6.957e8,
+    zoom: 1, massQuality: 0, radiusQuality: 0, achievedTimeScale: 86400, pendingSeconds: 0, shortTimescale: false, dated: true
+  };
+  runtime.ccall = (name, _res, _types, args) => {
+    events.push(`${name}:${args.join(',')}`);
+    if (name === 'solar_web_lesson') {
+      runtime.clearBodies(false, 300);
+      runtime.addBody(6, 'Saturn', 'Planets');
+      runtime.addBody(12, 'Titan', 'Major moons');
+      runtime.reportState({ ...baseState, body: 'Saturn', selected: 6 });
+      runtime.reportLabState({
+        lesson: args[0], method: 0, dt: 15, ticks: 0, factor: 1, acceleration: 0, specificEnergy: 0,
+        energy: 0, energyChange: 0, isolated: false, momentum: 0, angularMomentum: 0, magnification: 1,
+        trailFrame: 1, vectors: false, position: [0, 0, 0], velocity: [0, 0, 0], contactMode: 0
+      });
+      return 1;
+    }
+    return 0;
+  };
+  runtime._solar_web_command = (cmd, val) => {
+    events.push(`cmd:${cmd}:${val}`);
+    if (cmd === 4 && val === 12) runtime.reportState({ ...baseState, body: 'Titan', selected: 12 });
+  };
+  runtime.reportState(baseState);
+  assert.deepEqual(events, [`solar_web_lesson:${saturnIndex},1,0,15`, 'cmd:4:12', 'onState:Titan', 'cmd:8:0']);
+  assert.equal(runtime.activeScene(), 'saturn-system');
 });

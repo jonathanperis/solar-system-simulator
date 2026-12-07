@@ -8,8 +8,12 @@ import { coreBodyCount, formatCount, smallBodyCatalogCount, totalBodyCount } fro
 // One page replaces the field guide, physics, source-atlas and pipeline pages
 // (SPEC A103). Each fact lives here once; other pages link to its section.
 const base = normalizeBase(import.meta.env.BASE_URL);
+const githubPathUrl = (path: string) => `${repoUrl}/${path.endsWith('/') ? 'tree' : 'blob'}/main/${path}`;
 const sources = [
-  ['Planet and Sun masses', 'GM / G: DE440 (Sun–Mars), planet-only Horizons GM (Jupiter–Pluto)', 'https://ssd.jpl.nasa.gov/astro_par.html'],
+  ['Sun and inner-planet masses', 'DE440 GM / CODATA 2018 G (Sun–Mars; system GMs in small-body runs)', 'https://ssd.jpl.nasa.gov/astro_par.html'],
+  ['Giant-planet masses', 'JPL Horizons planet-only GM (599, 699, 799, 899) / CODATA 2018 G', 'https://ssd.jpl.nasa.gov/horizons/'],
+  ['Pluto mass and radius', 'Horizons 999 planet-only GM / G and mean radius (Brozovic & Jacobson 2024)', 'https://ssd.jpl.nasa.gov/horizons/'],
+  ['4 Vesta', 'JPL SBDB solution 36 GM / G and effective diameter', 'https://ssd-api.jpl.nasa.gov/sbdb.api?sstr=4%20Vesta&phys-par=1&full-prec=1'],
   ['Starting positions', 'JPL Horizons vectors at JD 2461200.5 TDB (2026-06-09)', 'https://ssd.jpl.nasa.gov/horizons/'],
   ['Moon elements', 'JPL planetary satellite mean elements', 'https://ssd.jpl.nasa.gov/sats/elem/'],
   ['Moon masses and radii', 'JPL satellite physical parameters', 'https://ssd.jpl.nasa.gov/sats/phys_par/'],
@@ -68,7 +72,7 @@ const sources = [
       <div class="table-wrap">
         <table>
           <thead><tr><th>Part</th><th>Path</th><th>Checked by</th></tr></thead>
-          <tbody>{sourceSections.map(section => <tr><td>{section.label}</td><td><code>{section.path}</code></td><td>{section.verification}</td></tr>)}</tbody>
+          <tbody>{sourceSections.map(section => <tr><td>{section.label}</td><td>{section.path.split(' + ').map((part, index) => <>{index > 0 && ' + '}<a href={githubPathUrl(part)}><code>{part}</code></a></>)}</td><td>{section.verification}</td></tr>)}</tbody>
         </table>
       </div>
     </details>
@@ -83,9 +87,9 @@ const sources = [
       <dt>Scale</dt><dd>Illustrative enlarges bodies and pushes each moon out past its enlarged planet by the same amount, so moons keep their true order and spacing; real uses physical sizes and distances. Switching morphs between them.</dd>
       <dt>Orbit guides</dt><dd>Each body's two-body ellipse about its parent, from its current position and velocity: where it would go if only its parent pulled on it.</dd>
       <dt>Trails</dt><dd>The path each body actually took. Guide and trail separate slowly where other bodies perturb the orbit.</dd>
-      <dt>Surfaces</dt><dd>Planet maps by Solar System Scope; moon maps are USGS mosaics (maps without colour are tinted). The Moon, Mars and Mercury add relief from measured heights, exaggerated four times so it reads at the terminator. Every map turns on its IAU spin axis.</dd>
+      <dt>Surfaces</dt><dd>Planet maps by Solar System Scope; moon maps are USGS mosaics (maps without colour are tinted, unimaged edges feathered). The Moon, Mars and Mercury add relief from measured heights, exaggerated four times so it reads at the terminator. Airless bodies use lunar-Lambert regolith shading; Earth's clouds shade the ground and dim ocean glint and night city lights; dark sides catch faint planetshine (and Saturn's ringshine). Every map turns on its IAU spin axis.</dd>
       <dt>Shadows</dt><dd>Eclipses from the true geometry: they appear exactly when a moon's shadow really falls on its planet, or a planet's on a moon.</dd>
-      <dt>Rings</dt><dd>Saturn's from a map; Uranus's, Neptune's and Jupiter's from NASA ring tables, as faint as reality in real scale. Dusty rings glow when backlit.</dd>
+      <dt>Rings</dt><dd>Saturn's from a map; Uranus's, Neptune's and Jupiter's from NASA ring tables, as faint as reality in real scale. Dusty rings (Jupiter and Neptune) glow when backlit.</dd>
       <dt>From Earth</dt><dd>The camera at Earth's centre in real scale, aimed at the selection: true directions, phases and star backgrounds. Captions give the target's apparent disc, how much of it is lit (the Moon's or Venus's phase) and its angle from the Sun, which decides whether it is in a night sky. Dragging looks around the sky and Frame body re-centres; zooming narrows the field like a telescope, down to 72 arcseconds.</dd>
       <dt>Sky</dt><dd>A real all-sky image turned to its true directions, with the 5,044 stars to magnitude 6 drawn as sharp points in their catalogue colours, and optional IAU constellation lines.</dd>
       <dt>Small bodies</dt><dd>48,074 asteroids, Trojans and Kuiper-belt objects sampled from the atlas, moved on their orbits around the Sun.</dd>
@@ -98,15 +102,16 @@ const sources = [
         <thead><tr><th>To</th><th>Do</th></tr></thead>
         <tbody>
           <tr><td>Turn, zoom</td><td>drag, scroll or pinch; two fingers twist</td></tr>
-          <tr><td>Share an instant</td><td>Date → Copy link: <code>?body=saturn&amp;at=2027-03-23T12:00</code> opens on Saturn and plays to that instant (TDB); from the view from Earth it adds <code>&amp;from=earth&amp;fov=0.05</code></td></tr>
+          <tr><td>Share an instant</td><td>Date → Copy link: <code>?body=saturn&amp;at=2027-03-23T12:00</code> opens on Saturn and plays to that instant (TDB); system scenes include <code>scene=</code>, and from the view from Earth it adds <code>&amp;from=earth&amp;fov=0.05</code></td></tr>
           <tr><td>Name a body</td><td>point at it, or long-press on a phone</td></tr>
-          <tr><td>Go to a body</td><td>click it, its name, or the arrow at the edge for one out of view; <kbd>/</kbd> searches</td></tr>
-          <tr><td>Hop between bodies</td><td><kbd>←</kbd> <kbd>→</kbd> neighbours, <kbd>↑</kbd> parent, <kbd>↓</kbd> moons</td></tr>
+          <tr><td>Go to a body</td><td>click it, its name, or the arrow at the edge for one out of view; <kbd>/</kbd> searches, <kbd>C</kbd> cycles bodies, <kbd>1</kbd>–<kbd>0</kbd> pick the first ten</td></tr>
+          <tr><td>Hop between bodies</td><td><kbd>←</kbd> <kbd>→</kbd> neighbours, <kbd>↑</kbd> parent, <kbd>↓</kbd> moons; double-click frames the family</td></tr>
           <tr><td>Go back</td><td><kbd>Esc</kbd> steps out, <kbd>Backspace</kbd> or the browser's Back retraces</td></tr>
-          <tr><td>Play</td><td><kbd>Space</kbd> pause, <kbd>N</kbd> step, <kbd>R</kbd> restart, <kbd>P</kbd> run to the present (the Date button picks any instant), <kbd>[</kbd> <kbd>]</kbd> speed</td></tr>
-          <tr><td>Frame</td><td><kbd>F</kbd> system, <kbd>B</kbd> body, <kbd>V</kbd> scale, <kbd>Y</kbd> follow an orbit, <kbd>W</kbd> view from Earth</td></tr>
-          <tr><td>Show</td><td><kbd>O</kbd> orbits, <kbd>T</kbd> trails, <kbd>Q</kbd> asteroids, <kbd>S</kbd> constellations, <kbd>G</kbd> grid, <kbd>H</kbd> labels</td></tr>
-          <tr><td>Native app only</td><td><kbd>K</kbd> cycles scenes, <kbd>L</kbd> lessons</td></tr>
+          <tr><td>Play</td><td><kbd>Space</kbd> pause, <kbd>N</kbd> step, <kbd>R</kbd> restart, <kbd>P</kbd> run to the present (the Date button picks any instant), <kbd>[</kbd> <kbd>]</kbd> speed, <kbd>M</kbd> contact mode</td></tr>
+          <tr><td>Frame</td><td><kbd>F</kbd> system, <kbd>B</kbd> body, <kbd>V</kbd> scale, <kbd>A</kbd> camera rotation, <kbd>Y</kbd> follow an orbit, <kbd>U</kbd> tour, <kbd>W</kbd> view from Earth</td></tr>
+          <tr><td>Show</td><td><kbd>O</kbd> orbits, <kbd>T</kbd> trails, <kbd>X</kbd> vectors, <kbd>Q</kbd> asteroids, <kbd>S</kbd> constellations, <kbd>G</kbd> grid, <kbd>H</kbd> labels</td></tr>
+          <tr><td>Export &amp; help</td><td><kbd>E</kbd> download or save an SI CSV snapshot, <kbd>?</kbd> toggle Keys</td></tr>
+          <tr><td>Native app only</td><td><kbd>Tab</kbd> cycles bodies, <kbd>K</kbd> scenes, <kbd>L</kbd> lessons, <kbd>I</kbd> integrator, <kbd>D</kbd> step size, <kbd>-</kbd> <kbd>=</kbd> initial speed</td></tr>
         </tbody>
       </table>
     </div>

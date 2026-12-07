@@ -132,8 +132,45 @@ static void test_contact_withholds_reference_errors(void)
     comparison_destroy(&run);
 }
 
+static void test_strict_descriptor_parsing_and_empty_point_guard(void)
+{
+    /* Guard against size_t underflow when a configured run holds zero points. */
+    ComparisonRun empty = {.configured = true};
+    assert(comparison_point_count(&empty) == 0);
+    assert(comparison_point_at(&empty, 0) == NULL);
+
+    LabConfiguration config;
+    assert(lab_configuration_parse("SOLAR_LAB_V1 circular 1e0 verlet 3e2 none verlet 1.5e+2 none 3600 86400\n", &config));
+    assert(config.step_seconds[0] == 300 && config.step_seconds[1] == 150);
+
+    const char *rejected[] = {
+        "SOLAR_LAB_V1 circular 0x1p0 verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1 circular 1 verlet 0x1.2cp8 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 0x1.518p16",
+        "SOLAR_LAB_V1 circular 1x verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 86400x",
+        "SOLAR_LAB_V1 circular inf verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1 circular -inf verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1 circular . verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1 circular 1e verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1 circular\n1 verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1\tcircular 1 verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1  circular 1 verlet 300 none verlet 150 none 3600 86400",
+        " SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 86400 \n",
+        "SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 86400\r\n",
+        "SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 86400\n\n",
+        "SOLAR_LAB_V1 circ\x01ular 1 verlet 300 none verlet 150 none 3600 86400",
+        "SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 86400 extra",
+    };
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
+        assert(!lab_configuration_parse(rejected[i], &config));
+    }
+}
+
 int main(void)
 {
+    test_strict_descriptor_parsing_and_empty_point_guard();
     test_total_ticks_per_side_are_capped();
     test_measurements_follow_the_subject_not_the_selection();
     test_unformattable_configuration_writes_no_header();

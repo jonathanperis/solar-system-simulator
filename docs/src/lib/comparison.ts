@@ -25,6 +25,28 @@ export function sharedRevisionLabel(value: string | null): string {
   return /^[0-9a-f]{7,40}(-dirty)?$/.test(value) ? value : 'unrecognized revision';
 }
 
+export function plotBounds(series: PlotPoint[][], trajectory: boolean): [number, number, number, number] | undefined {
+  const xs = series.flat().map(p => p.x).filter(Number.isFinite);
+  const ys = series.flat().map(p => p.y).filter(Number.isFinite);
+  if (!xs.length || !ys.length) return undefined;
+  let xmin = Math.min(...xs), xmax = Math.max(...xs), ymin = Math.min(...ys), ymax = Math.max(...ys);
+  if (trajectory) {
+    // Equal physical scale on ecliptic X/Y: the plotting box is 435 by 150 CSS units.
+    const xmid = (xmin + xmax) / 2, ymid = (ymin + ymax) / 2;
+    const span = Math.max(xmax - xmin, (ymax - ymin) * 435 / 150, 1e-12);
+    xmin = xmid - span / 2; xmax = xmid + span / 2;
+    ymin = ymid - span * 150 / 435 / 2; ymax = ymid + span * 150 / 435 / 2;
+  } else {
+    const ymid = (ymin + ymax) / 2;
+    const minSpan = 1e-9 * Math.max(Math.abs(ymid), 1);
+    if (ymax - ymin < minSpan) {
+      ymin = ymid - minSpan / 2;
+      ymax = ymid + minSpan / 2;
+    }
+  }
+  return [xmin, xmax, ymin, ymax];
+}
+
 export function plotSegments(points: PlotPoint[], bounds: [number, number, number, number], wrap = false): string[] {
   const [xmin, xmax, ymin, ymax] = bounds;
   const segments: string[] = []; let current: string[] = []; let previous: number | undefined;
@@ -134,17 +156,11 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
   const setStatus = (text: string) => { if (status.textContent !== text) status.textContent = text; };
 
   const drawPlot = (svg: SVGSVGElement, series: PlotPoint[][], trajectory: boolean, wrap: boolean): void => {
-    const xs = series.flat().map(p => p.x).filter(Number.isFinite), ys = series.flat().map(p => p.y).filter(Number.isFinite);
+    const bounds = plotBounds(series, trajectory);
     svg.replaceChildren();
     const range = svg.closest('figure')!.querySelector('[data-plot-range]')!;
-    if (!xs.length || !ys.length) { range.textContent = 'Unavailable for the current preset or subject.'; return; }
-    let xmin = Math.min(...xs), xmax = Math.max(...xs), ymin = Math.min(...ys), ymax = Math.max(...ys);
-    if (trajectory) {
-      // Equal physical scale on ecliptic X/Y: the plotting box is 435 by 150 CSS units.
-      const xmid = (xmin+xmax)/2, ymid = (ymin+ymax)/2;
-      const span = Math.max(xmax-xmin, (ymax-ymin)*435/150, 1e-12);
-      xmin = xmid-span/2; xmax = xmid+span/2; ymin = ymid-span*150/435/2; ymax = ymid+span*150/435/2;
-    } else if (ymin === ymax) { ymin -= 1; ymax += 1; }
+    if (!bounds) { range.textContent = 'Unavailable for the current preset or subject.'; return; }
+    const [xmin, xmax, ymin, ymax] = bounds;
     const node = (tag: string, attributes: Record<string, string>, text?: string) => {
       const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
       Object.entries(attributes).forEach(([key, value]) => element.setAttribute(key, value));
@@ -152,7 +168,7 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
       svg.append(element); return element;
     };
     node('path', { d: 'M45 25V175H480', fill: 'none', stroke: 'currentColor', 'stroke-opacity': '.4' });
-    series.forEach((points, side) => plotSegments(points, [xmin, xmax, ymin, ymax], wrap).forEach(points => {
+    series.forEach((points, side) => plotSegments(points, bounds, wrap).forEach(points => {
       node('polyline', { points, fill: 'none', stroke: side ? '#9a3b17' : '#0e5682', 'stroke-width': '2',
         'stroke-dasharray': side ? '6 3' : 'none', 'data-series': side ? 'B' : 'A' });
     }));

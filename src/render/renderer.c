@@ -354,7 +354,7 @@ RenderSystemFrame renderer_body_frame(const SolarSystem *system, size_t selected
 
 Color renderer_body_color(const Body *body)
 {
-    switch (body->id) {
+    switch ((int)body->id) {
         case BODY_ID_SUN:
             return GOLD;
         case BODY_ID_MERCURY:
@@ -370,7 +370,8 @@ Color renderer_body_color(const Body *body)
         case BODY_ID_PHOBOS:
             return BROWN;
         case BODY_ID_DEIMOS:
-            return MAROON;
+            /* Carbonaceous grey-brown (geometric albedo 0.068), matching Phobos. */
+            return (Color){132, 120, 108, 255};
         case BODY_ID_VESTA:
             return LIGHTGRAY;
         case BODY_ID_JUPITER:
@@ -384,9 +385,16 @@ Color renderer_body_color(const Body *body)
         case BODY_ID_GANYMEDE: return (Color){164, 152, 129, 255};
         case BODY_ID_CALLISTO: return (Color){130, 145, 160, 255};
         /* Main-scene moons without texture maps keep honest flat colours:
-         * Titan's orange haze, Enceladus's bright ice, Triton's pinkish frost. */
+         * Titan's orange haze, Mimas's bright water ice, Uranian moons scaled
+         * by measured geometric albedo (Ariel 0.53 -> Umbriel 0.21). */
+        case 601: return (Color){224, 226, 230, 255}; /* Mimas (albedo 0.96) */
         case BODY_ID_TITAN: return (Color){214, 168, 92, 255};
         case BODY_ID_ENCELADUS: return (Color){236, 242, 248, 255};
+        case 701: return (Color){206, 204, 198, 255}; /* Ariel (albedo 0.53) */
+        case 702: return (Color){128, 126, 124, 255}; /* Umbriel (albedo 0.21) */
+        case 703: return (Color){172, 164, 156, 255}; /* Titania (albedo 0.27) */
+        case 704: return (Color){158, 146, 140, 255}; /* Oberon (albedo 0.23) */
+        case 705: return (Color){182, 180, 176, 255}; /* Miranda (albedo 0.32) */
         case BODY_ID_TRITON: return (Color){214, 196, 186, 255};
         case BODY_ID_PLUTO: return (Color){214, 186, 150, 255};
         case BODY_ID_CHARON: return (Color){168, 164, 160, 255};
@@ -685,6 +693,49 @@ static double two_body_period_s(const Body *body, const Body *parent)
     return 2.0 * acos(-1.0) * sqrt(a * a * a / mu);
 }
 
+static void emit_own_fade_trail_segment(Vec3d start, Vec3d end, Vec3d origin, Vec3d camera_world,
+    Vec3d center, double surface, Color color, float edge, float alpha_a, float alpha_b)
+{
+    Vec3d seg_a[2], seg_b[2];
+    double seg_t0[2], seg_t1[2];
+    int parts = render_clip_chord_outside_sphere(start, end, center, surface, seg_a, seg_b, seg_t0, seg_t1);
+    for (int p = 0; p < parts; ++p) {
+        Vec3d a = seg_a[p], b = seg_b[p];
+        float fa = render_own_disc_fade(a, camera_world, center, surface);
+        float fb = render_own_disc_fade(b, camera_world, center, surface);
+        Vec3d mid = vec3d_scale(vec3d_add(a, b), 0.5);
+        float fm = render_own_disc_fade(mid, camera_world, center, surface);
+        if (fa < 1.0f || fb < 1.0f || fm < 1.0f) {
+            /* Subdivide across the 1.0R..1.6R transition so linear vertex alpha
+             * never smears a visible line across the planet's disc face. */
+            const int steps = 4;
+            Vec3d prev = a;
+            double prev_t = seg_t0[p];
+            float prev_fade = fa;
+            for (int s = 1; s <= steps; ++s) {
+                double frac = (double)s / steps;
+                Vec3d cur = s == steps ? b : vec3d_add(a, vec3d_scale(vec3d_sub(b, a), frac));
+                double cur_t = seg_t0[p] + (seg_t1[p] - seg_t0[p]) * frac;
+                float cur_fade = s == steps ? fb : render_own_disc_fade(cur, camera_world, center, surface);
+                if (prev_fade > 0.0f || cur_fade > 0.0f) {
+                    float aa = alpha_a + (alpha_b - alpha_a) * (float)prev_t;
+                    float ab = alpha_a + (alpha_b - alpha_a) * (float)cur_t;
+                    line_vertex(renderer_relative_vector(prev, origin), color, aa * edge * prev_fade);
+                    line_vertex(renderer_relative_vector(cur, origin), color, ab * edge * cur_fade);
+                }
+                prev = cur;
+                prev_t = cur_t;
+                prev_fade = cur_fade;
+            }
+        } else {
+            float aa = alpha_a + (alpha_b - alpha_a) * (float)seg_t0[p];
+            float ab = alpha_a + (alpha_b - alpha_a) * (float)seg_t1[p];
+            line_vertex(renderer_relative_vector(a, origin), color, aa * edge);
+            line_vertex(renderer_relative_vector(b, origin), color, ab * edge);
+        }
+    }
+}
+
 static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system, const BodyTrails *trails,
     RenderScaleMode mode, RenderTrailFrame trail_frame, Vec3d origin, const Camera3D *camera)
 {
@@ -743,7 +794,6 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         /* And fade it where it runs in front of the body's own disc. */
         bool own_fade = surface > 0 && render_projected_radius_pixels(surface,
             vec3d_length(vec3d_sub(center, camera_world)), camera->fovy, viewport_height) >= 3.0;
-#define OWN_FADE(p) (edge * (own_fade ? render_own_disc_fade((p), camera_world, center, surface) : 1.0f))
         /* Adjacent segments share an endpoint. Reuse its render transform;
          * the simulation and synchronized history are immutable while drawing.
          * Opacity follows the sample's age so recent motion reads first. */
@@ -753,11 +803,18 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         for (size_t j = first + stride; j < point_count; j += stride) {
             Vec3d end = renderer_trail_point_cached(cache, system, trails, i, j, mode, trail_frame);
             unsigned end_code = render_frustum_outcode(&view, end);
-            Vec3d a = start, b = end;
-            if (!(start_code & end_code) && render_clip_segment_outside_sphere(&a, &b, center, surface)) {
-                /* The fade runs over the drawn window, oldest to newest. */
-                line_vertex(renderer_relative_vector(a, origin), color, render_trail_alpha(previous - first, shown) * OWN_FADE(a));
-                line_vertex(renderer_relative_vector(b, origin), color, render_trail_alpha(j - first, shown) * OWN_FADE(b));
+            if (!(start_code & end_code)) {
+                float alpha_a = render_trail_alpha(previous - first, shown);
+                float alpha_b = render_trail_alpha(j - first, shown);
+                if (own_fade) {
+                    emit_own_fade_trail_segment(start, end, origin, camera_world, center, surface, color, edge, alpha_a, alpha_b);
+                } else {
+                    Vec3d a = start, b = end;
+                    if (render_clip_segment_outside_sphere(&a, &b, center, surface)) {
+                        line_vertex(renderer_relative_vector(a, origin), color, alpha_a * edge);
+                        line_vertex(renderer_relative_vector(b, origin), color, alpha_b * edge);
+                    }
+                }
             }
             start = end;
             start_code = end_code;
@@ -765,13 +822,19 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         }
         if (previous + 1 < point_count) {
             Vec3d end = renderer_trail_point_cached(cache, system, trails, i, point_count - 1, mode, trail_frame);
-            Vec3d a = start, b = end;
-            if (!(start_code & render_frustum_outcode(&view, end)) && render_clip_segment_outside_sphere(&a, &b, center, surface)) {
-                line_vertex(renderer_relative_vector(a, origin), color, render_trail_alpha(previous - first, shown) * OWN_FADE(a));
-                line_vertex(renderer_relative_vector(b, origin), color, OWN_FADE(b));
+            if (!(start_code & render_frustum_outcode(&view, end))) {
+                float alpha_a = render_trail_alpha(previous - first, shown);
+                if (own_fade) {
+                    emit_own_fade_trail_segment(start, end, origin, camera_world, center, surface, color, edge, alpha_a, 1.0f);
+                } else {
+                    Vec3d a = start, b = end;
+                    if (render_clip_segment_outside_sphere(&a, &b, center, surface)) {
+                        line_vertex(renderer_relative_vector(a, origin), color, alpha_a * edge);
+                        line_vertex(renderer_relative_vector(b, origin), color, edge);
+                    }
+                }
             }
         }
-#undef OWN_FADE
     }
     rlEnd();
 }
@@ -844,6 +907,7 @@ void renderer_set_blockers(const float *rects, int count)
 {
     page_blocker_count = count < 0 ? 0 : count > RENDER_MAX_BLOCKERS ? RENDER_MAX_BLOCKERS : count;
     blocker_count = page_blocker_count;
+    panel_blocker_count = page_blocker_count;
     for (int k = 0; k < blocker_count; ++k)
         for (int c = 0; c < 4; ++c) blockers[k][c] = rects[k * 4 + c];
 }
@@ -869,6 +933,9 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
     const RenderResources *resources, Camera3D camera, size_t selected, int hovered, bool all)
 {
     static RenderLabelBox boxes[SOLAR_SYSTEM_BODY_CAPACITY];
+    static RenderLabelBox candidates[SOLAR_SYSTEM_BODY_CAPACITY][4];
+    static int candidate_counts[SOLAR_SYSTEM_BODY_CAPACITY], owner_disc[SOLAR_SYSTEM_BODY_CAPACITY];
+    static RenderLabelDisc discs[SOLAR_SYSTEM_BODY_CAPACITY];
     static size_t body_of[SOLAR_SYSTEM_BODY_CAPACITY];
     static Vector2 screen[SOLAR_SYSTEM_BODY_CAPACITY];
     static bool on_screen[SOLAR_SYSTEM_BODY_CAPACITY], in_front[SOLAR_SYSTEM_BODY_CAPACITY];
@@ -881,7 +948,8 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
     double viewport_height = (double)height, css_height = viewport_height / s;
 
     /* Project every body once; labels then only read the cached results. */
-    for (size_t i = 0; i < system->body_count && i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
+    size_t body_count = system->body_count < SOLAR_SYSTEM_BODY_CAPACITY ? system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    for (size_t i = 0; i < body_count; ++i) {
         Vector3 position = renderer_relative_vector(renderer_body_position(system, i, mode), origin);
         Vector3 offset = {position.x - camera.position.x, position.y - camera.position.y, position.z - camera.position.z};
         in_front[i] = offset.x * forward.x + offset.y * forward.y + offset.z * forward.z > 0;
@@ -891,32 +959,36 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
         occluder_distance[i] = sqrt(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z);
         occluder_radius[i] = system->bodies[i].radius_quality == PHYSICAL_UNKNOWN || (int)i == observer_body ? 0
             : render_projected_radius_pixels(renderer_body_radius(&system->bodies[i], mode), occluder_distance[i], camera.fovy, viewport_height);
+        discs[i] = (RenderLabelDisc){screen[i].x, screen[i].y,
+            in_front[i] && occluder_radius[i] >= 3.0 * s ? (float)occluder_radius[i] : 0.0f};
     }
 
     size_t count = 0;
-    for (size_t i = 0; i < system->body_count && i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
+    for (size_t i = 0; i < body_count; ++i) {
         if (!on_screen[i]) continue;
         bool is_hovered = (int)i == hovered;
         if (!all && !is_hovered) continue;
         const Body *body = &system->bodies[i];
-        Vector3 position = renderer_relative_vector(renderer_body_position(system, i, mode), origin);
-        Vector3 offset = {position.x - camera.position.x, position.y - camera.position.y, position.z - camera.position.z};
-        double distance = sqrt(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z);
+        double distance = occluder_distance[i];
         /* Label decisions use CSS pixels; occluders and boxes stay in screen pixels. */
         double radius_px = render_projected_radius_pixels(renderer_body_radius(body, mode), distance, camera.fovy, css_height);
         int parent = solar_system_parent_index(system, i);
         double separation = 1e9;
         if (parent >= 0 && system->bodies[parent].kind != BODY_KIND_STAR)
             separation = hypot(screen[i].x - screen[parent].x, screen[i].y - screen[parent].y) / s;
-        /* From Earth (A149) the target's own moons are named through the
-         * telescope even as points of light. */
+        /* From Earth (A149) and in Real Scale, moons clear of their parent
+         * are named even as points of light. */
         bool sky_moon = observer_body >= 0 && parent >= 0 && (size_t)parent == selected
             && render_sky_moon_wants_label(body->radius_quality != PHYSICAL_UNKNOWN, separation);
-        if (!sky_moon && !render_body_wants_label(body->kind, i == selected || is_hovered, body->radius_quality != PHYSICAL_UNKNOWN, radius_px, separation))
+        bool real_moon = mode == RENDER_SCALE_REAL && body->kind == BODY_KIND_MOON && parent >= 0
+            && system->bodies[parent].kind != BODY_KIND_STAR
+            && render_real_moon_wants_label(body->radius_quality != PHYSICAL_UNKNOWN, separation);
+        if (!sky_moon && !real_moon
+            && !render_body_wants_label(body->kind, i == selected || is_hovered, body->radius_quality != PHYSICAL_UNKNOWN, radius_px, separation))
             continue;
         /* Hidden behind a nearer body that is large on screen: no label. */
         bool hidden = false;
-        for (size_t j = 0; j < system->body_count && !hidden; ++j) {
+        for (size_t j = 0; j < body_count && !hidden; ++j) {
             /* A large nearer body can hide a label even when its own centre
              * is just off screen, so occluders only need to be in front. */
             if (j == i || !in_front[j] || occluder_radius[j] < 8.0 * s || occluder_distance[j] >= distance) continue;
@@ -926,21 +998,52 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
         Vector2 text = MeasureTextEx(font, body->name, size, spacing);
         int priority = i == selected ? 1000 : is_hovered ? 950 : body->kind == BODY_KIND_STAR ? 900
             : body->kind == BODY_KIND_PLANET ? 800 - (int)i : body->kind == BODY_KIND_DWARF_PLANET ? 600 - (int)i : 400 - (int)i;
-        /* Above the body (and its ring marker or selection brackets), but
-         * kept on screen when the body fills the view. */
+        /* Try above, below, right, then left of the body (outside its ring
+         * marker or brackets) so labels clear the clock, panels and discs. */
         double clearance = radius_px;
         if (render_body_wants_ring_marker(body->kind, radius_px)) clearance = fmax(clearance, RENDER_RING_MARKER_RADIUS_PIXELS);
         if (i == selected && render_selection_wants_brackets(radius_px))
             clearance = fmax(clearance, render_selection_bracket_half_size(radius_px));
         if (is_hovered) clearance = fmax(clearance, render_hover_ring_radius(radius_px));
-        float top = fmaxf(4.0f * s, screen[i].y - (float)clearance * s - 4.0f * s - text.y);
-        /* Kept inside the view sideways too: a moon near the edge keeps its
-         * whole name (A151). */
-        float left = fminf(fmaxf(4.0f * s, screen[i].x - text.x / 2), width - text.x - 4.0f * s);
-        boxes[count] = (RenderLabelBox){left, top, text.x, text.y, priority, false};
+        const float margin = 4.0f * s, pad = (float)clearance * s + 4.0f * s;
+        float cx_left = fminf(fmaxf(margin, screen[i].x - text.x / 2), width - text.x - margin);
+        float cy_mid = fminf(fmaxf(margin, screen[i].y - text.y / 2), height - text.y - margin);
+        int n_cand = 0;
+        float y_above = screen[i].y - pad - text.y;
+        if (y_above >= margin)
+            candidates[count][n_cand++] = (RenderLabelBox){cx_left, y_above, text.x, text.y, priority, false};
+        float y_below = screen[i].y + pad;
+        if (y_below + text.y <= height - margin)
+            candidates[count][n_cand++] = (RenderLabelBox){cx_left, y_below, text.x, text.y, priority, false};
+        float x_right = screen[i].x + pad;
+        if (x_right + text.x <= width - margin)
+            candidates[count][n_cand++] = (RenderLabelBox){x_right, cy_mid, text.x, text.y, priority, false};
+        float x_left = screen[i].x - pad - text.x;
+        if (x_left >= margin)
+            candidates[count][n_cand++] = (RenderLabelBox){x_left, cy_mid, text.x, text.y, priority, false};
+        if (n_cand == 0) {
+            float y_clamped = fminf(fmaxf(margin, y_above), height - text.y - margin);
+            candidates[count][n_cand++] = (RenderLabelBox){cx_left, y_clamped, text.x, text.y, priority, false};
+        }
+        boxes[count] = candidates[count][0];
+        candidate_counts[count] = n_cand;
+        owner_disc[count] = (int)i;
         body_of[count++] = i;
     }
-    render_declutter_labels(boxes, count);
+    /* Avoid HUD lines, floating panels, scale bar and sky caption, plus
+     * other bodies' discs (never hiding a body behind its own disc). */
+    double label_rects[RENDER_MAX_BLOCKERS + 2][4];
+    int label_rect_count = panel_blocker_count > RENDER_MAX_BLOCKERS + 1 ? RENDER_MAX_BLOCKERS + 1 : panel_blocker_count;
+    for (int r = 0; r < label_rect_count; ++r)
+        for (int c = 0; c < 4; ++c) label_rects[r][c] = blockers[r][c];
+    if (caption_box[2] > 0 && label_rect_count < RENDER_MAX_BLOCKERS + 2) {
+        for (int c = 0; c < 4; ++c) label_rects[label_rect_count][c] = caption_box[c];
+        ++label_rect_count;
+    }
+    const RenderLabelObstacles obstacles = {
+        (const double (*)[4])label_rects, label_rect_count, discs, body_count, 3.0f * s
+    };
+    render_declutter_labels_with_obstacles(boxes, candidates, candidate_counts, owner_disc, count, &obstacles);
     placed_label_count = 0;
     for (size_t k = 0; k < count; ++k) {
         if (!boxes[k].visible) continue;
@@ -951,8 +1054,11 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
         const Body *body = &system->bodies[body_of[k]];
         Color color = body_of[k] == selected ? (Color){240, 200, 120, 255}
             : (int)body_of[k] == hovered ? (Color){255, 250, 240, 255} : (Color){228, 222, 206, 225};
-        /* A soft drop shadow keeps pale text readable over bright planets. */
-        DrawTextEx(font, body->name, (Vector2){boxes[k].x + s, boxes[k].y + s}, size, spacing, (Color){0, 0, 0, 170});
+        /* A 4-offset soft shadow keeps pale text readable over bright discs. */
+        const Color shadow = {3, 5, 10, 160};
+        const float ox[4] = {-s, s, -s, s}, oy[4] = {-s, -s, s, s};
+        for (int sh = 0; sh < 4; ++sh)
+            DrawTextEx(font, body->name, (Vector2){boxes[k].x + ox[sh], boxes[k].y + oy[sh]}, size, spacing, shadow);
         DrawTextEx(font, body->name, (Vector2){boxes[k].x, boxes[k].y}, size, spacing, color);
         add_click_target(boxes[k].x, boxes[k].y, boxes[k].width, boxes[k].height, body_of[k]);
     }
@@ -977,13 +1083,16 @@ static void draw_scale_bar(Font font, Camera3D camera)
     const float size = 12.0f * s, spacing = 0.4f * s;
     Vector2 text = MeasureTextEx(font, bar.label, size, spacing);
     float length = (float)bar.pixels * s;
-    float x = 16.0f * s, baseline = (float)GetScreenHeight() - 18.0f * s;
+    float width = fmaxf(length, text.x);
+    float x = 16.0f * s;
+    double clear_bot = render_clear_box_above((const double (*)[4])blockers, page_blocker_count,
+        x - 6 * s, x + width + 6 * s, text.y + 18 * s, 4 * s, (double)GetScreenHeight() - 12 * s);
+    float baseline = fmaxf(text.y + 16 * s, (float)clear_bot - 6 * s);
     const Color ink = {228, 222, 206, 200};
     DrawLineEx((Vector2){x, baseline}, (Vector2){x + length, baseline}, 1.5f * s, ink);
     DrawLineEx((Vector2){x, baseline - 5 * s}, (Vector2){x, baseline + 1 * s}, 1.5f * s, ink);
     DrawLineEx((Vector2){x + length, baseline - 5 * s}, (Vector2){x + length, baseline + 1 * s}, 1.5f * s, ink);
     DrawTextEx(font, bar.label, (Vector2){x, baseline - 8 * s - text.y}, size, spacing, ink);
-    float width = fmaxf(length, text.x);
     blockers[blocker_count][0] = x - 6 * s;
     blockers[blocker_count][1] = baseline - 12 * s - text.y;
     blockers[blocker_count][2] = width + 12 * s;
@@ -1028,7 +1137,7 @@ static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mo
         double hide = system->bodies[j].id == BODY_ID_SATURN ? renderer_body_visual_radius(&system->bodies[j], mode)
             : renderer_body_radius(&system->bodies[j], mode);
         double rj = render_projected_radius_pixels(hide, dj, camera.fovy, (double)height);
-        if (rj <= 8.0 * s) continue;
+        if (rj < 8.0 * s) continue;
         occluder_index[occluders] = j;
         occluder_distance[occluders] = dj;
         occluder_radius[occluders] = rj;
@@ -1044,7 +1153,7 @@ static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mo
         bool in_front = offset.x * forward.x + offset.y * forward.y + offset.z * forward.z > 0;
         double ax, ay;
         Vector2 unit, tip;
-        bool behind_body = false;
+        bool behind_body = false, behind_occluder = false;
         if (in_front) {
             Vector2 at = GetWorldToScreen(position, camera);
             if (at.x >= 0 && at.x <= width && at.y >= 0 && at.y <= height) {
@@ -1072,6 +1181,7 @@ static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mo
                     unit = ul > 1e-6 ? (Vector2){(float)(ux / ul), (float)(uy / ul)} : (Vector2){0, -1};
                     tip = (Vector2){occluder_at.x + unit.x * (float)(occluder_px + 16.0 * s),
                         occluder_at.y + unit.y * (float)(occluder_px + 16.0 * s)};
+                    behind_occluder = true;
                 } else if (panel >= 0) {
                     /* Under a page panel: marked just outside the panel edge
                      * nearest to it that faces into the view, pointing in. */
@@ -1102,8 +1212,10 @@ static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mo
             tip = (Vector2){width / 2.0f + (float)ax, height / 2.0f + (float)ay};
         }
         Vector2 text = MeasureTextEx(font, body->name, size, spacing);
-        /* The name sits inward of the chevron, toward the view's centre. */
-        float cx = tip.x - unit.x * (12.0f * s + text.x / 2), cy = tip.y - unit.y * (10.0f * s + text.y / 2);
+        /* The name sits inward of a view/panel edge chevron, or outward from
+         * an occluding body's limb so it never crosses that disc. */
+        float text_dir = behind_occluder ? 1.0f : -1.0f;
+        float cx = tip.x + text_dir * unit.x * (12.0f * s + text.x / 2), cy = tip.y + text_dir * unit.y * (10.0f * s + text.y / 2);
         int priority = body->kind == BODY_KIND_STAR ? 900 : (int)i == selected_parent ? 850
             : body->kind == BODY_KIND_PLANET ? 800 - (int)i : 600 - (int)i;
         boxes[count] = (RenderLabelBox){cx - text.x / 2 - 4 * s, cy - text.y / 2 - 2 * s, text.x + 8 * s, text.y + 4 * s, priority, false};
@@ -1157,8 +1269,18 @@ static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mo
             for (int b = 0; b < blocker_count && clear; ++b)
                 clear = trial.x >= blockers[b][0] + blockers[b][2] || trial.x + trial.width <= blockers[b][0]
                     || trial.y >= blockers[b][1] + blockers[b][3] || trial.y + trial.height <= blockers[b][1];
+            Vector2 trial_tip = tips[k];
+            if (sides[k]) trial_tip.y += offset; else trial_tip.x += offset;
+            for (size_t occ = 0; occ < occluders && clear; ++occ) {
+                float r = (float)occluder_radius[occ] + 4.0f * s;
+                if (render_rect_overlaps_circle(trial.x, trial.y, trial.width, trial.height,
+                        occluder_screen[occ].x, occluder_screen[occ].y, r))
+                    clear = false;
+                if (clear && hypot(trial_tip.x - occluder_screen[occ].x, trial_tip.y - occluder_screen[occ].y) < r)
+                    clear = false;
+            }
             if (clear) {
-                if (sides[k]) tips[k].y += offset; else tips[k].x += offset;
+                tips[k] = trial_tip;
                 boxes[k] = trial;
                 boxes[k].visible = true;
             }
@@ -1337,6 +1459,30 @@ static double body_pixels(const FrameContext *ctx, size_t i, float radius)
  * the orbit, an even step would leave long chords that visibly miss the body,
  * so the spacing is cubic in the parameter: dense at the body, coarse on the
  * far side, which is also farthest from the camera. */
+typedef struct GuideDisc {
+    size_t body;
+    Vec3d center, dir;
+    double radius, distance, sin_limit_sq;
+} GuideDisc;
+
+static inline float crossing_disc_fade(Vec3d point, Vec3d camera, const GuideDisc *discs, size_t count, size_t skip_body)
+{
+    float fade = 1.0f;
+    for (size_t d = 0; d < count; ++d) {
+        if (discs[d].body == skip_body) continue;
+        Vec3d to_point = vec3d_sub(point, camera);
+        double along = vec3d_dot(to_point, discs[d].dir);
+        if (along <= 0.0 || along >= discs[d].distance) continue;
+        double len2 = vec3d_dot(to_point, to_point);
+        double perp2 = len2 - along * along;
+        if (perp2 >= len2 * discs[d].sin_limit_sq) continue;
+        float f = render_own_disc_fade(point, camera, discs[d].center, discs[d].radius);
+        if (f < fade) fade = f;
+        if (fade <= 0.0f) return 0.0f;
+    }
+    return fade;
+}
+
 static void draw_orbit_guides(const FrameContext *ctx)
 {
     const SolarSystem *system = ctx->system;
@@ -1345,6 +1491,25 @@ static void draw_orbit_guides(const FrameContext *ctx)
         (Vec3d){ctx->forward.x, ctx->forward.y, ctx->forward.z},
         (Vec3d){ctx->camera.up.x, ctx->camera.up.y, ctx->camera.up.z}, ctx->camera.fovy,
         render_aspect(), 0.05);
+    /* Large on-screen body discs (radius >= 8 CSS px): fade sibling/parent
+     * orbit guides that cross in front of a framed planet or moon disc. */
+    GuideDisc discs[16];
+    size_t disc_count = 0;
+    double min_disc_r2 = 1e30;
+    for (size_t j = 0; j < system->body_count && j < SOLAR_SYSTEM_BODY_CAPACITY && disc_count < 16; ++j) {
+        const Body *other = &system->bodies[j];
+        if ((int)j == observer_body || other->radius_quality == PHYSICAL_UNKNOWN) continue;
+        Vec3d pos = ctx->cache.position[j];
+        Vec3d to = vec3d_sub(pos, camera_world);
+        double dist = vec3d_length(to);
+        if (!(dist > ctx->radius[j])) continue;
+        if (vec3d_dot(to, (Vec3d){ctx->forward.x, ctx->forward.y, ctx->forward.z}) <= 0.0) continue;
+        if (render_projected_radius_pixels(ctx->radius[j], dist, ctx->camera.fovy, ctx->viewport_height) < 8.0) continue;
+        double sin_lim = 1.6 * ctx->radius[j] / dist;
+        double r2 = ctx->radius[j] * ctx->radius[j];
+        if (r2 < min_disc_r2) min_disc_r2 = r2;
+        discs[disc_count++] = (GuideDisc){j, pos, vec3d_scale(to, 1.0 / dist), ctx->radius[j], dist, sin_lim * sin_lim};
+    }
     const double pi = 3.14159265358979323846;
     rlBegin(RL_LINES);
     for (size_t i = 0; i < system->body_count && i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
@@ -1415,11 +1580,13 @@ static void draw_orbit_guides(const FrameContext *ctx)
         Vec3d previous = orbit_guide_vertex(system, parent_index, body, parent, parent_render, render_orbit_guide_point(&guide, c, s), ctx->mode, spread, clearance);
         unsigned previous_code = render_frustum_outcode(&view, previous);
         /* A framed body's own guide fades where it passes in front of its
-         * disc; a body a few pixels across skips the per-vertex test. */
+         * disc; crossing guides also fade in front of large framed discs. */
         Vec3d own_center = ctx->cache.position[i];
         double own_radius = body->radius_quality == PHYSICAL_UNKNOWN ? 0 : ctx->radius[i];
         bool own_fade = own_radius > 0 && body_pixels(ctx, i, ctx->radius[i]) >= 3.0;
         float previous_fade = own_fade ? render_own_disc_fade(previous, camera_world, own_center, own_radius) : 1.0f;
+        if (disc_count > 0 && previous_fade > 0.0f)
+            previous_fade = fminf(previous_fade, crossing_disc_fade(previous, camera_world, discs, disc_count, i));
         for (int k = 1; k <= segments; ++k) {
             if (close) {
                 /* u in [-1, 1] around the orbit; E - E0 = pi u^3 is dense at the
@@ -1433,6 +1600,8 @@ static void draw_orbit_guides(const FrameContext *ctx)
                         render_orbit_guide_point(&guide, cos(e_start), sin(e_start)), ctx->mode, spread, clearance);
                     previous_code = render_frustum_outcode(&view, previous);
                     previous_fade = own_fade ? render_own_disc_fade(previous, camera_world, own_center, own_radius) : 1.0f;
+                    if (disc_count > 0 && previous_fade > 0.0f)
+                        previous_fade = fminf(previous_fade, crossing_disc_fade(previous, camera_world, discs, disc_count, i));
                 }
             } else {
                 double next_c = c * step_cos - s * step_sin;
@@ -1442,9 +1611,28 @@ static void draw_orbit_guides(const FrameContext *ctx)
             Vec3d point = orbit_guide_vertex(system, parent_index, body, parent, parent_render, render_orbit_guide_point(&guide, c, s), ctx->mode, spread, clearance);
             unsigned code = render_frustum_outcode(&view, point);
             float fade = own_fade ? render_own_disc_fade(point, camera_world, own_center, own_radius) : 1.0f;
-            if (!(code & previous_code) && (previous_fade > 0 || fade > 0)) {
-                line_vertex(renderer_relative_vector(previous, ctx->origin), color, alpha * previous_fade);
-                line_vertex(renderer_relative_vector(point, ctx->origin), color, alpha * fade);
+            if (disc_count > 0 && fade > 0.0f)
+                fade = fminf(fade, crossing_disc_fade(point, camera_world, discs, disc_count, i));
+            if (!(code & previous_code)) {
+                Vec3d seg = vec3d_sub(point, previous);
+                bool check_mid = disc_count > 0 && (previous_fade < 1.0f || fade < 1.0f || vec3d_dot(seg, seg) > min_disc_r2);
+                if (check_mid) {
+                    Vec3d mid = vec3d_scale(vec3d_add(previous, point), 0.5);
+                    float mid_fade = own_fade ? render_own_disc_fade(mid, camera_world, own_center, own_radius) : 1.0f;
+                    if (mid_fade > 0.0f)
+                        mid_fade = fminf(mid_fade, crossing_disc_fade(mid, camera_world, discs, disc_count, i));
+                    if (previous_fade > 0.0f || mid_fade > 0.0f) {
+                        line_vertex(renderer_relative_vector(previous, ctx->origin), color, alpha * previous_fade);
+                        line_vertex(renderer_relative_vector(mid, ctx->origin), color, alpha * mid_fade);
+                    }
+                    if (mid_fade > 0.0f || fade > 0.0f) {
+                        line_vertex(renderer_relative_vector(mid, ctx->origin), color, alpha * mid_fade);
+                        line_vertex(renderer_relative_vector(point, ctx->origin), color, alpha * fade);
+                    }
+                } else if (previous_fade > 0.0f || fade > 0.0f) {
+                    line_vertex(renderer_relative_vector(previous, ctx->origin), color, alpha * previous_fade);
+                    line_vertex(renderer_relative_vector(point, ctx->origin), color, alpha * fade);
+                }
             }
             previous = point;
             previous_code = code;
@@ -1719,18 +1907,18 @@ static void draw_opaque_bodies(const FrameContext *ctx)
         double depth = offset.x * ctx->forward.x + offset.y * ctx->forward.y + offset.z * ctx->forward.z;
         if (depth < -(double)renderer_body_visual_radius(body, ctx->mode)) continue;
         if (resources->ready && body->kind != BODY_KIND_STAR && body_pixels(ctx, i, radius) < RENDER_MESH_MIN_RADIUS_PIXELS) {
-            /* A tiny camera-facing square a few pixels wide. (raylib's
+            /* A tiny camera-facing round dot a few pixels wide. (raylib's
              * DrawPoint3D draws a 0.1-unit line along +Z, which in real scale
              * spans thousands of pixels.) */
             float dot = (float)(RENDER_DOT_PIXELS * render_world_units_per_pixel(ctx->distance[i], ctx->camera.fovy, ctx->viewport_height));
-            DrawBillboard(ctx->camera, resources->white, position, dot, renderer_body_color(body));
+            DrawBillboard(ctx->camera, resources->dot.id ? resources->dot : resources->white, position, dot, renderer_body_color(body));
             continue;
         }
         if (body->radius_quality == PHYSICAL_UNKNOWN && resources->ready && !render_marker_draws_wire(body_pixels(ctx, i, radius))) {
             /* Too small to read as a wireframe: a dot of the same size. */
             float dot = (float)(render_marker_dot_pixels(body_pixels(ctx, i, radius))
                 * render_world_units_per_pixel(ctx->distance[i], ctx->camera.fovy, ctx->viewport_height));
-            DrawBillboard(ctx->camera, resources->white, position, dot, renderer_body_color(body));
+            DrawBillboard(ctx->camera, resources->dot.id ? resources->dot : resources->white, position, dot, renderer_body_color(body));
             continue;
         }
         if (body->radius_quality == PHYSICAL_UNKNOWN || !resources->ready) {
@@ -1824,9 +2012,11 @@ static void draw_translucent_layers(const FrameContext *ctx)
             rlEnableBackfaceCulling();
         }
         if (clouds) {
+            set_eclipse_casters(ctx, i);
             Matrix cloud_transform = body_matrix(orientation, position, radius * 1.012f);
             draw_shaded(resources, &resources->sphere_detailed, &cloud_transform, SHADE_CLOUDS,
-                resources->textures[RENDER_TEXTURE_EARTH_CLOUDS], WHITE, light_toward_star(ctx, i), (RenderAtmosphere){0}, NULL, NULL);
+                resources->textures[RENDER_TEXTURE_EARTH_CLOUDS], WHITE, light_toward_star(ctx, i),
+                render_atmosphere_for_body(body->id), NULL, NULL);
         }
     }
 
@@ -1844,8 +2034,10 @@ static void draw_translucent_layers(const FrameContext *ctx)
         if (body_pixels(ctx, i, ctx->radius[i]) < 6.0) continue;
         /* Giant planets have no surface to frame their air against; a softer
          * halo keeps them from looking blurred. */
-        if (body->id != BODY_ID_EARTH && body->id != BODY_ID_VENUS && body->id != BODY_ID_MARS && body->id != BODY_ID_TITAN)
+        if (body->id == BODY_ID_JUPITER || body->id == BODY_ID_SATURN
+            || body->id == BODY_ID_URANUS || body->id == BODY_ID_NEPTUNE)
             air.strength *= 0.55f;
+        set_eclipse_casters(ctx, i);
         Matrix halo = body_matrix(render_body_orientation(body->id, ctx->view->orientation_days), ctx->position[i], ctx->radius[i] * 1.035f);
         draw_shaded(resources, &resources->sphere_detailed, &halo, SHADE_HALO, resources->white, WHITE, light_toward_star(ctx, i), air, NULL, NULL);
     }

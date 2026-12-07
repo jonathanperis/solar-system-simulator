@@ -46,7 +46,8 @@ button, input, select { font: inherit; color: inherit; }
 /* Header: one line, same on both surfaces. */
 .site-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.6rem 1.25rem; border-bottom: 1px solid var(--rule); }
 html.instrument .site-header { border-color: var(--line); background: var(--space); }
-.wordmark { font-family: var(--serif); font-size: 1.25rem; font-weight: 600; text-decoration: none; letter-spacing: 0.01em; }
+.wordmark-heading { margin: 0; font-size: inherit; font-weight: inherit; line-height: 1; }
+.wordmark { display: inline-flex; align-items: center; min-height: 1.5rem; line-height: 1.25; font-family: var(--serif); font-size: 1.25rem; font-weight: 600; text-decoration: none; letter-spacing: 0.01em; }
 html.instrument .wordmark { font-family: var(--mono); font-size: 0.8125rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
 .site-header nav { display: flex; gap: 1.1rem; font-family: var(--mono); font-size: 0.75rem; letter-spacing: 0.06em; text-transform: uppercase; }
 .site-header nav a { color: inherit; text-decoration: none; padding: 0.35rem 0; }
@@ -146,7 +147,7 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
 .canvas-wrap canvas { display: block; width: 100%; height: 100%; outline-offset: -2px; touch-action: none; cursor: grab; }
 .canvas-wrap canvas:active { cursor: grabbing; }
 .canvas-wrap canvas[data-hover] { cursor: pointer; }
-.hud { position: absolute; left: 0.75rem; top: 0.6rem; right: 24rem; display: flex; flex-direction: column; gap: 0.15rem; pointer-events: none; font: 0.75rem/1.5 var(--mono); color: var(--text-2); text-shadow: 0 1px 3px #000; }
+.hud { position: absolute; left: 0.75rem; top: 0.6rem; right: 24rem; display: flex; flex-direction: column; gap: 0.15rem; pointer-events: none; font: 0.75rem/1.5 var(--mono); color: var(--text-2); text-shadow: 0 1px 2px #000, 0 -1px 2px #000, 1px 0 2px #000, -1px 0 2px #000, 0 1px 4px #000; }
 .hud p { margin: 0; }
 .clock { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.75rem; }
 .clock-time { font: 500 1.375rem/1.2 var(--mono); color: var(--text); font-variant-numeric: tabular-nums; letter-spacing: 0.01em; }
@@ -219,7 +220,7 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
 /* Go to date (A134) opens under the sky clock, beside the button that opened it. */
 .sheet.popover.date-popover { inset: 7.75rem auto auto 0.75rem; width: min(17rem, calc(100% - 1.5rem)); }
 .date-form { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem 0.75rem; align-items: end; }
-.date-form label { display: grid; gap: 0.25rem; font: 0.6875rem var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-2); }
+.date-form label { display: grid; gap: 0.25rem; font: 0.75rem var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-2); }
 .date-form input { width: 100%; color-scheme: dark; }
 .date-form .date-note { grid-column: 1 / -1; margin: 0; color: var(--amber); font-size: 0.75rem; min-height: 1.1em; }
 .date-form button[type="submit"] { grid-column: 1; }
@@ -229,7 +230,7 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
 .view-group { display: grid; gap: 0.3rem; }
 .camera-row { display: grid; grid-template-columns: 1fr 1fr 5.5rem; gap: 0.35rem 0.75rem; align-items: center; }
 .camera-row [data-command="sky"] { grid-column: 1 / 3; }
-.group-label { font: 0.6875rem var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-2); }
+.group-label { font: 0.75rem var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-2); }
 .segmented { display: flex; }
 .segmented button { flex: 1; }
 .segmented button + button { margin-left: -1px; }
@@ -237,7 +238,7 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
 .switches { display: grid; grid-template-columns: 1fr 1fr; gap: 0.1rem 0.75rem; }
 /* A switch: its name on the left, a solid track (::after) and a round knob
  * (::before) on the right; amber when on. No gradients (DESIGN.md). */
-.sheet button[role="switch"] { position: relative; display: block; border-color: transparent; background: transparent; padding: 0.2rem 2.7rem 0.2rem 0.25rem; text-align: left; }
+.sheet button[role="switch"] { position: relative; display: flex; align-items: center; width: 100%; border-color: transparent; background: transparent; padding: 0.2rem 2.7rem 0.2rem 0.25rem; text-align: left; }
 .sheet button[role="switch"]::after { content: ""; position: absolute; right: 0.25rem; top: 50%; width: 1.9rem; height: 1.05rem; margin-top: -0.525rem; box-sizing: border-box; border-radius: 1rem; border: 1px solid var(--line); background: var(--space); }
 .sheet button[role="switch"]::before { content: ""; position: absolute; z-index: 1; right: 1.2rem; top: 50%; width: 0.65rem; height: 0.65rem; margin-top: -0.325rem; border-radius: 50%; background: var(--text-2); transition: right 120ms; }
 .sheet button[role="switch"][aria-checked="true"]::after { border-color: var(--amber); background: var(--amber); }
@@ -257,6 +258,7 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
   .lessons .button { grid-column: 2; grid-row: auto; justify-self: start; }
   .sheet { width: 100%; max-width: none; margin: auto 0 0; max-height: 75dvh; }
   .sheet.popover, .sheet.popover.date-popover { inset: auto 0 0 0; width: 100%; }
+  .button, html.notebook button, html.notebook input, html.notebook select { min-height: 2.75rem; }
 }
 
 @media (max-width: 760px), (max-height: 520px) {
@@ -282,9 +284,10 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
   .inspector dt[data-from-earth] { grid-column: 1 / 3; }
   .inspector dd[data-from-earth] { grid-column: 3 / -1; }
   .dock { position: static; order: 5; width: auto; max-width: none; margin: 0; border-width: 1px 0 0; padding: 0.4rem 0.5rem; gap: 0.35rem; align-items: center; }
-  .dock label { flex-direction: row; align-items: center; gap: 0.35rem; }
-  .dock [data-open-panel="keys-panel"] { display: none; }
-  .instrument button, .instrument select, .instrument input { min-height: 2.25rem; padding: 0.2rem 0.45rem; }
+  .dock label { flex-direction: row; align-items: center; gap: 0.35rem; max-width: 100%; }
+  .instrument button, .instrument select, .instrument input, .sheet button, .sheet select, .sheet input { min-height: 2.75rem; padding: 0.25rem 0.45rem; }
+  .instrument select, .sheet select { max-width: 100%; }
+  .instrument .dock input[type="range"], .dock .speed-row { min-height: 2.75rem; }
 }
 
 @media (max-width: 440px) {
@@ -296,18 +299,23 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
   .inspector dd[data-from-earth] { grid-column: 2; }
 }
 
+@media (max-width: 400px) {
+  .site-header { gap: 0.6rem; }
+  .site-header nav { gap: 0.55rem; letter-spacing: 0.02em; }
+  .wordmark { font-size: 1.05rem; }
+}
+
 @media (max-width: 360px) {
+  .site-header { padding: 0.45rem 0.5rem; gap: 0.45rem; }
+  .site-header nav { gap: 0.4rem; letter-spacing: 0; }
+  .wordmark { font-size: 0.9375rem; }
+  html.instrument .wordmark { font-size: 0.75rem; letter-spacing: 0; }
+  .keys { grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 0.35rem 0.5rem; }
   /* The clock's buttons sit beside the date and the note takes the next
    * line, so Today and Date never split across two rows. */
   .clock { gap: 0 0.5rem; }
   .clock-time { font-size: 0.9375rem; }
   .clock-note { order: 1; }
-}
-
-@media (max-width: 400px) {
-  .site-header { gap: 0.6rem; }
-  .site-header nav { gap: 0.55rem; letter-spacing: 0.02em; }
-  .wordmark { font-size: 1.05rem; }
 }
 
 /* Landscape phones (A138): stacking left the view 12rem tall and pushed the

@@ -246,6 +246,29 @@ static void test_vesta_color_uses_catalog_id_not_name(void)
     assert(color.a == LIGHTGRAY.a);
 }
 
+static void test_deimos_mimas_and_uranian_moons_use_honest_albedo_colors(void)
+{
+    Body deimos = body_create_identified("Deimos", BODY_KIND_MOON, BODY_ID_DEIMOS, BODY_ID_MARS, 1.4e15, 6200, vec3d_zero(), vec3d_zero(), false);
+    Color dc = renderer_body_color(&deimos);
+    assert(dc.r == 132 && dc.g == 120 && dc.b == 108 && dc.a == 255);
+
+    Body mimas = body_create_identified("Mimas", BODY_KIND_MOON, (BodyId)601, BODY_ID_SATURN, 3.75e19, 198200, vec3d_zero(), vec3d_zero(), false);
+    Color mc = renderer_body_color(&mimas);
+    assert(mc.r > 210 && mc.g > 210 && mc.b > 210);
+    assert(!(mc.r == LIGHTGRAY.r && mc.g == LIGHTGRAY.g && mc.b == LIGHTGRAY.b));
+
+    /* Measured geometric albedos: Ariel (~0.53) > Miranda (~0.32) > Titania (~0.27) > Oberon (~0.23) > Umbriel (~0.21). */
+    const BodyId uranian_ids[5] = {(BodyId)701, (BodyId)705, (BodyId)703, (BodyId)704, (BodyId)702};
+    Color uc[5];
+    for (int k = 0; k < 5; ++k) {
+        Body moon = body_create_identified("Uranian", BODY_KIND_MOON, uranian_ids[k], BODY_ID_URANUS, 1e20, 5e5, vec3d_zero(), vec3d_zero(), false);
+        uc[k] = renderer_body_color(&moon);
+        assert(!(uc[k].r == LIGHTGRAY.r && uc[k].g == LIGHTGRAY.g && uc[k].b == LIGHTGRAY.b));
+        if (k > 0) assert(uc[k].g < uc[k - 1].g);
+    }
+    assert(sizeof(((RenderResources *)0)->dot) == sizeof(Texture2D));
+}
+
 static void test_trail_rendering_keeps_long_runs_bounded(void)
 {
     size_t points_after_500_days = 1 + (size_t)500 * 288;
@@ -673,6 +696,7 @@ int main(void)
     test_illustrative_satellite_position_uses_parent_metadata_not_name();
     test_body_color_uses_catalog_id_not_name();
     test_vesta_color_uses_catalog_id_not_name();
+    test_deimos_mimas_and_uranian_moons_use_honest_albedo_colors();
     test_trail_rendering_keeps_long_runs_bounded();
     puts("test_renderer passed");
     return 0;

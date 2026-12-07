@@ -126,9 +126,17 @@ Simulation code lives under `src/sim/` and is independent from raylib.
 - The default core/catalog Sun stays fixed. The explicit barycentric-core lesson releases it and starts in the center-of-mass frame.
 - This is a deterministic physics baseline, not an ephemeris. It starts from the real sky of 2026-06-09 and then follows its own model: a fixed Sun, point masses plus planetary J2, no relativity, no tides and no bodies outside the scene, so it drifts away from the real sky over time.
 
+One render frame flows through five layers:
+
+1. `src/main.c` (`solar_app_update_draw`) reads frame delta and user input, applies commands, and calls `simulation_session_update`.
+2. `src/app/simulation_session.c` (`simulation_session_update`) drops background or `> 1 s` stalled frames, bounds `Today`/`Date` runs to the target instant, scales real time by the speed preset, and passes the window to `solar_app_step_system_with_trails`.
+3. `src/app/simulation_step.c` (`solar_app_step_system_with_trails` → `simulation_clock_tick`) accumulates fractional time, runs up to 2048 fixed-`dt` steps (`15 s` in astronomy scenes), checks swept contact where enabled, and appends synchronized `BodyTrails` samples.
+4. `src/sim/physics.c` (`physics_step_from_accelerations` / `physics_step_euler_from_accelerations`) advances velocity-Verlet kick-drift-kick (or Euler in lessons) and evaluates SoA-blocked Newtonian gravity plus planetary J2 (`physics_compute_accelerations` + `add_oblateness`) without raylib.
+5. `src/render/renderer.c` (`renderer_draw_solar_system`, `renderer_draw_markers`, `renderer_draw_labels`) subtracts the camera target origin in double precision, applies render-only scale/morph/clearances, and draws the sky, grid, bodies, translucent layers, glare, markers and decluttered labels.
+
 Current simulation data:
 
-Baseline planet values follow NASA/JPL references. Sun, Mercury, Venus, Earth, Moon and Mars masses are `GM / G` from DE440 GM values ([JPL astrodynamic parameters](https://ssd.jpl.nasa.gov/astro_par.html), [planetary physical parameters](https://ssd.jpl.nasa.gov/planets/phys_par.html)) with CODATA 2018 `G = 6.67430e-11`; Jupiter through Neptune use [JPL physical parameters](https://ssd.jpl.nasa.gov/planets/phys_par.html) and [JPL approximate orbital elements](https://ssd.jpl.nasa.gov/planets/approx_pos.html). Satellite values follow JPL Solar System Dynamics. Vesta's pinned physical values and osculating elements are attributed to JPL SBDB solution 36; the [live SBDB query](https://ssd-api.jpl.nasa.gov/sbdb.api?sstr=4%20Vesta&phys-par=1&full-prec=1) may return a newer solution. Derived periapsis distances and vis-viva speeds are calculated in `src/sim/constants.h`. See the [provenance and precision policy](data/README.md#provenance-and-precision-policy) for missing legacy retrieval dates and uncertainty limitations.
+Baseline planet values follow NASA/JPL references. Sun, Mercury, Venus, Earth, Moon and Mars masses are `GM / G` from DE440 GM values ([JPL astrodynamic parameters](https://ssd.jpl.nasa.gov/astro_par.html), [planetary physical parameters](https://ssd.jpl.nasa.gov/planets/phys_par.html)) with CODATA 2018 `G = 6.67430e-11`; Jupiter through Neptune use planet-only JPL Horizons GMs (`599`, `699`, `799`, `899`) / `G` and JPL mean radii (plus NASA Planetary Fact Sheet J2 and IAU WGCCRE 2015 poles); Pluto uses Horizons `999` GM and mean radius; Didymos and Patroclus use Horizons DART s547 and JPL#82. Vesta's pinned physical values and legacy osculating elements are attributed to JPL SBDB solution 36; the [live SBDB query](https://ssd-api.jpl.nasa.gov/sbdb.api?sstr=4%20Vesta&phys-par=1&full-prec=1) may return a newer solution. Astronomy scenes start from the JD 2461200.5 TDB Horizons states in `data/planet_epoch.json` and `data/scene_epoch.json`, whereas [JPL approximate orbital elements](https://ssd.jpl.nasa.gov/planets/approx_pos.html) and the perihelion values derived in `src/sim/constants.h` are used only by guided lessons and legacy tests. See the [provenance and precision policy](data/README.md#provenance-and-precision-policy) for missing legacy retrieval dates and uncertainty limitations.
 
 | Body | Mass | Radius | Initial state (2026-06-09) |
 |---|---:|---:|---|
@@ -137,11 +145,11 @@ Baseline planet values follow NASA/JPL references. Sun, Mercury, Venus, Earth, M
 | Venus | `4.867306e24 kg` | `6051800 m` | Horizons heliocentric state |
 | Earth | `5.972168e24 kg` | `6371000 m` | Earth–Moon barycenter at its Horizons state; Earth opposite the Moon about it |
 | Moon | `7.345789e22 kg` | `1737400 m` | Horizons geocentric state |
-| Mars | `6.416909e23 kg` | `3389500 m` | Mars-system barycenter at its Horizons state |
+| Mars | `6.416909e23 kg` | `3389500 m` | Mars-system barycenter at its Horizons state; Mars opposite Phobos and Deimos about it |
 | Phobos, Deimos | `1.06e16 kg`, `1.44e15 kg` | `11080 m`, `6200 m` | Horizons areocentric states |
 | Vesta | `2.590276793071933e20 kg` | `261385 m` | Horizons heliocentric state |
-| Jupiter–Neptune | planet-only GM / G | JPL mean radii | system barycenters at their Horizons states |
-| Pluto, Didymos, Patroclus | Horizons GM / G | JPL radii | system barycenters at their Horizons states |
+| Jupiter–Neptune | planet-only GM / G | JPL mean radii | system barycenters at their Horizons states; each planet opposite its known-mass moons about it |
+| Pluto, Didymos, Patroclus | Horizons GM / G | JPL radii | system barycenters at their Horizons states; each primary opposite its known-mass companion/moons about it |
 
 ### Giant-planet satellite data and scenes
 
@@ -164,8 +172,9 @@ fall short of the 15 days/s preset on slower devices, where the achieved rate is
 reported), Uranus and Neptune systems above 150 days/second. On a
 4×-CPU-throttled phone emulation at the default speed, the main, Jupiter and
 Uranus scenes hold 60 fps (Uranus 59.8–60), and so does the 300-body Saturn
-scene in its default view on a quiet host, with little margin (about 56 with
-one of its moons framed, 57 while the host was busy; SPEC A97). The browser loop is paced only by `requestAnimationFrame`:
+scene in its default view on a quiet host (SPEC A97: ~56 fps framed on a
+moon; SPEC A153: 60 fps at ~10.1 ms main-thread per frame with long trails,
+level with the main scene). The browser loop is paced only by `requestAnimationFrame`:
 raylib's frame limiter would busy-wait there.
 
 Three small-body systems follow the same rules. Pluto (Horizons GM, SBDB orbit)
@@ -200,28 +209,32 @@ headless fixed-step/trail throughput of the main scene, independently of
 rendering; `build/benchmark_simulation --scene saturn-system` measures a
 planet-system scene.
 
-Mercury orbital values used for initialization:
+### Legacy planar perihelion constants (lessons and legacy tests)
+
+The orbital constants below in `src/sim/constants.h` seed guided lessons and legacy `*_at_perihelion` tests. The eight astronomy scenes (`core` and `*-system`) instead start from the 2026-06-09 JD 2461200.5 TDB Horizons states in `data/planet_epoch.json` and `data/scene_epoch.json`.
+
+Legacy Mercury perihelion values:
 
 - semi-major axis: `57909050000 m`
 - eccentricity: `0.205630`
 - perihelion distance: `semi-major axis * (1 - eccentricity)` = `46001212048.5 m`
 - perihelion speed: `58976.392351713628 m/s`, computed from `sqrt(G * SunMass * (2 / perihelion - 1 / semiMajorAxis))`
 
-Venus orbital values used for initialization:
+Legacy Venus perihelion values:
 
 - semi-major axis: `108208000000 m`
 - eccentricity: `0.006772`
 - perihelion distance: `semi-major axis * (1 - eccentricity)` = `107475215424.0 m`
 - perihelion speed: `35258.774979642702 m/s`, computed from `sqrt(G * SunMass * (2 / perihelion - 1 / semiMajorAxis))`
 
-Earth orbital values used for initialization:
+Legacy Earth perihelion values:
 
 - semi-major axis: `149597887155.76578 m`
 - eccentricity: `0.01671022`
 - perihelion distance: `semi-major axis * (1 - eccentricity)` = `147098073549.85776 m`
 - perihelion speed: `30286.627706705909 m/s`, computed from `sqrt(G * SunMass * (2 / perihelion - 1 / semiMajorAxis))`
 
-Moon orbital values used for initialization around Earth:
+Legacy Moon perigee values around Earth:
 
 - semi-major axis: `384400000 m`
 - eccentricity: `0.0549`
@@ -230,7 +243,7 @@ Moon orbital values used for initialization around Earth:
 - absolute Moon state: Earth heliocentric state plus the Earth-relative perigee offset and relative tangential velocity
 - The Earth–Moon barycenter, not Earth itself, takes the heliocentric perihelion state: Earth and the Moon are shifted together by minus their mass-weighted offset (Earth sits about 4,670 km from the barycenter), so the pair does not drift off its intended orbit. The separate Earth–Moon lesson initializes an isolated barycentric pair.
 
-Mars orbital values used for initialization:
+Legacy Mars perihelion values:
 
 - semi-major axis: `227900000000 m`
 - eccentricity: `0.0934`
@@ -238,7 +251,7 @@ Mars orbital values used for initialization:
 - aphelion distance: `semi-major axis * (1 + eccentricity)` = `249185860000 m`
 - perihelion speed: `26501.187322605019 m/s`, computed from `sqrt(G * SunMass * (2 / perihelion - 1 / semiMajorAxis))`
 
-Martian moon orbital values used for initialization around Mars:
+Legacy Martian moon periareion values around Mars:
 
 - Phobos semi-major axis: `9377000 m`
 - Phobos eccentricity: `0.0151`
@@ -250,7 +263,7 @@ Martian moon orbital values used for initialization around Mars:
 - Deimos periareion distance: `semi-major axis * (1 - eccentricity)` = `23452258.2 m`
 - Deimos apoareion distance: `semi-major axis * (1 + eccentricity)` = `23467741.8 m`
 - Deimos periareion relative speed: `1351.5904459364303 m/s`, computed from `sqrt(G * (MarsMass + DeimosMass) * (2 / periareion - 1 / semiMajorAxis))`
-- absolute Phobos/Deimos state: Mars heliocentric state plus each moon's Mars-relative periareion offset and relative tangential velocity; the Mars family is then shifted so its barycenter takes the perihelion state. Jupiter and its known-mass moons follow the same rule; massless test particles carry no weight.
+- absolute Phobos/Deimos state: Mars heliocentric state plus each moon's Mars-relative periareion offset and relative tangential velocity; the Mars family is then shifted so its barycenter takes the perihelion state. Jupiter, Saturn, Uranus, Neptune, Pluto, Didymos and Patroclus follow the same system-barycenter rule around their primary and known-mass companions/moons; massless test particles carry no weight.
 
 Vesta orbital values used for initialization:
 
@@ -288,18 +301,18 @@ Rendering code lives under `src/render/` and converts simulation state at the bo
 - Physics units are isolated from rendering units.
 - Position scale: `1 AU = 10 render units`.
 - Physical radii remain real in simulation data.
-- Neptune's and Jupiter's faint rings are drawn the same way from their NSSDC tables. Jupiter's dusty rings are nearly invisible with the Sun behind you, as they really are, and glow when you look back toward the Sun through them (forward scattering by their dust, as in the Galileo images).
+- Neptune's and Jupiter's faint rings are drawn the same way from their NSSDC tables. Jupiter's (`dust_fraction = 0.95`) and Neptune's (`0.5`) dusty rings draw additively and brighten via Henyey–Greenstein forward scattering when looking back toward the Sun through them (as in Galileo images), whereas dense icy rings (Saturn's, Uranus's) keep alpha blending.
 - Uranus's ten narrow rings are drawn from the NASA NSSDC ring table (radius, width, optical depth) in its tilted equatorial plane: honestly faint in real scale, widened to about a pixel in illustrative scale.
 - Saturn's textured rings are renderer-only. Their source-backed outer extent affects camera framing, while the physical body radius and all simulation state remain unchanged.
-- **Cinematic look (presentation only).** Bodies are lit by the rendered Sun in linear light (Lambert shading, small ambient fill); Earth shows night-side city lights, clouds and an ocean sun glint, bodies with air get a glowing limb, Saturn and its rings shadow each other, and the Sun is emissive with limb darkening and an additive halo over a Milky Way backdrop. Framing a body turns the camera to its sunlit side. Decluttered labels name the Sun, planets, the selected body and visible moons of a zoomed family (JetBrains Mono subset embedded at build time, SIL OFL; see `assets/fonts/README.md`). One shader pair serves desktop (GLSL 330) and WebGL (GLSL 100); 4× multisampling smooths edges.
-- **Textures.** The Sun, the eight planets, the Moon, Saturn's rings and the backdrop (an all-sky galactic map, oriented so its stars and the Milky Way lie in their true directions) use [Solar System Scope](https://www.solarsystemscope.com/textures/) maps (CC BY 4.0; see `assets/textures/README.md`). Phobos, Vesta, the Galilean moons, Enceladus, Tethys, Dione, Rhea, Iapetus, Triton, Pluto and Charon wear public-domain USGS Astrogeology mosaics (regenerated by `tools/moon_maps.py`; panchromatic maps are tinted to an approximate hue). The Moon, Mars and Mercury add relief maps from LRO LOLA, MGS MOLA and MESSENGER topography (`tools/relief_maps.py`; exaggerated 4×). Titan, Mimas, Deimos and the Uranian moons stay lit colours rather than borrowed art. A vendored, pinned `stb_image.h` decodes them because raylib ships with JPEG disabled. The native app reads `assets/textures/` (or `SOLAR_TEXTURE_DIR`); the browser fetches the same files after the first frame. A missing map only means a lit-colour fallback.
+- **Cinematic look (presentation only).** Lit bodies shade in linear light (Lambertian with atmosphere; McEwen 1991 lunar-Lambert regolith shading — 70% Lommel-Seeliger plus 30% wrapped Lambert — on airless bodies, A160); Earth shows cloud shadows across the surface (A161), night-side city lights and an ocean sun glint attenuated by cloud cover; bodies with air (including Pluto's subtle blue nitrogen haze) get limb darkening, narrow twilight (~0.12 / ~7° past the terminator, A163) and an atmospheric rim; moons receive one-bounce planetshine from their parent and Saturn's night side receives ringshine (A162); Saturn and its rings shadow each other; and the Sun is emissive with per-channel limb darkening (`u = 0.55, 0.68, 0.82`) and distance-scaled glare billboards (A158) over a Milky Way backdrop. Framing a body turns the camera to its sunlit side. Decluttered labels name the Sun, planets, the selected body and visible moons of a zoomed family (JetBrains Mono subset embedded at build time, SIL OFL; see `assets/fonts/README.md`). Three shader pairs (`shader` for bodies/clouds/rings/halos/sky, `belt_shader` for GPU small-body orbits, and `star_shader` for catalogue stars) serve desktop (GLSL 330) and WebGL (GLSL 100); 4× multisampling smooths edges.
+- **Textures.** The Sun, the eight planets, the Moon, Saturn's rings and the backdrop (an all-sky galactic map, oriented so its stars and the Milky Way lie in their true directions) use [Solar System Scope](https://www.solarsystemscope.com/textures/) maps (CC BY 4.0; see `assets/textures/README.md`). Phobos, Vesta, the Galilean moons, Enceladus, Tethys, Dione, Rhea, Iapetus, Triton, Pluto and Charon wear public-domain USGS Astrogeology mosaics (regenerated by `tools/moon_maps.py`, with panchromatic maps tinted to an approximate hue and unimaged boundaries smoothly feathered). The Moon, Mars and Mercury add relief maps from LRO LOLA, MGS MOLA and MESSENGER topography (`tools/relief_maps.py`; exaggerated 4×). Titan, Mimas, Deimos and the Uranian moons stay honest geometric-albedo lit colours rather than borrowed art. A vendored, pinned `stb_image.h` decodes them because raylib ships with JPEG disabled. The native app reads `assets/textures/` (or `SOLAR_TEXTURE_DIR`); the browser fetches the 14 Solar System Scope maps (wave 1), the small-body cloud, and then the 14 moon + 3 relief maps (wave 2) after the first frame. A missing map only means a lit-colour fallback.
 - **Eclipses.** Moons cast shadows on their planets and fall into the planet's shadow: the lighting shader removes the fraction of the Sun's disc (its true angular size) hidden by up to four nearby spheres, with umbra and penumbra. Shadows come from the true geometry, so in illustrative scale an eclipse appears only when one really happens, at its true size relative to the body it falls on.
 - **Spin orientation.** Textured bodies turn about their real axes using the IAU WGCCRE 2015 pole and prime-meridian models (so each synchronous moon shows its planet the right face), converted from the ICRF through the J2000 ecliptic: Uranus lies on its side, Venus spins backwards. Spin time counts TDB days from J2000 (catalog experiments from their JD 2461200.5 epoch).
 - Illustrative mode is the default: planets keep the previous large visible radius, asteroids use a distinct `0.03` render-unit radius, and moons render smaller in proportion to Earth's physical radius with a small visible floor for tiny moons. Parent-relative moon offsets are expanded only in illustrative mode so the large visual spheres remain readable without changing the underlying physics state: each moon is drawn at its true distance plus the enlarged planet's clearance, so moons keep their real outward order (Io, Europa, Ganymede, Callisto) instead of piling onto one shell.
 - Trails start with one historical sample per 300 simulated seconds, rounded up to whole configured ticks in lessons. At the 1,025-point budget, historical spacing and future sampling cadence both double. This preserves distributed coverage instead of repeatedly erasing early curvature. The current endpoint updates on every physics step; parent/child sample times stay synchronized, including the moving Sun in the barycentric lesson.
 - Resolution decreases uniformly during long runs. Fine satellite loops eventually become less resolved; trails are an approximation of recorded motion, not complete predicted orbital ellipses. The browser reports the current historical spacing.
 - **Orbit guides** (`O`, on by default) draw each body's osculating two-body ellipse about its parent, recomputed every frame from its SI position and velocity. They show where the body would go if only its parent pulled on it; the trail is where it actually went, and the two separate slowly under perturbations. Planets and dwarf planets smaller than 4 px get a ring marker; the selection gets amber corner brackets.
-- The ground grid sits just below the orbital plane and adapts to zoom: power-of-ten minor and major lines (one render unit is 0.1 AU) cross-fade between decades and fade with distance, so they never crowd into moiré. It writes no depth, so bodies always draw over it, and `G` hides it. Trails fade with age, stop at each body's surface and are drawn only as finely as their on-screen size needs. Bodies behind the camera are skipped and sub-pixel bodies drawn as small dots, which keeps the scenes at 60 fps even on a CPU-throttled phone emulation.
+- The ground grid sits just below the orbital plane and adapts to zoom: power-of-ten minor and major lines (one render unit is 0.1 AU) cross-fade between decades and fade with distance, so they never crowd into moiré. It writes no depth, so bodies always draw over it, and `G` hides it. Trails fade with age, fade across a body's own disc (A156), dim with orbit guides when viewed nearly edge-on (0.3 edge-on to full at 20° tilt, A159), and are drawn only as finely as their on-screen size needs. Bodies behind the camera are skipped and sub-pixel bodies draw as soft round dots, which keeps the scenes at 60 fps even on a CPU-throttled phone emulation.
 - Real-scale mode uses the same physical render scale for both positions and radii with no radius clamp. Planets may be nearly invisible in this mode; that is physically expected at solar-system scale.
 
 ## Camera model
@@ -317,18 +330,18 @@ The app uses a small stable orbit camera instead of raylib's automatic orbital h
 - Native `L`: cycle lesson presets; `I`: compare integrators; `D`: cycle lesson step size; `-` / `=`: change initial speed. Configuration changes restart the lesson. Browser controls expose the same C-owned configuration explicitly.
 - `M`: switch bounce/merge and restart the collision lesson; the browser also provides a Contact button.
 - Drag (mouse or one finger) turns the view; the wheel or a two-finger pinch zooms; pointing at a body with the mouse rings and names it (even with labels hidden); clicking it (or its label) selects it and flies the camera to it. Planets out of view, behind a nearer body or under a page panel are marked at the edge of the view in their direction; clicking a marker flies there, clicking the selection zooms in to it, and `Esc` steps back out (body → its family → whole scene). Framing changes ease over 1.6 s (cut instantly under `prefers-reduced-motion`, which also stops auto-rotation); auto-rotation pauses for 4 s after you steer.
-- Arrow keys hop between bodies (left/right siblings, up parent, down first moon); `Backspace` or the browser's Back goes back to the previous body, and the address (`?body=`) always names the selection, so it can be shared. `/` opens search, `Y` follows the selection's orbit, double-click shows a body's whole family, and Tour flies through the Sun and planets. Hovering (or a long press on a phone) shows a body's distance and period; two fingers twist the view.
+- Arrow keys hop between bodies (left/right siblings, up parent, down first moon); `Backspace` or the browser's Back goes back to the previous body, and the address (`?body=`) always names the selection, so it can be shared. `/` opens search, `Y` follows the selection's orbit, double-click shows a body's whole family, `Whole scene` (inspector) returns to the Sun-framed overview, and `Tour` (dock button or `U`) flies through the Sun, planets and dwarf planets. Hovering (or a long press on a phone) shows a body's distance and period; two fingers twist the view.
 - **Asteroid belt and beyond** (`Q`, on in dated scenes): 48,074 bodies sampled from the pinned small-body atlas (main belt, Jupiter's Trojans, near-Earth objects, Centaurs and the Kuiper belt) move on their heliocentric orbits for the scene date, computed on the GPU. They are drawn only, never simulated: they do not pull on anything and are not in the CSV.
-- The 5,044 stars to magnitude 6 (d3-celestial's Hipparcos-derived catalogue, BSD 3-Clause; `tools/stars.py`) are drawn as sharp points over the sky map, sized by magnitude and tinted by their B−V colour, so they stay crisp at any telescope zoom.
+- The 5,044 catalogue stars to magnitude 6 (d3-celestial's Hipparcos-derived catalogue, BSD 3-Clause; `tools/stars.py`) are drawn by `star_shader` as sharp fixed-pixel Gaussian points over the sky map, sized by magnitude and tinted by their B−V colour, so they stay crisp at any telescope zoom (wide fields draw to magnitude 4.5 / 921 stars; fainter stars fade in down to magnitude 6 by 3°).
 - `S` (View → Constellations) draws the IAU constellation stick figures on the real sky, so you can see which constellation each planet stands in (d3-celestial data, BSD 3-Clause).
 - A scale bar at the bottom left shows a round distance ("0.5 AU", "1 000 000 km") at the depth of the body the camera orbits; it measures space, not the enlarged illustrative bodies.
 - Switching scale (`V`) morphs over 1.6 s: enlarged bodies shrink to their true sizes and spread moons glide to their true distances (a cut under reduced motion).
 - `O`: orbit guides. `T`: parent-relative (default) or absolute trail history. `X`: vector directions (green velocity, orange acceleration; illustrative lengths). `G`: show or hide the reference grid (web: View → Grid). `H`: show or hide body labels.
 - `E`: export an SI snapshot. The browser downloads `solar-snapshot.csv`; native writes the next free `solar-snapshot-001.csv`, `-002.csv`, … in the working directory and never overwrites an earlier snapshot. Headless series and snapshots share the C writer.
-- View from Earth (`W`, or From Earth in the View panel) puts the camera at Earth's centre in real scale, aimed at the selected body: the planets, the Moon's phase and the stars stand where the SI state puts them. Captions give the target's apparent disc, its lit fraction (phase) and its angle from the Sun. Dragging looks around the sky (Frame body re-centres) and the wheel narrows the field like a telescope down to 72 arcseconds, where Jupiter's banded disc fills the view.
+- View from Earth (`W`, or From Earth in the View panel) puts the camera at Earth's centre in real scale, aimed at the selected body: the planets, the Moon's phase and the stars stand where the SI state puts them. Captions give the target's apparent disc, its lit fraction (phase) and its angle from the Sun. Dragging looks around the sky (Frame body re-centres) and the wheel, pinch, or View zoom `−`/`+` adjusts the field from 70 degrees down to 72 arcseconds, where Jupiter's banded disc fills the view.
 - The inspector's From Earth line gives the selected body's distance from Earth and how long its light takes to reach us (Saturn's is about 1 h 22 min in June 2026), from the same SI state as the other readings.
 - `Space`: pause/resume. Paused time does not accumulate for later catch-up.
-- `P` (and the page's Today button): play a dated scene at the fastest speed to the present moment and pause there, within one 15-second tick. It is ordinary integration, not a jump, so it takes about nine seconds per 135 days; a present before the clock restarts the scene first. The page's Date button does the same for any instant from 2026-06-09 to 2076-06-08, with a note giving the run's length; its Copy link writes an address such as `?body=saturn&at=2027-03-23T12:00` that opens on Saturn and plays to that instant, and from the view from Earth it adds `&from=earth&fov=0.05`, so a link shows a chosen night through a chosen telescope field.
+- `P` (and the page's Today button): play a dated scene at the fastest speed to the present moment and pause there, within one 15-second tick. It is ordinary integration, not a jump, so it takes about nine seconds per 135 days; a present before the clock restarts the scene first. The page's Date button does the same for any instant from 2026-06-09 to 2076-06-08, with a note giving the run's length; its Copy link writes an address such as `?body=saturn&at=2027-03-23T12:00` that opens on Saturn and plays to that instant (adding `&scene=` in a system scene), and from the view from Earth it adds `&from=earth&fov=0.05`, so a link shows a chosen night through a chosen telescope field.
 - `N`: advance one configured physics tick while paused (15 seconds in core/catalog scenes).
 - `R`: restore initial physics, trail history, and clock remainder; retain selection, speed, pause state, render mode, and camera rotation setting.
 - `[` / `]`: change requested orbital playback speed among 1 hour, 1 day, 5 days, 10 days, and 15 days per real second without changing the integration step. The collision lesson uses 1/5/10/25/50 simulated seconds per real second instead.
@@ -346,9 +359,9 @@ The app uses a small stable orbit camera instead of raylib's automatic orbital h
   - Zoom distance is clamped.
   - The viewing pitch remains fixed so max zoom-in does not flip or corrupt the camera orientation.
 
-The browser offers labelled buttons, speed/body selectors, and a camera-rotation checkbox. Shortcuts require canvas focus; Tab and form keys remain browser-native. Direct selection restores the default camera distance; framing adjusts zoom bounds/sensitivity and follows the family root. Resizing or changing scale refits an already framed system.
+The browser dock provides `Pause`/`Resume`, `Restart`, a five-preset `Speed` slider, the `Scene` picker, `Tour`, and `Find`/`View`/`Keys`/`Data` panels, alongside `Today` and `Date` beside the clock. `View` and `Date` open as non-modal popovers: `View` holds `Scale` (`Illustrative` / `Real`) and `Trails around` (`Parent` / `Sun`) segmented controls, `Show` switches (`Orbits`, `Asteroids`, `Constellations`, `Labels`, `Grid`, `Vectors`), and `Camera` controls (`Rotate` and `Follow` switches, `−`/`+` zoom, `From Earth`). Shortcuts (including `?` for `Keys`) require canvas focus; Tab and form keys remain browser-native. Direct selection restores the default camera distance; framing adjusts zoom bounds/sensitivity and follows the family root. Resizing or changing scale refits an already framed system.
 
-The live physics inspector displays parent-relative distance (km), parent-relative speed (km/s), the two-body orbital period about the parent, mass (kg), and physical radius (km) with their data quality, calculated from C-owned SI state. The Sun's parent-relative measurements are N/A. Physical values are independent of illustrative radii and moon spacing. The sky clock above the view shows the scene's calendar date (TDB) to the minute, or a lesson's elapsed time, with the days since the start.
+The live physics inspector (and native HUD, including `From Earth` distance and light time) displays parent-relative distance (km), parent-relative speed (km/s), the two-body orbital period about the parent, mass (kg), and physical radius (km) with their data quality, calculated from C-owned SI state. The Sun's parent-relative measurements are N/A. Physical values are independent of illustrative radii and moon spacing. The sky clock above the view shows the scene's calendar date (TDB) to the minute, or a lesson's elapsed time, with the days since the start. Native windows are resizable and refit framed views automatically.
 
 ## Build prerequisites
 
@@ -359,7 +372,7 @@ The live physics inspector displays parent-relative distance (km), parent-relati
 
 Use raylib **6.0** for the visual app (including `rlSetClipPlanes`). The headless runner and `make test-core` do not need raylib or a window. Python **3.10+** runs the offline catalog/build checks. Web builds use Emscripten **6.0.9** and a raylib archive compiled with the same SDK. Docs require Node **24+** (CI uses 26), npm and the committed lockfile.
 
-The docs use Astro **7.3.6**, `@astrojs/check` **0.9.10**, and TypeScript **6.0.3**. TypeScript 7 is outside the checker's supported peer range; upgrade it when that tooling supports it. Emscripten 6 targets Chrome 85+, Firefox 79+, and Safari 14.1+; the app also requires WebGL and the catalog uses modern browser APIs, so use a current browser rather than treating those compiler minimums as a tested support matrix.
+The docs use Astro **7.4.13**, `@astrojs/check` **0.9.10**, and TypeScript **6.0.3**. TypeScript 7 is outside the checker's supported peer range; upgrade it when that tooling supports it. Emscripten 6 targets Chrome 85+, Firefox 79+, and Safari 14.1+; the app also requires WebGL and the catalog uses modern browser APIs, so use a current browser rather than treating those compiler minimums as a tested support matrix.
 
 For the web library, use a raylib 6.0 source checkout and the same Emscripten SDK as the app. Run `make PLATFORM=PLATFORM_WEB -C /absolute/path/to/raylib/src`; force a platform rebuild when reusing native object files. Follow the complete [browser runtime recipe](#browser-runtime) below to stage every required artifact.
 
@@ -405,7 +418,7 @@ make docs-check
 npm run preview --prefix docs
 ```
 
-Open the printed loopback URL at `/`. Run commands from the repository root. `make docs-assets` validates and stages all five runtime files — `solar-system-simulator.js`, `solar-system-simulator.wasm`, `catalog-orbits.wasm`, `learning-lab.mjs`, and `learning-lab.wasm` — plus `build-info.json`. The manifest records source revision and checksums. `make dist-wasm RAYLIB_WEB_SRC=/absolute/path/to/raylib/src` optionally packages the same six files into a ZIP; Astro supplies the HTML pages.
+Open the printed loopback URL at `/solar-system-simulator/` (Astro `base`). Run commands from the repository root. `make docs-assets` validates and stages all five runtime files — `solar-system-simulator.js`, `solar-system-simulator.wasm`, `catalog-orbits.wasm`, `learning-lab.mjs`, and `learning-lab.wasm` — plus `build-info.json`. The manifest records source revision and checksums. `make dist-wasm RAYLIB_WEB_SRC=/absolute/path/to/raylib/src` optionally packages the same six files into a ZIP; Astro supplies the HTML pages.
 
 Upgrading an older checkout? Move any legacy generated `docs/public/wasm/solar-system-simulator.html` outside `docs/public/` before building. `make docs-check` rejects any HTML file under `docs/public/`.
 
@@ -421,15 +434,20 @@ src/
 ├── headless.c          # raylib-free solar-lab CLI
 ├── lab_web.c           # C-only comparison WebAssembly entrypoint
 ├── main.c             # raylib app loop, camera, overlay, simulation stepping
-├── render/            # raylib drawing, lighting shaders, textures, render-scale and raylib-free style policy
-assets/textures/       # attributed planet/Sun/backdrop maps (CC BY 4.0) and USGS moon maps (public domain), copied into the site by make docs-textures
-└── sim/               # raylib-independent physics/data model
+├── render/             # raylib drawing, 3 shader pairs, textures, render-scale and raylib-free style policy
+└── sim/                # raylib-independent physics/data model
+
+assets/
+├── belt/               # 48,074-body small_bodies.bin sample moved on the GPU
+├── fonts/              # JetBrains Mono ASCII subset embedded for canvas labels (SIL OFL)
+├── sky/                # d3-celestial IAU constellation lines and 5,044-star catalogue (BSD 3-Clause)
+└── textures/           # 14 Solar System Scope maps (CC BY 4.0), 14 USGS moon maps and 3 relief maps (public domain)
 
 docs/src/pages/        # static Astro site: simulator home, Learn, Catalog, About, redirects
 docs/src/lib/          # presentation, C bridges, catalog worker and shared site metadata
 docs/public/catalog/   # pinned compressed small-body snapshot
 docs/tests/            # Node tests; docs/browser-tests/ holds browser checks
-data/                  # source provenance, giant-planet moon catalogs and planetary epoch snapshot
+data/                  # source provenance, seven moon catalogs (*_moons.json), planet_epoch.json and scene_epoch.json
 examples/              # replayable SOLAR_LAB_V1 comparison descriptors
 tools/                 # source importers, artifact/route validators and CI helpers
 tests/                 # C tests and Python CLI/build/validator tests

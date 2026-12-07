@@ -1,6 +1,7 @@
 #include <raylib.h>
 #include <rlgl.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
@@ -185,6 +186,8 @@ typedef struct SolarApp {
     size_t sky_selected; /* the selection the offsets belong to */
     RenderScaleMode sky_return_mode;
     bool sky_return_rotate;
+    bool sky_return_system_framed;
+    bool sky_return_body_framed;
     /* Camera presentation (A112): the view actually shown (eased toward the
      * framing in orbit_camera during a fly-to), pointer state for drag, pinch
      * and click-to-select, and a pause of auto-rotation after interaction. */
@@ -580,6 +583,8 @@ static bool start_app_lesson(SolarApp *state, LessonPreset lesson, double factor
     if (!simulation_session_start_lesson(&state->session, lesson, factor, method, dt)) return false;
     state->orbit_camera = orbit_camera_default_state();
     state->system_framed = state->body_framed = false;
+    state->touring = false;
+    state->morph_seconds = SOLAR_FLIGHT_SECONDS;
     if (lesson == LESSON_COLLISION) {
         state->render_mode = RENDER_SCALE_REAL;
         frame_selected_system(state, true);
@@ -596,8 +601,13 @@ static bool start_app_lesson(SolarApp *state, LessonPreset lesson, double factor
     }
     /* A family scene opens framed on its primary and complete moon system. */
     if (lesson_family_planet(lesson) != BODY_ID_NONE) frame_selected_system(state, true);
+    /* Switching scenes or lessons replaces the view's system, so snap straight
+     * to the new framing instead of flying 1.6 s across empty space. */
+    state->flight.active = false;
     if (lesson_is_scene(lesson))
         snprintf(state->feedback, sizeof(state->feedback), "Scene: %s | %zu bodies", lesson_name(lesson), state->session.system.body_count);
+    else if (fabs(factor * 100.0 - round(factor * 100.0)) > 1e-6)
+        snprintf(state->feedback, sizeof(state->feedback), "Lesson: %s | Initial speed factor %.3f", lesson_name(lesson), factor);
     else
         snprintf(state->feedback, sizeof(state->feedback), "Lesson: %s | Initial speed factor %.2f", lesson_name(lesson), factor);
     return true;
@@ -671,12 +681,15 @@ static void sky_leave(SolarApp *state)
     state->sky = false;
     state->render_mode = state->sky_return_mode;
     state->auto_rotate = state->sky_return_rotate;
+    state->system_framed = state->sky_return_system_framed;
+    state->body_framed = state->sky_return_body_framed;
     renderer_set_observer(-1);
     /* Framing reads camera.fovy: restore the orbit view's field first, or a
      * telescope field (down to 72 arcseconds) frames the body from far away
      * (Bugbot). */
     state->camera.fovy = 45.0f;
-    frame_selected_body(state, false);
+    if (state->system_framed) frame_selected_system(state, false);
+    else if (state->body_framed) frame_selected_body(state, false);
 }
 
 static void sky_enter(SolarApp *state)
@@ -688,6 +701,8 @@ static void sky_enter(SolarApp *state)
     state->sky_selected = state->session.selected_body_index;
     state->sky_return_mode = state->render_mode;
     state->sky_return_rotate = state->auto_rotate;
+    state->sky_return_system_framed = state->system_framed;
+    state->sky_return_body_framed = state->body_framed;
     /* Directions from Earth are only true in real scale. */
     state->render_mode = RENDER_SCALE_REAL;
     state->morph_seconds = SOLAR_FLIGHT_SECONDS;
@@ -699,15 +714,28 @@ static void solar_app_command(SolarApp *state, SolarCommand command, int value)
 {
     SimulationSession *session = &state->session;
     switch (command) {
-        case SOLAR_COMMAND_PAUSE: session->paused = !session->paused; break;
-        case SOLAR_COMMAND_STEP: simulation_session_single_step(session); break;
-        case SOLAR_COMMAND_RESET:
+        case SOLAR_COMMAND_PAUSE:
+            if (session->paused && !simulation_session_state_is_finite(session)) {
+                snprintf(state->feedback, sizeof(state->feedback),
+                    "Paused: numerical state became non-finite; press R to reset or reduce dt.");
+                break;
+            }
+            session->paused = !session->paused;
+            break;
+        case SOLAR_COMMAND_STEP:
+            if (simulation_session_state_is_finite(session)) simulation_session_single_step(session);
+            break;
+        case SOLAR_COMMAND_RESET: {
+            bool was_finite = simulation_session_state_is_finite(session);
             simulation_session_reset(session);
+            if (!was_finite) state->feedback[0] = '\0';
             if (state->system_framed) frame_selected_system(state, false);
             else if (state->body_framed) frame_selected_body(state, false);
             break;
+        }
         case SOLAR_COMMAND_SPEED: simulation_session_set_speed(session, value); break;
         case SOLAR_COMMAND_SELECT:
+            if (value < 0 || (size_t)value >= session->system.body_count) break;
             begin_camera_flight(state);
             simulation_session_select_body(session, value);
             state->system_framed = false;
@@ -953,6 +981,44 @@ static double next_lesson_step(LessonPreset lesson, double dt)
     return steps[0];
 }
 
+static double next_lesson_velocity_factor(LessonPreset lesson, double current, int direction)
+{
+    /* DART uses 0.005 steps so its ~2.6 mm/s slowdown (0.985) is reachable;
+     * other lessons step in tenths and snap back onto tenths above their
+     * per-lesson minimum (e.g. Phobos 0.73 -> 0.80 -> 0.90). */
+    double grid = lesson == LESSON_DART ? 200.0 : 10.0;
+    double minimum = lesson_minimum_velocity_factor(lesson);
+    double next = direction > 0
+        ? floor(current * grid + 1e-9 + 1.0) / grid
+        : ceil(current * grid - 1e-9 - 1.0) / grid;
+    if (next < minimum) next = minimum;
+    if (next > 2.0) next = 2.0;
+    return next;
+}
+
+static void format_from_earth(char *out, size_t size, double meters)
+{
+    if (!isfinite(meters) || meters < 0.0) { out[0] = '\0'; return; }
+    char distance[48], light[48];
+    if (meters >= 0.01 * SOLAR_AU_METERS)
+        snprintf(distance, sizeof(distance), "%.4f AU", meters / SOLAR_AU_METERS);
+    else
+        snprintf(distance, sizeof(distance), "%.0f km", meters / 1000.0);
+    double s = meters / 299792458.0;
+    if (s < 59.995) {
+        snprintf(light, sizeof(light), "%.2f s", s);
+    } else if (s < 3599.5) {
+        long whole_s = lround(s);
+        snprintf(light, sizeof(light), "%ld min %ld s", whole_s / 60, whole_s % 60);
+    } else if (s / 3600.0 < 1e9) {
+        long whole_min = lround(s / 60.0);
+        snprintf(light, sizeof(light), "%ld h %ld min", whole_min / 60, whole_min % 60);
+    } else {
+        snprintf(light, sizeof(light), "%.3g h", s / 3600.0);
+    }
+    snprintf(out, size, "From Earth: %s | light %s", distance, light);
+}
+
 static bool update_body_search(SolarApp *state)
 {
     bool opened = !state->searching && IsKeyPressed(KEY_SLASH);
@@ -981,6 +1047,7 @@ static bool update_body_search(SolarApp *state)
         state->search, (size_t)(state->search_match + 1));
     if (IsKeyPressed(KEY_ENTER) && state->search_match >= 0) {
         solar_app_command(state, SOLAR_COMMAND_SELECT, state->search_match);
+        solar_app_command(state, SOLAR_COMMAND_FRAME_BODY, 0);
         state->searching = false;
     }
     if (IsKeyPressed(KEY_ESCAPE)) state->searching = false;
@@ -1011,6 +1078,11 @@ static void solar_app_update_draw(void *user_data)
         if (state->system_framed) frame_selected_system(state, false);
         else if (state->body_framed) frame_selected_body(state, false);
     }
+#else
+    if (IsWindowResized()) {
+        if (state->system_framed) frame_selected_system(state, false);
+        else if (state->body_framed) frame_selected_body(state, false);
+    }
 #endif
 
 #if defined(PLATFORM_WEB)
@@ -1019,6 +1091,7 @@ static void solar_app_update_draw(void *user_data)
     bool controls_active = !update_body_search(state);
 #endif
     if (controls_active) {
+        bool was_touring = state->touring;
         bool cycle_selection = IsKeyPressed(KEY_C);
 #if !defined(PLATFORM_WEB)
         cycle_selection = cycle_selection || IsKeyPressed(KEY_TAB);
@@ -1044,14 +1117,23 @@ static void solar_app_update_draw(void *user_data)
         if (IsKeyPressed(KEY_H)) solar_app_command(state, SOLAR_COMMAND_LABELS, 0);
         if (IsKeyPressed(KEY_O)) solar_app_command(state, SOLAR_COMMAND_ORBITS, 0);
         if (IsKeyPressed(KEY_W)) solar_app_command(state, SOLAR_COMMAND_SKY, 0);
-        /* P runs the sky to the present (A133); Emscripten's time() is the
-         * browser's clock, so the page's Today button and P agree. */
-        if (IsKeyPressed(KEY_P)) solar_app_command(state, SOLAR_COMMAND_RUN_UNTIL,
-            (int)scene_epoch_seconds_at_unix_time((double)time(NULL)));
+        /* P runs the sky to the present (A133) or pauses a running Today target;
+         * clamp within int range to prevent 32-bit signed overflow after 2094. */
+        if (IsKeyPressed(KEY_P)) {
+            if (state->session.run_until_seconds >= 0 && !state->session.paused) {
+                solar_app_command(state, SOLAR_COMMAND_PAUSE, 0);
+            } else {
+                double target = floor(scene_epoch_seconds_at_unix_time((double)time(NULL)));
+                if (!isfinite(target) || target < 0.0) target = 0.0;
+                if (target > (double)INT_MAX) target = (double)INT_MAX;
+                solar_app_command(state, SOLAR_COMMAND_RUN_UNTIL, (int)target);
+            }
+        }
         if (IsKeyPressed(KEY_ESCAPE)) step_out(state);
         if (IsKeyPressed(KEY_Y)) solar_app_command(state, SOLAR_COMMAND_FOLLOW, 0);
         if (IsKeyPressed(KEY_Q)) solar_app_command(state, SOLAR_COMMAND_BELT, 0);
         if (IsKeyPressed(KEY_S)) solar_app_command(state, SOLAR_COMMAND_CONSTELLATIONS, 0);
+        if (IsKeyPressed(KEY_U)) solar_app_command(state, SOLAR_COMMAND_TOUR, 0);
         /* Arrow keys hop through the family tree (A120): siblings left and
          * right, parent up, first moon down; each hop flies to the body. */
         const int arrows[4] = {KEY_RIGHT, KEY_LEFT, KEY_UP, KEY_DOWN};
@@ -1064,7 +1146,6 @@ static void solar_app_update_draw(void *user_data)
             if (hops[k] == RENDER_NAV_UP) frame_selected_system(state, true);
             else solar_app_command(state, SOLAR_COMMAND_FRAME_BODY, 0);
         }
-        if (state->touring && GetKeyPressed() != 0) state->touring = false;
         if (IsKeyPressed(KEY_M)) solar_app_command(state, SOLAR_COMMAND_CONTACT, 0);
         if (IsKeyPressed(KEY_E)) {
             char name[64];
@@ -1094,11 +1175,28 @@ static void solar_app_update_draw(void *user_data)
                 state->session.clock.integrator == PHYSICS_VERLET ? PHYSICS_EULER : PHYSICS_VERLET, dt);
             if (IsKeyPressed(KEY_D)) start_app_lesson(state, state->session.lesson, state->session.velocity_factor,
                 state->session.clock.integrator, next_lesson_step(state->session.lesson, dt));
-            if (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_MINUS)) start_app_lesson(state, state->session.lesson,
-                fmax(lesson_minimum_velocity_factor(state->session.lesson),
-                    fmin(2, state->session.velocity_factor + (IsKeyPressed(KEY_EQUAL) ? 0.1 : -0.1))), state->session.clock.integrator, dt);
+            int dir = (IsKeyPressed(KEY_EQUAL) ? 1 : 0) - (IsKeyPressed(KEY_MINUS) ? 1 : 0);
+            if (dir != 0) {
+                if (state->session.lesson == LESSON_BARYCENTRIC_CORE) {
+                    snprintf(state->feedback, sizeof(state->feedback),
+                        "Initial speed factor is fixed at 1.00 for %s.", lesson_name(state->session.lesson));
+                } else {
+                    double next = next_lesson_velocity_factor(state->session.lesson, state->session.velocity_factor, dir);
+                    if (fabs(next - state->session.velocity_factor) < 1e-12) {
+                        snprintf(state->feedback, sizeof(state->feedback),
+                            "Initial speed factor is already at %.2f (%s).", state->session.velocity_factor,
+                            lesson_name(state->session.lesson));
+                    } else {
+                        start_app_lesson(state, state->session.lesson, next, state->session.clock.integrator, dt);
+                    }
+                }
+            }
         }
 #endif
+        /* Any key other than U (or another shortcut that ends it itself)
+         * cancels an active tour; checked last so U neither cancels a newly
+         * started tour nor restarts one just stopped. */
+        if (was_touring && state->touring && GetKeyPressed() != 0) state->touring = false;
     }
 
     float frame_time = GetFrameTime();
@@ -1119,6 +1217,11 @@ static void solar_app_update_draw(void *user_data)
         orbit_camera_advance(&state->orbit_camera, frame_time);
     update_follow_and_tour(state, stalled ? 0.0f : frame_time);
     simulation_session_update(&state->session, frame_time);
+    if (!simulation_session_state_is_finite(&state->session)) {
+        state->session.paused = true;
+        snprintf(state->feedback, sizeof(state->feedback),
+            "Paused: numerical state became non-finite; press R to reset or reduce dt.");
+    }
 #if defined(PLATFORM_WEB)
     if (state->web_body_count != state->session.system.body_count) populate_web_bodies();
 #endif
@@ -1227,8 +1330,8 @@ static void solar_app_update_draw(void *user_data)
         .orientation_days = epoch_days + state->session.system.elapsed_seconds / SOLAR_DAY_SECONDS,
         .far_plane = (float)far_plane, .show_grid = state->grid && !state->sky, .show_orbits = state->orbits,
         .selected = state->session.selected_body_index,
-        /* The cloud is the real sky's small bodies: dated scenes only. */
-        .show_belt = state->belt && dated,
+        /* The cloud is the real sky's small bodies: dated scenes outside From Earth. */
+        .show_belt = state->belt && dated && !state->sky,
         .days_since_epoch = state->session.system.elapsed_seconds / SOLAR_DAY_SECONDS,
         .show_constellations = state->constellations, .hide_trails = state->sky};
     BeginMode3D(state->camera);
@@ -1280,64 +1383,134 @@ static void solar_app_update_draw(void *user_data)
 #if !defined(PLATFORM_WEB)
     /* Astro presents these readouts outside the web canvas for accessibility
      * and mobile layout. Native builds retain their in-window HUD. */
-    DrawText("Solar System Simulator", 20, 20, 20, RAYWHITE);
     BodyInspection body = simulation_session_inspect(&state->session);
     char date[32] = "";
     if (simulation_session_is_dated(&state->session))
         scene_epoch_format_date(state->session.system.elapsed_seconds, date, sizeof(date));
-    DrawText(TextFormat("%s | %s%s%.0f simulated seconds | %.0f sim s/real s", state->session.paused ? "Paused" : "Running",
-        date, date[0] ? " | " : "", state->session.system.elapsed_seconds, simulation_session_time_scale(&state->session)),
-        20, 50, 18, RAYWHITE);
-    DrawText(TextFormat("Selected: %s | Parent: %s | View: %s", body.name, body.parent_name,
-        renderer_scale_mode_label(state->render_mode)), 20, 75, 18, RAYWHITE);
-    const char *mass = body.mass_quality == PHYSICAL_UNKNOWN ? "Unknown (test particle)"
-        : TextFormat("%.6g kg%s", body.mass_kg, body.mass_quality == PHYSICAL_ESTIMATED ? " (estimated)" : body.mass_quality == PHYSICAL_PUBLISHED ? " (published)" : "");
-    const char *radius = body.radius_quality == PHYSICAL_UNKNOWN ? "Unknown (marker only)"
-        : TextFormat("%.3f km%s", body.radius_m / 1000.0, body.radius_quality == PHYSICAL_ESTIMATED ? " (estimated)" : body.radius_quality == PHYSICAL_PUBLISHED ? " (published)" : "");
-    DrawText(TextFormat("Mass: %s | Physical radius: %s", mass, radius), 20, 100, 18, RAYWHITE);
-    DrawText(body.has_parent ? (isfinite(body.orbital_period_s)
-            ? TextFormat("Parent-relative: %.3f km | %.6f km/s | period %.4f days (two-body)", body.distance_m / 1000.0,
-                body.speed_mps / 1000.0, body.orbital_period_s / SOLAR_DAY_SECONDS)
-            : TextFormat("Parent-relative: %.3f km | %.6f km/s | unbound", body.distance_m / 1000.0, body.speed_mps / 1000.0))
-        : "Parent-relative distance/speed: N/A (no parent)", 20, 125, 18, RAYWHITE);
-    DrawText(TextFormat("Space: pause | N: +%.1f s (paused) | R: reset | [ / ]: speed", simulation_clock_step_seconds(&state->session.clock)), 20, 155, 18, RAYWHITE);
-    DrawText("1-9 / 0 / Tab / C: select | V: scale | F: family | B: body | Wheel: zoom", 20, 180, 18, RAYWHITE);
-    DrawText(TextFormat("A: camera rotation (%s) | Camera target: %s", state->auto_rotate ? "on" : "off",
-        state->session.system.bodies[camera_target_index(state)].name), 20, 205, 18, RAYWHITE);
-    DrawText(TextFormat("Achieved: %.2f days/second | Pending: %.3f days",
-        state->session.paused ? 0 : state->session.achieved_time_scale / SOLAR_DAY_SECONDS,
-        state->session.clock.pending_seconds / SOLAR_DAY_SECONDS), 20, 230, 18, RAYWHITE);
-    DrawText(state->searching ? TextFormat("Find: %s | %s | Down: next | Enter: select | Esc: close", state->search,
-        state->search_match >= 0 ? state->session.system.bodies[state->search_match].name : "No match")
-        : "/: find body by name, designation, or moon group", 20, 280, 18, RAYWHITE);
-    if (body_trails_recording_failed(&state->session.trails)) {
-        DrawText("Trail recording paused: memory unavailable.", 20, 255, 18, RED);
-    }
-    PhysicsDiagnostics diagnostics = physics_diagnostics(&state->session.system);
-    DrawText(TextFormat("%s | %s | dt %.1f s | tick %llu | Accel %.5g m/s^2", lesson_name(state->session.lesson),
-        state->session.clock.integrator == PHYSICS_EULER ? "Euler (teaching)" : "Verlet",
-        simulation_clock_step_seconds(&state->session.clock), (unsigned long long)state->session.clock.ticks, body.acceleration_mps2), 20, 310, 16, RAYWHITE);
-    const char *magnification = body.radius_quality == PHYSICAL_UNKNOWN ? "Unknown radius (marker only)"
-        : TextFormat("%.3gx", renderer_radius_magnification(&state->session.system.bodies[state->session.selected_body_index], state->render_mode));
-    DrawText(TextFormat("Energy %.6g J | dE/(K0+|U0|) %.3g | Radius magnification %s", diagnostics.total_energy_j,
-        simulation_session_energy_change(&state->session, &diagnostics),
-        magnification), 20, 335, 16, RAYWHITE);
-    DrawText("K: scene | L: lesson | I: integrator | D: dt | - / =: initial speed | M: contact model (changes reset)", 20, 360, 16, RAYWHITE);
-    DrawText(TextFormat("T: trails (%s) | O: orbit guides | X: vectors | G: grid | H: labels | P: run to present | E: export SI",
-        state->trail_frame == RENDER_TRAILS_PARENT ? "parent-relative" : "absolute"), 20, 385, 16, RAYWHITE);
-    DrawText("Vectors: green velocity / orange acceleration; lengths are illustrative", 20, 410, 16, RAYWHITE);
-    DrawText(state->feedback, 20, 435, 16, RAYWHITE);
-    if (state->session.clock.contact_tick) {
-        DrawText(TextFormat("Contact sphere crossed at %.0f s (a step's straight-line drift; may be a coarse-step artifact): lesson errors withheld",
-            (double)state->session.clock.contact_tick * simulation_clock_step_seconds(&state->session.clock)), 20, 540, 16, RED);
-    }
-    ForceContribution forces[3];
-    size_t force_count = physics_force_breakdown(&state->session.system, state->session.selected_body_index, forces, 3);
-    for (size_t i = 0; i < force_count; ++i) {
-        ForceContribution f = forces[i];
-        DrawText(TextFormat("Gravity from %s: %.4g m/s^2 (%.2f%% of source magnitudes), [%.3g, %.3g, %.3g]",
-            state->session.system.bodies[f.source_index].name, f.magnitude_mps2, f.magnitude_fraction * 100,
-            f.acceleration_mps2.x, f.acceleration_mps2.y, f.acceleration_mps2.z), 20, 465 + (int)i * 20, 15, RAYWHITE);
+    char earth_line[96] = "";
+    if (isfinite(body.earth_distance_m))
+        format_from_earth(earth_line, sizeof(earth_line), body.earth_distance_m);
+    const char *today_label = state->session.run_until_seconds >= 0 && !state->session.paused ? "stop today" : "today";
+    int y = 20;
+    if (state->sky) {
+        /* Keep the From Earth HUD concise so the night sky stays legible. */
+        DrawText("Solar System Simulator | From Earth", 20, y, 20, RAYWHITE);
+        y += 28;
+        DrawText(TextFormat("%s | %s%s%.0f simulated seconds | %.0f sim s/real s",
+            state->session.paused ? "Paused" : "Running", date, date[0] ? " | " : "",
+            state->session.system.elapsed_seconds, simulation_session_time_scale(&state->session)),
+            20, y, 18, RAYWHITE);
+        y += 24;
+        if (earth_line[0])
+            DrawText(TextFormat("Selected: %s | %s", body.name, earth_line), 20, y, 18, RAYWHITE);
+        else
+            DrawText(TextFormat("Selected: %s", body.name), 20, y, 18, RAYWHITE);
+        y += 24;
+        DrawText(TextFormat("W / Esc: leave | B: re-center | S: constellations (%s) | Drag: look | Wheel: zoom",
+            state->constellations ? "on" : "off"), 20, y, 16, RAYWHITE);
+        y += 22;
+        DrawText(TextFormat("Space: pause | [ / ]: speed | P: %s | /: find | E: export SI", today_label), 20, y, 16, RAYWHITE);
+        y += 22;
+        if (state->searching) {
+            DrawText(TextFormat("Find: %s | %s | Down: next | Enter: frame | Esc: close", state->search,
+                state->search_match >= 0 ? state->session.system.bodies[state->search_match].name : "No match"),
+                20, y, 18, RAYWHITE);
+            y += 24;
+        }
+        if (body_trails_recording_failed(&state->session.trails)) {
+            DrawText("Trail recording paused: memory unavailable.", 20, y, 18, RED);
+            y += 22;
+        }
+        if (state->feedback[0]) DrawText(state->feedback, 20, y, 16, RAYWHITE);
+    } else {
+        DrawText("Solar System Simulator", 20, y, 20, RAYWHITE);
+        y += 28;
+        DrawText(TextFormat("%s | %s%s%.0f simulated seconds | %.0f sim s/real s", state->session.paused ? "Paused" : "Running",
+            date, date[0] ? " | " : "", state->session.system.elapsed_seconds, simulation_session_time_scale(&state->session)),
+            20, y, 18, RAYWHITE);
+        y += 24;
+        DrawText(TextFormat("Selected: %s | Parent: %s | View: %s", body.name, body.parent_name,
+            renderer_scale_mode_label(state->render_mode)), 20, y, 18, RAYWHITE);
+        y += 24;
+        char mass[64], radius[64];
+        if (body.mass_quality == PHYSICAL_UNKNOWN) snprintf(mass, sizeof(mass), "Unknown (test particle)");
+        else snprintf(mass, sizeof(mass), "%.6g kg%s", body.mass_kg,
+            body.mass_quality == PHYSICAL_ESTIMATED ? " (estimated)" : body.mass_quality == PHYSICAL_PUBLISHED ? " (published)" : "");
+        if (body.radius_quality == PHYSICAL_UNKNOWN) snprintf(radius, sizeof(radius), "Unknown (marker only)");
+        else snprintf(radius, sizeof(radius), "%.3f km%s", body.radius_m / 1000.0,
+            body.radius_quality == PHYSICAL_ESTIMATED ? " (estimated)" : body.radius_quality == PHYSICAL_PUBLISHED ? " (published)" : "");
+        DrawText(TextFormat("Mass: %s | Physical radius: %s", mass, radius), 20, y, 18, RAYWHITE);
+        y += 24;
+        DrawText(body.has_parent ? (isfinite(body.orbital_period_s)
+                ? TextFormat("Parent-relative: %.3f km | %.6f km/s | period %.4f days (two-body)", body.distance_m / 1000.0,
+                    body.speed_mps / 1000.0, body.orbital_period_s / SOLAR_DAY_SECONDS)
+                : TextFormat("Parent-relative: %.3f km | %.6f km/s | unbound", body.distance_m / 1000.0, body.speed_mps / 1000.0))
+            : "Parent-relative distance/speed: N/A (no parent)", 20, y, 18, RAYWHITE);
+        y += 24;
+        if (earth_line[0]) {
+            DrawText(earth_line, 20, y, 18, RAYWHITE);
+            y += 24;
+        }
+        y += 4;
+        DrawText(TextFormat("Space: pause | N: +%.1f s (paused) | R: reset | [ / ]: speed | P: %s",
+            simulation_clock_step_seconds(&state->session.clock), today_label), 20, y, 18, RAYWHITE);
+        y += 24;
+        DrawText("1-9/0/Tab/C/Arrows: select | F: family | B: body | Esc: step out | Wheel: zoom", 20, y, 18, RAYWHITE);
+        y += 24;
+        DrawText(TextFormat("A: rotate (%s) | Y: follow (%s) | U: tour (%s) | V: scale | Target: %s",
+            state->auto_rotate ? "on" : "off", state->follow ? "on" : "off", state->touring ? "on" : "off",
+            state->session.system.bodies[camera_target_index(state)].name), 20, y, 18, RAYWHITE);
+        y += 24;
+        DrawText(TextFormat("Achieved: %.2f days/second | Pending: %.3f days",
+            state->session.paused ? 0 : state->session.achieved_time_scale / SOLAR_DAY_SECONDS,
+            state->session.clock.pending_seconds / SOLAR_DAY_SECONDS), 20, y, 18, RAYWHITE);
+        y += 24;
+        if (body_trails_recording_failed(&state->session.trails)) {
+            DrawText("Trail recording paused: memory unavailable.", 20, y, 18, RED);
+            y += 24;
+        }
+        DrawText(state->searching ? TextFormat("Find: %s | %s | Down: next | Enter: frame | Esc: close", state->search,
+            state->search_match >= 0 ? state->session.system.bodies[state->search_match].name : "No match")
+            : "/: find body by name, designation, or moon group", 20, y, 18, RAYWHITE);
+        y += 26;
+        PhysicsDiagnostics diagnostics = physics_diagnostics(&state->session.system);
+        DrawText(TextFormat("%s | %s | dt %.1f s | tick %llu | Accel %.5g m/s^2", lesson_name(state->session.lesson),
+            state->session.clock.integrator == PHYSICS_EULER ? "Euler (teaching)" : "Verlet",
+            simulation_clock_step_seconds(&state->session.clock), (unsigned long long)state->session.clock.ticks, body.acceleration_mps2),
+            20, y, 16, RAYWHITE);
+        y += 22;
+        char magnification[64];
+        if (body.radius_quality == PHYSICAL_UNKNOWN) snprintf(magnification, sizeof(magnification), "Unknown radius (marker only)");
+        else snprintf(magnification, sizeof(magnification), "%.3gx",
+            renderer_radius_magnification(&state->session.system.bodies[state->session.selected_body_index], state->render_mode));
+        DrawText(TextFormat("Energy %.6g J | dE/(K0+|U0|) %.3g | Radius magnification %s", diagnostics.total_energy_j,
+            simulation_session_energy_change(&state->session, &diagnostics), magnification), 20, y, 16, RAYWHITE);
+        y += 22;
+        DrawText("K: scene | L: lesson | I: integrator | D: dt | - / =: initial speed | M: contact model (changes reset)", 20, y, 16, RAYWHITE);
+        y += 22;
+        DrawText(TextFormat("T: trails (%s) | O: orbits | X: vectors | G: grid | H: labels | Q: belt | S: constellations",
+            state->trail_frame == RENDER_TRAILS_PARENT ? "parent-relative" : "absolute"), 20, y, 16, RAYWHITE);
+        y += 22;
+        DrawText("W: from Earth | E: export SI | Vectors: green velocity / orange acceleration (illustrative)", 20, y, 16, RAYWHITE);
+        y += 22;
+        if (state->feedback[0]) {
+            DrawText(state->feedback, 20, y, 16, RAYWHITE);
+            y += 22;
+        }
+        ForceContribution forces[3];
+        size_t force_count = physics_force_breakdown(&state->session.system, state->session.selected_body_index, forces, 3);
+        for (size_t i = 0; i < force_count; ++i) {
+            ForceContribution f = forces[i];
+            DrawText(TextFormat("Gravity from %s: %.4g m/s^2 (%.2f%% of source magnitudes), [%.3g, %.3g, %.3g]",
+                state->session.system.bodies[f.source_index].name, f.magnitude_mps2, f.magnitude_fraction * 100,
+                f.acceleration_mps2.x, f.acceleration_mps2.y, f.acceleration_mps2.z), 20, y, 15, RAYWHITE);
+            y += 20;
+        }
+        if (state->session.clock.contact_tick) {
+            y += 4;
+            DrawText(TextFormat("Contact sphere crossed at %.0f s (a step's straight-line drift; may be a coarse-step artifact): lesson errors withheld",
+                (double)state->session.clock.contact_tick * simulation_clock_step_seconds(&state->session.clock)), 20, y, 16, RED);
+        }
     }
 #endif
 
@@ -1384,7 +1557,11 @@ int main(int argc, char **argv)
 
     /* 4x multisampling smooths sphere edges, trails and grid lines; browsers
      * receive it as the WebGL context's antialias attribute. */
-    SetConfigFlags(FLAG_MSAA_4X_HINT);
+    unsigned int config_flags = FLAG_MSAA_4X_HINT;
+#if !defined(PLATFORM_WEB)
+    config_flags |= FLAG_WINDOW_RESIZABLE;
+#endif
+    SetConfigFlags(config_flags);
 #if defined(PLATFORM_WEB)
     InitWindow(screen_width, screen_height, "Live simulator · Solar System Simulator");
     if (!IsWindowReady()) {

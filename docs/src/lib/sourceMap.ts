@@ -8,14 +8,14 @@ export type SourceSection = {
 export const sourceSections: SourceSection[] = [
   {
     label: 'Small-body atlas and source epoch',
-    path: 'docs/public/catalog/ + data/planet_epoch.json',
-    responsibility: 'Pinned shard/index/density inventory, physical-data supplements in data/, and planetary vectors for bounded selected-body experiments. Provenance lives in data/README.md and data/SMALL_BODIES.md.',
-    verification: 'Offline tools/small_body_catalog.py --check and tools/planet_epoch.py --check; conic/experiment C tests and catalog-worker tests.'
+    path: 'docs/public/catalog/ + data/planet_epoch.json + data/scene_epoch.json',
+    responsibility: 'Pinned shard/index/density inventory, physical-data supplements in data/, planetary barycenter vectors (planet_epoch.json), and JD 2461200.5 TDB Horizons state vectors for moons and small systems (scene_epoch.json). Provenance lives in data/README.md and data/SMALL_BODIES.md.',
+    verification: 'Offline tools/small_body_catalog.py --check, tools/planet_epoch.py --check, and tools/scene_epoch.py --check; conic/experiment/epoch C tests and catalog-worker tests.'
   },
   {
-    label: 'Giant-planet satellite catalogs',
-    path: 'data/jovian_moons.json',
-    responsibility: 'Versioned source elements, stable JPL codes, physical-data quality and references for the Jovian (115), Saturnian (291), Uranian (29) and Neptunian (16) moons; shared with C and Astro.',
+    label: 'Satellite catalogs',
+    path: 'data/',
+    responsibility: 'Versioned source elements, stable JPL codes, physical-data quality and references for the Jovian (115), Saturnian (291), Uranian (29), Neptunian (16), Plutonian (5), Didymos (1) and Patroclus (1) moon catalogs (*_moons.json); shared with C and Astro.',
     verification: 'Offline tools/satellite_catalog.py --check, C satellite/frame/period tests, and full-scene convergence.'
   },
   {
@@ -27,8 +27,8 @@ export const sourceSections: SourceSection[] = [
   {
     label: 'Simulation core',
     path: 'src/sim/',
-    responsibility: 'raylib-independent SI bodies, Newtonian forces, Verlet/Euler stepping, diagnostics, lessons, opt-in head-on contact, conic propagation, and scene factories.',
-    verification: 'make test-core covers initial states, orbital references, convergence, conservation, collisions, and source-catalog contracts without raylib.'
+    responsibility: 'raylib-independent SI bodies, Newtonian forces, planetary J2 oblateness, Verlet/Euler stepping, diagnostics, lessons, opt-in head-on contact, conic propagation, dated epoch states, and scene factories.',
+    verification: 'make test-core covers initial states, orbital references, J2 nodal precession, convergence, conservation, collisions, and source-catalog contracts without raylib.'
   },
   {
     label: 'Application helpers',
@@ -39,8 +39,8 @@ export const sourceSections: SourceSection[] = [
   {
     label: 'Rendering boundary',
     path: 'src/render/',
-    responsibility: 'raylib conversion from SI-unit simulation state into readable 3D drawing policies; render_scale.* owns render units, illustrative sizes and ring ratios, scene_style.* owns raylib-free lighting/texture/IAU-spin/grid policy, render_resources.c owns the shader pair, meshes and texture upload, so presentation never enters src/sim.',
-    verification: 'Renderer helper tests guard scale conversion, visual radius policy, family framing, and grid sizing.'
+    responsibility: 'raylib conversion from SI-unit simulation state into readable 3D drawing policies; render_scale.* owns render units, illustrative sizes and ring ratios, scene_style.* owns raylib-free lighting/texture/IAU-spin/star/belt/grid policy, render_resources.c owns the three shader pairs (shader, belt_shader, star_shader), meshes and texture upload, so presentation never enters src/sim.',
+    verification: 'Renderer and scene-style C tests guard scale conversion, visual radius policy, family framing, eclipse/star/belt math, and grid sizing; make test-native-shaders exercises GLSL 330 rendering offscreen.'
   },
   {
     label: 'Runtime loop',

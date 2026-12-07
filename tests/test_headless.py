@@ -90,6 +90,34 @@ class HeadlessLab(unittest.TestCase):
                     self.assertEqual(stat.S_IMODE(output.stat().st_mode), expected)
                     self.assertTrue(output.read_text().startswith("# solar-lab-v1"))
 
+    def test_catalog_lists_all_scenes_and_reports_them_on_error(self):
+        for scene in ("pluto-system", "didymos-system", "patroclus-system"):
+            with self.subTest(scene=scene):
+                result = self.run_lab("--catalog", scene)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.startswith("id\tname\tkind\tparent\n"))
+        bad = self.run_lab("--catalog", "unknown-scene")
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(bad.stdout, "")
+        for scene in ("core", "jupiter-system", "saturn-system", "uranus-system",
+                      "neptune-system", "pluto-system", "didymos-system", "patroclus-system"):
+            self.assertIn(scene, bad.stderr)
+
+    def test_compare_rejects_hex_floats_and_malformed_whitespace(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+            for name, content in (
+                ("hex.solar", "SOLAR_LAB_V1 circular 0x1p0 verlet 300 none verlet 150 none 3600 86400\n"),
+                ("crlf.solar", "SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 86400\r\n"),
+                ("multiline.solar", "SOLAR_LAB_V1 circular\n1 verlet 300 none verlet 150 none 3600 86400\n"),
+            ):
+                with self.subTest(descriptor=name):
+                    path = Path(directory) / name
+                    path.write_text(content)
+                    result = self.run_lab("--compare", str(path))
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertTrue(result.stderr)
+
     def test_work_beyond_the_tick_cap_is_refused_before_running(self):
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
             descriptor = Path(directory) / "huge.solar"

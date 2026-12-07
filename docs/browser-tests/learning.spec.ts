@@ -32,6 +32,13 @@ test('comparison, save/share/import and display units retain reproducible C meas
   await expect(page.getByRole('status')).toHaveText('Comparison complete.');
   await expect(page.locator('[data-plot="trajectory"]')).toBeVisible();
   await expect(page.locator('[data-plot="trajectory"] [data-series]')).toHaveCount(2);
+  // Circular radius and speed plots clamp 1e-11 FP noise rather than amplifying it across the axis.
+  for (const field of ['radius_m', 'speed_mps']) {
+    const ys = await page.locator(`[data-plot="${field}"] polyline`).first().getAttribute('points');
+    const yValues = (ys ?? '').trim().split(/\s+/).map(pair => Number(pair.split(',')[1]));
+    expect(yValues.length).toBeGreaterThan(2);
+    expect(Math.max(...yValues) - Math.min(...yValues), `${field} noise height`).toBeLessThan(10);
+  }
   await expect(page.locator('[data-force-side="0"]')).toContainText('Sun');
   await page.getByText('Save, share, or download', { exact: true }).click();
   const csvBefore = page.waitForEvent('download');

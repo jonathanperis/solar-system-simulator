@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { matchesIndex, experimentText, fetchPacked, physicalValues, numericIdentityCandidates, routeShards, ColumnarIndex, columnarRowLimit, integrityUnavailableMessage, catalogAssetUrl, parseWorkerMessage, createProgressAnnouncer } from '../src/lib/catalog.ts';
+import { computeRingLabels } from '../src/lib/catalogExplorer.ts';
 
 test('catalog filters retain provisional designations, missing size, and explicit physical supplements', () => {
   const row = [20134340,'134340 Pluto (1930 BM)','134340',29.6,null,true];
@@ -118,4 +119,19 @@ test('packed assets verify before decoding with or without transparent HTTP deco
   assert.deepEqual(await fetchPacked('https://site.test/catalog/',asset,'ab'.repeat(32)),{bodies:1564244});
   globalThis.fetch=async()=>new Response(Buffer.from('{"bodies":0}'));
   await assert.rejects(fetchPacked('https://site.test/catalog/',asset,'ab'.repeat(32)),/snapshot mismatch/);
+});
+
+test('density map AU ring labels stagger cleanly so 1 AU and 3 AU never overlap', () => {
+  for (const bound of [100, 180, 250, 400]) {
+    const labels = computeRingLabels(250 / bound, label => label.length * 8.5);
+    assert.ok(labels.some(l => l.au === 1) && labels.some(l => l.au === 3), `bound=${bound}`);
+    for (let i = 0; i < labels.length; i++) {
+      for (let j = i + 1; j < labels.length; j++) {
+        const a = labels[i], b = labels[j];
+        const xOverlap = a.x < b.x + b.width + 4 && b.x < a.x + a.width + 4;
+        const yOverlap = Math.abs(a.y - b.y) < 14;
+        assert.equal(xOverlap && yOverlap, false, `overlap at bound=${bound}: ${a.label} (${a.x},${a.y}) vs ${b.label} (${b.x},${b.y})`);
+      }
+    }
+  }
 });

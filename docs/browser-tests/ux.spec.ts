@@ -14,10 +14,15 @@ test('phone simulator keeps every panel clear of the view, with object handoffs,
   expect(canvas.y + canvas.height).toBeLessThanOrEqual(inspector.y + 1);
   expect(inspector.y + inspector.height).toBeLessThanOrEqual(dock.y + 1);
   expect(dock.y + dock.height).toBeLessThanOrEqual(844);
+  for (const name of ['Pause', 'Find', 'Keys', 'Data', 'Frame system', 'Today', 'Date']) {
+    const box = (await page.getByRole('button', { name, exact: true }).boundingBox())!;
+    expect(box.height, `${name} button height on phone`).toBeGreaterThanOrEqual(43.5);
+  }
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await page.getByRole('button', { name: 'Find', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Find a body', exact: true });
   await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('searchbox', { name: 'Name' })).toHaveAttribute('placeholder', 'Titan, Triton, Phobos…');
   await dialog.getByRole('searchbox', { name: 'Name' }).fill('not-a-real-body');
   await expect(page.locator('[data-body-filter-status]')).toHaveText('No matching bodies. Earth remains selected.');
   await dialog.getByRole('button', { name: 'Clear', exact: true }).click();
@@ -77,7 +82,9 @@ test('the instrument stays lean and every page keeps readable text', async ({ pa
   // DESIGN.md: the simulator shows controls and readouts, not prose.
   // A reading bound by no-break spaces ("1 416 488 183 km", "5.68 × 10²⁶ kg") is one token.
   const words = await page.evaluate(() => document.body.innerText.split(/[^\S\u00a0\u202f]+/).filter(Boolean).length);
-  expect(words).toBeLessThan(150);
+  expect(words).toBeLessThan(145);
+  await expect(page.locator('h1')).toHaveCount(1);
+  expect((await page.locator('.wordmark').boundingBox())!.height).toBeGreaterThanOrEqual(24);
   for (const path of ['', 'learn/', 'catalog/', 'about/']) {
     for (const width of [320, 1280]) {
       await page.setViewportSize({ width, height: 800 });
@@ -87,6 +94,15 @@ test('the instrument stays lean and every page keeps readable text', async ({ pa
         .map(element => parseFloat(getComputedStyle(element).fontSize))));
       expect(smallest, `smallest visible text on /${path} at ${width}px`).toBeGreaterThanOrEqual(12);
       expect(await page.evaluate(() => document.documentElement.scrollWidth), `/${path} at ${width}px scrolls sideways`).toBeLessThanOrEqual(width);
+      if (width === 320) {
+        const lines = await page.locator('.wordmark').evaluate(el => {
+          const r = document.createRange();
+          r.selectNodeContents(el);
+          return new Set([...r.getClientRects()].map(rect => Math.round(rect.top))).size;
+        });
+        expect(lines, `.wordmark lines on /${path} at 320px`).toBeLessThanOrEqual(2);
+        if (path === '') await expect(page.getByRole('button', { name: 'Keys', exact: true })).toBeVisible();
+      }
     }
   }
 });
@@ -274,6 +290,7 @@ test('landscape phones keep the view full height with the controls beside it (SP
   const pause = (await page.getByRole('button', { name: 'Pause', exact: true }).boundingBox())!;
   expect(pause.x).toBeGreaterThanOrEqual(canvas.x + canvas.width - 1);
   expect(pause.y + pause.height).toBeLessThanOrEqual(390);
+  await expect(page.getByRole('button', { name: 'Keys', exact: true })).toBeVisible();
   // A lesson's longer column scrolls to its last control.
   await page.goto(`${base}?lesson=collision`);
   await expect(page.locator('[data-lesson-strip]')).toBeVisible({ timeout: 30000 });
@@ -374,4 +391,72 @@ test('a link can open the view from Earth at a telescope field, and Copy link wr
   const panel = page.getByRole('dialog', { name: 'Go to date' });
   await panel.getByRole('button', { name: 'Copy link', exact: true }).click();
   await expect(panel.locator('[data-date-note]')).toHaveText(/Link copied|from=earth&fov=0\.05/);
+});
+
+test('? toggles Keys, popovers stay mutually exclusive and close on canvas click, and labels stay 12px', async ({ page }) => {
+  await page.goto(base);
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
+  const keysPanel = page.getByRole('dialog', { name: 'Keys' });
+  await page.locator('#canvas').focus();
+  await page.keyboard.press('?');
+  await expect(keysPanel).toBeVisible();
+  await expect(keysPanel).toContainText('export CSV, bounce/merge');
+  await page.keyboard.press('?');
+  await expect(keysPanel).toBeHidden();
+
+  // Typing ? in Find search does not toggle Keys.
+  await page.getByRole('button', { name: 'Find', exact: true }).click();
+  const findBox = page.getByRole('searchbox', { name: 'Name' });
+  await findBox.focus();
+  await findBox.pressSequentially('?');
+  await expect(keysPanel).toBeHidden();
+  await expect(findBox).toHaveValue('?');
+  await page.getByRole('button', { name: 'Close find' }).click();
+  await expect(page.locator('#find-panel')).toBeHidden();
+
+  // Popovers are mutually exclusive, readable (>=12px), and close when clicking #canvas.
+  const viewPanel = page.locator('#view-panel');
+  const datePanel = page.locator('#date-panel');
+  await page.getByRole('button', { name: 'View', exact: true }).click();
+  await expect(viewPanel).toBeVisible();
+  expect(await viewPanel.locator('.group-label').first().evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(12);
+  await page.getByRole('button', { name: 'Date', exact: true }).click();
+  await expect(datePanel).toBeVisible();
+  await expect(viewPanel).toBeHidden();
+  expect(await datePanel.locator('label').first().evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(12);
+  await page.getByRole('button', { name: 'View', exact: true }).click();
+  await expect(viewPanel).toBeVisible();
+  await expect(datePanel).toBeHidden();
+  await page.locator('#canvas').click({ position: { x: 10, y: 10 } });
+  await expect(viewPanel).toBeHidden();
+});
+
+test('?scene= loads before ?body= and ?at=, and Copy link preserves non-core scenes', async ({ page }) => {
+  await page.goto(`${base}?scene=saturn-system&body=titan&at=2026-06-10`);
+  await expect(page.locator('[data-active-scene]')).toContainText('300 active bodies · Saturn system', { timeout: 30000 });
+  await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Titan');
+  await expect(page.locator('[data-runtime-elapsed]')).toHaveText('2026-06-10 00:00 TDB', { timeout: 30000 });
+  await expect.poll(() => new URL(page.url()).searchParams.get('at')).toBeNull();
+  expect(new URL(page.url()).searchParams.get('scene')).toBe('saturn-system');
+  expect(new URL(page.url()).searchParams.get('body')).toBe('titan');
+
+  // Copy link carries ?scene=saturn-system even when clipboard access is stubbed/denied.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: () => Promise.reject(new Error('denied')) },
+      configurable: true
+    });
+  });
+  await page.getByRole('button', { name: 'Date', exact: true }).click();
+  const datePanel = page.getByRole('dialog', { name: 'Go to date' });
+  await datePanel.getByRole('button', { name: 'Copy link', exact: true }).click();
+  await expect(datePanel.locator('[data-date-note]')).toContainText('scene=saturn-system');
+
+  // Returning to Solar system (32) omits ?scene= from Copy link.
+  await page.getByRole('button', { name: 'Close date' }).click();
+  await page.getByRole('combobox', { name: 'Scene', exact: true }).selectOption('0');
+  await expect(page.locator('[data-active-scene]')).toContainText('32 active bodies · Main scene', { timeout: 30000 });
+  await page.getByRole('button', { name: 'Date', exact: true }).click();
+  await datePanel.getByRole('button', { name: 'Copy link', exact: true }).click();
+  await expect(datePanel.locator('[data-date-note]')).not.toContainText('scene=');
 });
