@@ -7,6 +7,21 @@ type SearchReply = {type:'search'; request:number; done:boolean; hits?:CatalogHi
 type BuildReply = {type:'build'; buildId:number; state:'progress'|'done'|'cancelled'|'error'; files:number; totalFiles:number; bytes:number; totalBytes:number; error?:string};
 type RecordReply = {type:'record'; request:number; record?:CatalogRecord; error?:string};
 
+export const desktopDetailsBreakpoint = 900;
+
+export function detailsPresentationMode(viewportWidth: number): 'inline' | 'modal' {
+  return viewportWidth >= desktopDetailsBreakpoint ? 'inline' : 'modal';
+}
+
+export function shouldAutoOpenMapOnInspect(viewportWidth: number): boolean {
+  return detailsPresentationMode(viewportWidth) === 'inline';
+}
+
+export function formatMapStatus(mappedCount: number, cellCount: number, highlightedName?: string): string {
+  const baseText = `${mappedCount.toLocaleString('en-US')} mapped records in ${cellCount.toLocaleString('en-US')} displayed density cells.`;
+  return highlightedName ? `${baseText} ${highlightedName} highlighted.` : baseText;
+}
+
 export interface RingLabel {
   au: number;
   label: string;
@@ -43,6 +58,7 @@ export function computeRingLabels(scale: number, measureWidth: (label: string) =
 export async function mountCatalog(root: HTMLElement): Promise<void> {
   const get = <T extends HTMLElement>(selector:string) => root.querySelector<T>(selector)!;
   const status = get('[data-search-status]'), selectionStatus = get('[data-selection-status]');
+  const workspace = get('[data-atlas-workspace]'), mapDisclosure = get<HTMLDetailsElement>('[data-map-disclosure]');
   const dialog = get<HTMLDialogElement>('[data-object-dialog]'), basketStatus = get('[data-basket-status]');
   const consent = get('[data-scan-consent]'), confirmScan = get<HTMLButtonElement>('[data-scan-confirm]');
   const dismissScan = get<HTMLButtonElement>('[data-scan-dismiss]'), stopScan = get<HTMLButtonElement>('[data-scan-stop]');
@@ -65,12 +81,77 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
   // Set once the user accepts the full-index download; it is never implied.
   let fullScanAccepted = false;
   let path: number[][] = [], point: number[] | undefined;
+  let dialogModal = false;
+  let ignoreNextClose = 0;
   const previous = get<HTMLButtonElement>('[data-previous]'), next = get<HTMLButtonElement>('[data-next]');
   const add = get<HTMLButtonElement>('[data-add]'), prepare = get<HTMLButtonElement>('[data-prepare]'), download = get<HTMLButtonElement>('[data-export]');
-  const number = (v:number) => v.toLocaleString('en-US');
+  const desktopQuery = globalThis.matchMedia?.(`(min-width: ${desktopDetailsBreakpoint}px)`);
+  const isDesktop = () => desktopQuery ? desktopQuery.matches : detailsPresentationMode(globalThis.innerWidth ?? 0) === 'inline';
+  let lastDesktop = isDesktop();
+  const prefersReducedMotion = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
   const logPoint = (x:number,z:number):number[] => {
     const r = Math.hypot(x,z), scale = r ? Math.log10(1+r)*60/r : 0;
     return [x*scale,z*scale];
+  };
+  const isDialogModal = () => {
+    if (!dialog.open) return false;
+    try {
+      return dialog.matches(':modal');
+    } catch {
+      return dialogModal;
+    }
+  };
+  const syncWorkspaceState = () => {
+    workspace.toggleAttribute('data-map-open', mapDisclosure.open);
+    workspace.toggleAttribute('data-details-open', dialog.open && !dialogModal);
+  };
+  const syncResultAttributes = () => {
+    const desktop = isDesktop();
+    root.querySelectorAll<HTMLButtonElement>('[data-results] button[data-catalog-id]').forEach(button => {
+      if (desktop) button.removeAttribute('aria-haspopup');
+      else button.setAttribute('aria-haspopup', 'dialog');
+      button.toggleAttribute('data-selected', button.dataset.catalogId === String(inspectedId ?? ''));
+    });
+  };
+  const openDetailsPanel = () => {
+    const desktop = isDesktop();
+    const targetModal = !desktop;
+    lastDesktop = desktop;
+    if (dialog.open && isDialogModal() !== targetModal) {
+      ++ignoreNextClose;
+      dialog.close();
+    }
+    dialogModal = targetModal;
+    if (desktop) mapDisclosure.open = true;
+    if (!dialog.open) {
+      if (targetModal) dialog.showModal();
+      else dialog.show();
+    }
+    syncWorkspaceState();
+    if (!desktop) return;
+    const rect = workspace.getBoundingClientRect();
+    const viewportHeight = globalThis.innerHeight || 800;
+    if (rect.top < 12 || rect.top > viewportHeight * 0.65) {
+      workspace.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
+    }
+  };
+  const syncViewportPresentation = () => {
+    const desktop = isDesktop();
+    const modalOpen = isDialogModal();
+    const needsModeSwitch = dialog.open && modalOpen !== !desktop;
+    if (desktop === lastDesktop && !needsModeSwitch) return;
+    lastDesktop = desktop;
+    syncResultAttributes();
+    if (!dialog.open) {
+      dialogModal = false;
+      syncWorkspaceState();
+      return;
+    }
+    if (needsModeSwitch) openDetailsPanel();
+    else {
+      dialogModal = modalOpen;
+      syncWorkspaceState();
+    }
   };
   const draw = () => {
     if (!density) return;
@@ -80,29 +161,53 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
     const scale = 250/bound;
     context.fillStyle = '#142033'; context.fillRect(0,0,800,600);
     context.strokeStyle = '#516073'; context.lineWidth=1;
-    context.fillStyle = '#ddd2b6'; context.font='14px monospace';
+    context.fillStyle = '#ddd2b6'; context.font='14px "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace';
     for (const au of [1,3,10,30,100,1000]) {
       const radius = Math.log10(1+au)*60*scale;
       if (radius > 260) continue;
       context.beginPath(); context.arc(400,300,radius,0,Math.PI*2); context.stroke();
     }
-    for (const ring of computeRingLabels(scale, label => context.measureText(label).width)) {
-      context.fillText(ring.label, ring.x, ring.y);
-    }
     for (const [x,z,count] of cells) {
       context.fillStyle=`rgba(197,173,112,${Math.min(.95,.15+Math.log10(1+count)/5)})`;
       context.fillRect(400+x*scale,300-z*scale,Math.max(1,scale),Math.max(1,scale));
     }
-    context.strokeStyle='#94d9e0'; context.lineWidth=2; context.beginPath();
-    path.forEach(([x,z],i) => i ? context.lineTo(400+x*scale,300-z*scale) : context.moveTo(400+x*scale,300-z*scale)); context.stroke();
-    if (point) {context.fillStyle='#fff'; context.beginPath(); context.arc(400+point[0]*scale,300-point[1]*scale,5,0,Math.PI*2); context.fill();}
+    context.save();
+    context.font='14px "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace';
+    context.strokeStyle='rgba(20,32,51,0.88)'; context.lineWidth=3.5; context.lineJoin='round';
+    context.fillStyle='#ddd2b6';
+    for (const ring of computeRingLabels(scale, label => context.measureText(label).width)) {
+      context.strokeText(ring.label, ring.x, ring.y);
+      context.fillText(ring.label, ring.x, ring.y);
+    }
+    context.restore();
+    if (path.length > 1) {
+      const tracePath = () => {
+        context.beginPath();
+        path.forEach(([x,z],i) => i ? context.lineTo(400+x*scale,300-z*scale) : context.moveTo(400+x*scale,300-z*scale));
+        context.stroke();
+      };
+      context.strokeStyle='rgba(10,18,30,0.85)'; context.lineWidth=4.5; tracePath();
+      context.strokeStyle='#7fe3f0'; context.lineWidth=2.25; tracePath();
+    }
+    if (point) {
+      const px = 400 + point[0] * scale, py = 300 - point[1] * scale;
+      context.fillStyle='#0a121e'; context.beginPath(); context.arc(px,py,7,0,Math.PI*2); context.fill();
+      context.fillStyle='#7fe3f0'; context.beginPath(); context.arc(px,py,5,0,Math.PI*2); context.fill();
+      context.fillStyle='#fff'; context.beginPath(); context.arc(px,py,2.5,0,Math.PI*2); context.fill();
+    }
     context.fillStyle='#f4d47c'; context.beginPath(); context.arc(400,300,4,0,Math.PI*2); context.fill();
-    get('[data-map-status]').textContent = `${number(cells.reduce((n,p)=>n+p[2],0))} mapped records in ${number(cells.length)} displayed density cells. ${selected ? selected[1]+' highlighted.' : ''}`;
+    canvas.dataset.highlightedId = selected ? String(selected[0]) : '';
+    get('[data-map-status]').textContent = formatMapStatus(
+      cells.reduce((n,p)=>n+p[2],0),
+      cells.length,
+      selected?.[1],
+    );
   };
   const updateBasket = () => {
     get('[data-basket-count]').textContent=`${basket.size} / 16`;
     get('[data-basket]').replaceChildren(...Array.from(basket.values(),r => {
       const li=document.createElement('li'), remove=document.createElement('button');
+      remove.type = 'button';
       li.append(document.createTextNode(r[1]+' ')); remove.textContent='Remove'; remove.setAttribute('aria-label',`Remove ${r[1]}`);
       remove.onclick=()=>{basket.delete(r[0]);updateBasket();basketStatus.textContent=`${r[1]} removed. ${basket.size} bodies selected.`;get<HTMLElement>('[data-basket-summary]').focus();}; li.append(remove); return li;
     }));
@@ -110,7 +215,7 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
     add.disabled=!selected || basket.has(selected[0]) || basket.size>=16;
   };
   // Record lookups run in the worker (with its small data-shard cache); only
-  // the newest request for the open dialog is honored.
+  // the newest request for the open details panel is honored.
   const pendingRecords = new Map<number,{resolve:(r:CatalogRecord)=>void; reject:(e:Error)=>void}>();
   const requestRecord = (id:number, orbitClass:string, token:number) => new Promise<CatalogRecord>((resolve,reject) => {
     // The worker answers only the newest lookup; settle superseded ones now.
@@ -120,15 +225,18 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
   });
   const inspect = async (id:number, orbitClass:string) => {
     inspectedId = id;
+    syncResultAttributes();
     get('[data-object-title]').textContent = 'Loading object…';
     get('[data-object-details]').replaceChildren(); get('[data-object-source]').replaceChildren();
-    if (!dialog.open) dialog.showModal();
+    openDetailsPanel();
     const token=++selectionRequest;
-    selected=undefined; add.disabled=true; selectionStatus.textContent='Loading source record…';
+    selected=undefined; path=[]; point=undefined; add.disabled=true;
+    selectionStatus.textContent='Loading source record…';
+    draw();
     try {
       const r=await requestRecord(id,orbitClass,token);
       if (token!==selectionRequest) return;
-      selected=r; const p=physicalValues(r);
+      const p=physicalValues(r);
       get('[data-object-title]').textContent=r[1];
       const quality=(q:number)=>q===0?'measured':q===1?'estimated':q===2?'unknown':'published; quality unclassified';
       const dwarf=[20000001,20134340,20136199,20136472,20136108].includes(id);
@@ -151,20 +259,36 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
         path.push(logPoint(x,z));
       }
       const [x,z]=position(manifest.epoch); point=logPoint(x,z);
+      selected=r;
       selectionStatus.textContent='Source orbit ready. Add this body to your experiment basket.';
       updateBasket();draw();
     } catch(error) {
-      if(token===selectionRequest) {selectionStatus.textContent=errorMessage(error);add.disabled=true;path=[];point=undefined;draw();}
+      if(token===selectionRequest) {
+        selected=undefined;
+        selectionStatus.textContent=errorMessage(error);
+        add.disabled=true;path=[];point=undefined;
+        updateBasket();draw();
+      }
     }
   };
   get('[data-close-object]').onclick = () => dialog.close();
   dialog.addEventListener('close', () => {
+    if (ignoreNextClose > 0) {
+      --ignoreNextClose;
+      return;
+    }
+    dialogModal = false;
+    syncWorkspaceState();
     // Search streams can replace a result while its source record is loading.
     // Resolve the current control instead of restoring a detached old node.
     const result = root.querySelector<HTMLButtonElement>(`[data-catalog-id="${inspectedId}"]`);
     (result ?? queryInput)?.focus();
   });
-  add.onclick=()=>{if(selected&&basket.size<16){basket.set(selected[0],selected);updateBasket();selectionStatus.textContent=`${selected[1]} added. ${basket.size} / 16 bodies selected. Return to results to choose another world, or open the experiment basket.`;}};
+  mapDisclosure.addEventListener('toggle', syncWorkspaceState);
+  desktopQuery?.addEventListener('change', syncViewportPresentation);
+  window.addEventListener('resize', syncViewportPresentation);
+  syncWorkspaceState();
+  add.onclick=()=>{if(selected&&basket.size<16){basket.set(selected[0],selected);updateBasket();selectionStatus.textContent=`${selected[1]} added. ${basket.size} / 16 bodies selected. Choose another result, or open the experiment basket.`;}};
   prepare.onclick=()=>{
     try {
       const text=experimentText([...basket.values()],manifest.epoch);
@@ -206,13 +330,18 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
       const resultKey = hits.map(hit => hit.id).join(',');
       if (resultKey !== shownResults) get('[data-results]').replaceChildren(...hits.map(hit=>{
         const tr=document.createElement('tr'),td=document.createElement('td'),button=document.createElement('button');
-        button.textContent=hit.name;button.dataset.catalogId=String(hit.id);button.setAttribute('aria-haspopup','dialog');button.onclick=()=>void inspect(hit.id,hit.group);td.append(button);tr.append(td);
+        button.type = 'button';
+        button.textContent=hit.name;button.dataset.catalogId=String(hit.id);
+        if (!isDesktop()) button.setAttribute('aria-haspopup','dialog');
+        if (hit.id === inspectedId) button.setAttribute('data-selected', 'true');
+        button.onclick=()=>void inspect(hit.id,hit.group);td.append(button);tr.append(td);
         for(const [label,text] of [['Class',manifest.classNames[hit.group]??hit.group],['Perihelion',hit.perihelion==null?'Unknown':`${hit.perihelion.toFixed(3)} AU`],['Orbit',hit.orbit?'Available':'Unavailable']]){const cell=document.createElement('td');cell.dataset.label=label;cell.textContent=text;tr.append(cell);}
         return tr;
       }));
       shownResults = resultKey;
       const total=message.total!;
-      status.textContent=`${number(total)} ${total===1?'match':'matches'}; ${hits.length} ${hits.length===1?'row':'rows'} displayed. No catalog objects are simulated by this map.`;
+      const countText = total.toLocaleString('en-US');
+      status.textContent=`${countText} ${total===1?'match':'matches'}; ${hits.length} ${hits.length===1?'row':'rows'} displayed. No catalog objects are simulated by this map.`;
       previous.disabled=page===0;next.disabled=(page+1)*50>=total;
     };
     const megabytes=(bytes:number)=>(bytes/1e6).toFixed(1);

@@ -70,6 +70,7 @@ SIM_SRCS := \
     src/sim/experiment.c \
     src/sim/satellite_catalog.c \
     src/sim/scene_epoch.c \
+    src/sim/events.c \
     src/sim/solar_system.c
 
 SESSION_SRCS := src/app/body_trails.c src/app/simulation_step.c src/app/simulation_session.c
@@ -100,6 +101,7 @@ TEST_BINS += $(TEST_DIR)/test_input_file
 TEST_BINS += $(TEST_DIR)/test_csv_export
 TEST_BINS += $(TEST_DIR)/test_scene_style
 TEST_BINS += $(TEST_DIR)/test_image_decode
+TEST_BINS += $(TEST_DIR)/test_events
 HEADLESS_TEST_BINS = $(filter-out $(TEST_RENDERER),$(TEST_BINS))
 SOURCE_HEADERS := $(wildcard src/app/*.h src/sim/*.h src/render/*.h src/render/third_party/*.h src/sim/*.inc src/render/*.inc)
 
@@ -295,6 +297,10 @@ $(WEB_DIR)/catalog-orbits.wasm: src/sim/orbit.c src/sim/vec3d.c $(wildcard src/s
 	emcc $(ALL_CPPFLAGS) $(WEB_ALL_CFLAGS) $(filter %.c,$^) -s STANDALONE_WASM --no-entry -Wl,--export=catalog_coordinate -Wl,--export=catalog_period_days -o $@
 
 $(TEST_DIR)/test_learning_lab: tests/test_learning_lab.c $(SIM_SRCS)
+	@mkdir -p $(@D)
+	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
+
+$(TEST_DIR)/test_events: tests/test_events.c $(SIM_SRCS)
 	@mkdir -p $(@D)
 	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
 

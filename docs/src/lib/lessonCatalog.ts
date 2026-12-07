@@ -33,3 +33,83 @@ export const comparisonPresets: Record<string, string> = {
   'pluto-charon': 'SOLAR_LAB_V1 pluto-charon 1 verlet 300 none verlet 150 none 21600 2764800',
   dart: 'SOLAR_LAB_V1 dart 0.985 verlet 15 none verlet 7.5 none 600 172800'
 };
+
+export interface GuidedChallenge {
+  id: 'timestep' | 'escape' | 'momentum' | 'phase' | 'scale' | 'resonance' | 'encounter' | 'collision' | 'dart';
+  preset: LessonName;
+  question: string;
+  description: string;
+  loadGoal: string;
+}
+
+/** Nine guided comparison questions covering numerical integration, conservation,
+ * phase budgets, display-scale invariance, resonance, encounters, collisions, and DART. */
+export const guidedChallenges: readonly GuidedChallenge[] = [
+  {
+    id: 'timestep',
+    preset: 'circular',
+    question: 'Does a smaller timestep improve an orbit?',
+    description: 'Run A calculates motion every 300 seconds; run B every 150 seconds. Which will stay closer to an ideal circular orbit?',
+    loadGoal: 'Settings are ready. Start the comparison, then look at analytical phase error and energy change.'
+  },
+  {
+    id: 'escape',
+    preset: 'escape',
+    question: 'Can an object escape?',
+    description: 'Start on the two-body parabolic threshold (specific energy near 0 J/kg), then test speed factors just below and above 1.',
+    loadGoal: 'Goal: run the escape preset at factors 0.99 and 1.01, then explain the specific-energy sign.'
+  },
+  {
+    id: 'momentum',
+    preset: 'barycentric-core',
+    question: 'What changes when the Sun can move?',
+    description: 'All 32 solar-system bodies start free around their barycenter. Compare linear momentum against the fixed-Sun core preset.',
+    loadGoal: 'Goal: compare momentum behavior in the moving-Sun and constrained core presets. Explain the external constraint and floating-point scale.'
+  },
+  {
+    id: 'phase',
+    preset: 'phobos',
+    question: "Find Phobos's timestep budget",
+    description: 'Phobos loops Mars every 7.7 hours, so a coarse step drifts in phase even when energy holds steady. Stay under 1° over 100 days.',
+    loadGoal: 'Goal: complete 100 simulated days with initial speed factor 1 and maximum sampled phase error below 1°. Reduce run A timestep; keep the initial conditions fixed.'
+  },
+  {
+    id: 'scale',
+    preset: 'circular',
+    question: 'Does display scale change the physics?',
+    description: 'Switching Trajectory display units (meters vs AU) or 3D render scale changes presentation only, never SI integration.',
+    loadGoal: 'Goal: pause a completed run, export CSV, change display units, then verify the next CSV is identical.'
+  },
+  {
+    id: 'resonance',
+    preset: 'resonance',
+    question: 'Does a 3:2 period ratio stay locked?',
+    description: 'A test particle starts in a 3:2 period ratio inside Jupiter for 100 years. Inspect the resonant angle for libration versus circulation.',
+    loadGoal: 'Goal: run 100 years, read the resonant angle plot, then repeat at initial speed factor 1.05 to break the resonance.'
+  },
+  {
+    id: 'encounter',
+    preset: 'encounter',
+    question: 'How strongly does timestep change a close flyby?',
+    description: 'A probe overtakes Earth at 10 km/s; run A steps every 300 seconds and run B every 15 seconds. Compare closest approach and deflection.',
+    loadGoal: 'Goal: compare minimum Earth distance, specific energy, and A/B position discrepancy through perigee.'
+  },
+  {
+    id: 'collision',
+    preset: 'collision',
+    question: 'What changes between bounce and merge?',
+    description: 'Two identical 10 kg spheres meet head on with a 0.1-second step: run A bounces elastically while run B merges inelastically.',
+    loadGoal: 'Goal: compare energy change, kinetic loss, linear momentum, and tracked body count after impact.'
+  },
+  {
+    id: 'dart',
+    preset: 'dart',
+    question: "How much did DART shift Dimorphos's orbit?",
+    description: 'Dimorphos starts on its JPL Horizons s547 pre-impact orbit slowed to 0.985× along-track speed (run A 15 s, run B 7.5 s). Compare period and periapsis.',
+    loadGoal: 'Goal: run 48 hours at factor 0.985, then re-run at factor 1.0 to see the unperturbed 12.34-hour orbit and closest-approach drop.'
+  }
+];
+
+export function guidedChallengeById(id: string): GuidedChallenge {
+  return guidedChallenges.find(item => item.id === id) ?? guidedChallenges[0];
+}

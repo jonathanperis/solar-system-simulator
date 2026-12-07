@@ -2,8 +2,9 @@
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import { normalizeBase } from '../../lib/base';
 import { buildRevision } from '../../lib/site';
-import { guidedLessons } from '../../lib/lessonCatalog';
+import { guidedChallenges, guidedLessons } from '../../lib/lessonCatalog';
 const base = normalizeBase(import.meta.env.BASE_URL);
+const defaultChallenge = guidedChallenges[0];
 const plots = [
   ['trajectory', 'Overlaid trajectories', 'Physical ecliptic-plane projection seen from north'],
   ['energy_change', 'Energy change', 'ΔE / (K₀ + |U₀|); includes modeled contact losses'],
@@ -16,73 +17,83 @@ const plots = [
 ---
 <BaseLayout title="Compare" description="Run matched C physics experiments, compare live measurements, and share reproducible orbital lessons.">
   <section class="comparison" data-comparison data-lab-src={`${base}wasm/learning-lab.mjs?revision=${encodeURIComponent(buildRevision)}`}>
-    <header class="hero">
+    <header class="compare-header">
       <p class="eyebrow"><a href={`${base}learn/`}>Learn</a> / compare</p>
       <h1>Compare two runs</h1>
-      <p>Pick a question, run both sides from the same start, read the difference.</p>
+      <p class="lede">Pick a question, run both sides from the same start, read the difference.</p>
     </header>
-    <p role="status" data-lab-status>Loading the C comparison module…</p>
+    <p role="status" class="lab-status" data-lab-status>Loading the C comparison module…</p>
     <form>
       <fieldset disabled>
         <legend>Choose a question</legend>
         <section class="guided-challenge" aria-labelledby="question-heading">
-          <h2 id="question-heading" data-question>Does a smaller timestep improve an orbit?</h2>
-          <p data-question-description>Run A calculates motion every 300 seconds; run B every 150 seconds. Which will stay closer to an ideal circular orbit?</p>
-          <div class="controls">
-            <label>Guided challenges<select name="challenge"><option value="timestep">Does a smaller timestep improve an orbit?</option><option value="escape">Can an object escape?</option><option value="momentum">What changes when the Sun can move?</option><option value="phase">Find Phobos's timestep budget</option><option value="scale">Does display scale change the physics?</option></select></label>
-            <button type="button" data-load-challenge>Load challenge</button>
+          <div class="challenge-copy">
+            <h2 id="question-heading" data-question>{defaultChallenge.question}</h2>
+            <p data-question-description>{defaultChallenge.description}</p>
+            <p data-challenge-feedback>{defaultChallenge.loadGoal}</p>
           </div>
-          <details><summary>Write a prediction (optional)</summary><label class="share">My prediction<textarea rows="3" placeholder="I think… because…"></textarea></label></details>
-          <p data-challenge-feedback>Settings are ready. Start the comparison, then look at analytical phase error and energy change.</p>
+          <div class="challenge-picker">
+            <div class="controls">
+              <label>Guided challenges<select name="challenge">{guidedChallenges.map(item => <option value={item.id}>{item.question}</option>)}</select></label>
+              <button type="button" data-load-challenge>Load challenge</button>
+            </div>
+            <details><summary>Write a prediction (optional)</summary><label class="share">My prediction<textarea rows="2" placeholder="I think… because…"></textarea></label></details>
+          </div>
         </section>
-        <div class="controls">
+        <div class="controls run-bar">
           <button type="submit">Start comparison</button><button type="button" data-pause-comparison>Pause comparison</button>
           <button type="button" data-resume-comparison>Resume comparison</button><button type="button" data-next-checkpoint>Next checkpoint</button>
           <button type="button" data-reset-comparison>Reset comparison</button>
+          <label class="units-control">Trajectory display units<select name="units"><option value="m">Meters</option><option value="au">AU</option></select></label>
         </div>
         <p data-pending-config hidden>Parameters have changed. The plots below still describe the previous run; press Start comparison to apply these parameters.</p>
-        <details data-config-settings><summary>Adjust experiment settings</summary>
-        <p>Change one variable at a time. A smaller timestep means more calculations; it does not change how quickly plot time passes.</p>
-        <div class="controls">
-          <label>Preset<select name="scene">{guidedLessons.map(([name, label]) => <option value={name}>{label}</option>)}</select></label>
-          <label>Initial speed factor<input name="factor" type="number" min="0.1" max="2" step="any" value="1" required /></label>
-          <label>Sample spacing (seconds)<input name="sample" type="number" min="0.01" step="any" value="3600" required /></label>
-          <label>Duration (seconds)<input name="duration" type="number" min="0.01" step="any" value="86400" required /></label>
+        <div class="tool-disclosures">
+          <details data-config-settings><summary>Adjust experiment settings</summary>
+          <p>Change one variable at a time. A smaller timestep means more calculations; it does not change how quickly plot time passes.</p>
+          <div class="controls">
+            <label>Preset<select name="scene">{guidedLessons.map(([name, label]) => <option value={name}>{label}</option>)}</select></label>
+            <label>Initial speed factor<input name="factor" type="number" min="0.1" max="2" step="any" value="1" required /></label>
+            <label>Sample spacing (seconds)<input name="sample" type="number" min="0.01" step="any" value="3600" required /></label>
+            <label>Duration (seconds)<input name="duration" type="number" min="0.01" step="any" value="86400" required /></label>
+          </div>
+          <div class="runs">
+            {['A', 'B'].map(side => <section>
+              <h2>Run {side}</h2>
+              <div class="controls">
+                <label>Integrator {side}<select name={`method${side}`}><option value="verlet">Velocity-Verlet</option><option value="euler">Euler</option></select></label>
+                <label>Timestep {side} (seconds)<input name={`dt${side}`} type="number" min="0.01" max="3600" step="any" value={side === 'A' ? '300' : '150'} required /></label>
+                <label>Contact policy {side}<select name={`collision${side}`}><option value="none">None</option><option value="bounce">Elastic bounce</option><option value="merge">Inelastic merge</option></select></label>
+              </div>
+            </section>)}
+          </div>
+          <p>Sample spacing must be a whole number of each run's ticks; duration must contain whole samples. <code>core</code> and <code>barycentric-core</code> preserve speed factor 1 (<code>core</code> fixes 15-second Verlet); <code>collision</code> requires bounce/merge and 0.01–0.25-second steps. If a coarse step crosses a parent contact sphere, <code>contact_sphere_crossed</code> becomes 1 and analytical errors are withheld. See <a href={`${base}about/#model`}>the physical model</a>.</p>
+          <p id="config-error" data-config-error role="alert" hidden></p>
+          </details>
+          <details data-save-tools><summary>Save, share, or download</summary>
+          <div class="controls">
+            <button type="button" data-export-comparison>Export both runs (CSV)</button>
+            <button type="button" data-save-config>Save configuration</button><button type="button" data-share-config>Create share link</button>
+            <label>Import configuration<input type="file" accept=".solar,text/plain" data-import-config /></label>
+          </div>
+          <label class="share">Shareable experiment URL<input type="url" data-share-link readonly /></label>
+          </details>
         </div>
-        <div class="runs">
-          {['A', 'B'].map(side => <section>
-            <h2>Run {side}</h2>
-            <div class="controls">
-              <label>Integrator {side}<select name={`method${side}`}><option value="verlet">Velocity-Verlet</option><option value="euler">Euler</option></select></label>
-              <label>Timestep {side} (seconds)<input name={`dt${side}`} type="number" min="0.01" max="3600" step="any" value={side === 'A' ? '300' : '150'} required /></label>
-              <label>Contact policy {side}<select name={`collision${side}`}><option value="none">None</option><option value="bounce">Elastic bounce</option><option value="merge">Inelastic merge</option></select></label>
-            </div>
-          </section>)}
-        </div>
-        <p>Sample spacing must be a whole number of each run's ticks; duration must contain whole samples. The core uses 15-second Verlet; core and barycentric-core preserve initial speed factor 1. Each orbital lesson has a C-owned minimum speed factor so its starting orbit cannot pass through the parent; if a step's straight-line drift still crosses the contact sphere (possibly a coarse-step artifact), <code>contact_sphere_crossed</code> becomes 1 and that run's analytical errors are withheld. The head-on sphere lesson requires bounce/merge and 0.01–0.25-second steps. Its masses, radii and speeds are chosen classroom parameters.</p>
-        <p id="config-error" data-config-error role="alert" hidden></p>
-        </details>
-        <details data-save-tools><summary>Save, share, or download</summary>
-        <div class="controls">
-          <button type="button" data-export-comparison>Export both runs (CSV)</button>
-          <button type="button" data-save-config>Save configuration</button><button type="button" data-share-config>Create share link</button>
-          <label>Import configuration<input type="file" accept=".solar,text/plain" data-import-config /></label>
-        </div>
-        <label class="share">Shareable experiment URL<input type="url" data-share-link readonly /></label>
-        </details>
-        <label>Trajectory display units<select name="units"><option value="m">Meters</option><option value="au">AU</option></select></label>
       </fieldset>
     </form>
     <noscript><p>JavaScript and WebAssembly are required for live comparisons. The <a href={`${base}learn/`}>lessons</a> and the native CLI remain available.</p></noscript>
     <section class="summary" aria-label="Comparison progress">
-      <label>Completed checkpoints <progress max="1" value="0"></progress></label>
-      <p>Last matched time: <strong data-matched-time>—</strong> · Tracked subject: <strong data-subject>—</strong></p>
-      <details><summary>Run configuration and provenance</summary>
-      <p>C runtime revision: <code data-lab-revision>—</code></p>
-      <p>Displayed results use: <code data-displayed-definition>no run started</code></p>
-      <p data-retention>At most 1,025 chart points; history spacing coarsens uniformly. Native CLI exports every requested checkpoint.</p>
-      </details>
-      <p><span class="legend-a">A — solid blue</span> · <span class="legend-b">B — dashed copper</span>. Runs compute as fast as bounded batches permit; horizontal plot time is simulated seconds.</p>
+      <div class="summary-top">
+        <label class="progress-label">Completed checkpoints <progress max="1" value="0"></progress></label>
+        <p class="summary-meta">Last matched time: <strong data-matched-time>—</strong> · Tracked subject: <strong data-subject>—</strong></p>
+      </div>
+      <div class="summary-bottom">
+        <p class="summary-legend"><span class="legend-a">A — solid blue</span> · <span class="legend-b">B — dashed copper</span>. Runs compute in bounded batches; horizontal plot time is simulated seconds.</p>
+        <details><summary>Run configuration and provenance</summary>
+        <p>C runtime revision: <code data-lab-revision>—</code></p>
+        <p>Displayed results use: <code data-displayed-definition>no run started</code></p>
+        <p data-retention>At most 1,025 chart points; history spacing coarsens uniformly. Native CLI exports every requested checkpoint.</p>
+        </details>
+      </div>
     </section>
     {/* Until the first matched checkpoint the cards hold no plot, so they
          collapse to titles and captions instead of seven blank boxes. */}
@@ -90,7 +101,8 @@ const plots = [
     <div class="plots" data-plots data-empty>
       {plots.map(([field, title, description]) => <figure>
         <h2>{title}</h2>
-        <svg viewBox="0 0 500 210" role="img" aria-label={`${title}: matched C measurements for runs A and B`} data-plot={field}></svg>
+        <svg viewBox="0 0 500 210" role="img" tabindex="0" aria-label={`${title}: matched C measurements for runs A and B`} aria-describedby={`plot-readout-${field}`} data-plot={field}></svg>
+        <p class="plot-readout" id={`plot-readout-${field}`} data-plot-readout aria-live="polite">Hover or focus chart to inspect (t, A, B) values.</p>
         <p class="plot-range" data-plot-range>Run a comparison to read axis values.</p>
         <figcaption {...(field === 'trajectory' ? { 'data-trajectory-units': '' } : {})}>{description}</figcaption>
       </figure>)}
@@ -110,12 +122,12 @@ const plots = [
       </table></div>)}</div>
     </section>
     <section class="notes">
-      <h2>Interpret the model.</h2>
+      <h2>Interpret the model</h2>
+      <p>Coordinate axes, units, planetary J2, and point-mass assumptions live in <a href={`${base}about/#model`}>the physical model</a> and <a href={`${base}learn/`}>lesson setups</a>. When reading comparison plots:</p>
       <ul>
-        <li><strong>Barycentric core:</strong> all masses move, including the Sun; initial relative states are preserved by a mass-weighted translation and velocity shift.</li>
-        <li><strong>Resonance:</strong> a 3:2 initial period ratio is a starting hypothesis. Inspect the resonant angle over long runs for libration versus circulation; angle-wrap gaps are not physical jumps.</li>
-        <li><strong>Close encounter:</strong> reduce the timestep and compare the minimum integrated parent distance and deflection. This is a fixed-step accuracy study, not adaptive integration.</li>
-        <li><strong>Collisions:</strong> a deliberately head-on two-sphere model. Bounce conserves contact kinetic energy and momentum; merge conserves mass and linear momentum and loses kinetic energy. Internal spin and general collision detection are outside this lesson.</li>
+        <li><strong>Resonance:</strong> angle-wrap crossings at ±180° break the plotted line by design; they are not physical jumps. Look for libration versus circulation.</li>
+        <li><strong>Close encounter:</strong> this is a fixed-step accuracy study, not adaptive integration; compare minimum parent distance as timestep shrinks.</li>
+        <li><strong>Collisions:</strong> head-on two-sphere model with no spin; elastic bounce conserves kinetic energy, while inelastic merge conserves linear momentum and dissipates kinetic energy.</li>
       </ul>
     </section>
   </section>
@@ -127,39 +139,64 @@ const plots = [
 </script>
 <style>
   .comparison { margin-bottom: 3rem; }
-  .comparison .hero { margin: 1.5rem 0 1rem; padding-block: 1rem; min-height: auto; display: block; }
-  .comparison .hero h1 { max-width: none; margin-bottom: 1rem; font-size: clamp(2rem, 4vw, 3rem); }
-  .guided-challenge h2 { font-size: 1.8rem; }
-  .guided-challenge { border-left: 3px solid var(--amber-ink); padding-left: 1rem; }
-  [data-config-error] { border-left: 3px solid #9a3b17; padding: .75rem; }
+  .compare-header { margin: 0 0 0.45rem; }
+  .compare-header h1 { max-width: none; margin: 0 0 0.2rem; font-size: clamp(1.7rem, 3vw, 2.2rem); }
+  .compare-header .lede { margin: 0; font-size: 0.95rem; }
+  .lab-status { margin: 0.25rem 0 0.45rem; font: 0.875rem/1.4 var(--mono); color: var(--ink-2); }
+  .guided-challenge { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 0.35rem 1rem; align-items: start; border-left: 3px solid var(--amber-ink); padding-left: 0.85rem; min-width: 0; max-width: 100%; }
+  .guided-challenge h2 { font-size: 1.35rem; margin: 0 0 0.2rem; padding-top: 0; border-top: 0; overflow-wrap: anywhere; }
+  .challenge-copy, .challenge-picker { min-width: 0; max-width: 100%; }
+  .challenge-copy p { margin: 0.2rem 0; font-size: 0.9rem; line-height: 1.45; }
+  .challenge-picker .controls { margin: 0 0 0.25rem; }
+  .challenge-picker label { flex: 1 1 14rem; min-width: 0; }
+  .challenge-picker select { width: 100%; }
+  [data-config-error] { border-left: 3px solid #9a3b17; padding: .6rem; }
   [aria-invalid="true"] { border: 2px solid #9a3b17; }
-  fieldset, .summary, figure, .measurements { min-width: 0; border: 1px solid var(--rule); padding: 1rem; background: var(--paper-2); margin: 1rem 0; }
+  fieldset, .summary, figure, .measurements { min-width: 0; min-inline-size: 0; max-width: 100%; border: 1px solid var(--rule); padding: 0.65rem 0.85rem; background: var(--paper-2); margin: 0.5rem 0; }
   legend, summary { font-weight: 700; }
-  summary { cursor: pointer; min-height: 44px; }
-  .controls { display: flex; gap: .7rem; flex-wrap: wrap; align-items: end; margin: .7rem 0; }
-  label { display: flex; flex-direction: column; font-size: .95rem; gap: .3rem; min-width: 0; max-width: 100%; }
-  button, input, select, textarea { max-width: 100%; min-width: 0; min-height: 44px; padding: .4rem .6rem; border: 1px solid var(--ink-2); background: var(--paper-2); color: var(--ink); font: inherit; font-size: .9rem; }
+  summary { cursor: pointer; min-height: 2.25rem; padding: 0.4rem 0; font-size: 0.9rem; }
+  .controls { display: flex; gap: .55rem; flex-wrap: wrap; align-items: end; margin: .45rem 0; min-width: 0; max-width: 100%; }
+  .run-bar { margin: 0.45rem 0 0.25rem; }
+  .units-control { margin-left: auto; }
+  .tool-disclosures { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1rem; margin-top: 0.15rem; }
+  .tool-disclosures details[open] { grid-column: 1 / -1; }
+  label { display: flex; flex-direction: column; font-size: .875rem; gap: .2rem; min-width: 0; max-width: 100%; }
+  button, input, select, textarea { max-width: 100%; min-width: 0; min-height: 2.25rem; padding: .3rem .55rem; border: 1px solid var(--ink-2); background: var(--paper-2); color: var(--ink); font: inherit; font-size: .875rem; }
   input[type="number"] { width: 10rem; }
   input[type="file"] { width: 17rem; }
-  button { cursor: pointer; } button:hover:enabled { background: var(--paper); }
+  button { cursor: pointer; font-family: var(--mono); font-size: 0.8125rem; font-weight: 600; }
+  button:hover:enabled { background: var(--paper); }
   button[type="submit"] { background: var(--space); color: var(--paper-2); }
   button[type="submit"]:hover:enabled { background: var(--ink-2); }
-  .runs, .plots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-  .runs h2, figure h2 { font-size: 1.5rem; margin-bottom: .5rem; }
-  /* A card's title is not a page section: no notebook rule above it. */
-  figure h2 { margin-top: 0; padding-top: 0; border-top: 0; }
-  figure { margin: 0; } svg { display: block; width: 100%; }
-  svg :global(text) { font: 11px monospace; fill: var(--ink); }
-  figcaption { font-size: .9rem; }
-  .plot-range { font: .875rem/1.5 "JetBrains Mono", monospace; overflow-wrap: anywhere; }
-  .plots[data-empty] svg, .plots[data-empty] .plot-range { display: none; }
-  .plots[data-empty] figure h2 { font-size: 1.15rem; margin-bottom: .25rem; }
-  .plots-waiting { margin: 1rem 0 .5rem; color: var(--ink-2); }
+  .summary-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.4rem 1rem; }
+  .summary-top .progress-label { flex: 1 1 16rem; }
+  .summary-meta, .summary-legend { margin: 0.2rem 0; font-size: 0.875rem; max-width: none; }
+  .summary-bottom { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.25rem 1rem; }
+  .runs, .plots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.85rem; }
+  .runs h2, figure h2 { font-size: 1.25rem; margin: 0 0 .3rem; padding-top: 0; border-top: 0; }
+  figure { margin: 0; }
+  svg { display: block; width: 100%; height: auto; cursor: crosshair; }
+  svg :global(text) { font: 12px var(--mono); fill: var(--ink); }
+  figcaption { font-size: .875rem; color: var(--ink-2); margin-top: 0.25rem; }
+  .plot-readout, .plot-range { font: .8125rem/1.4 var(--mono); overflow-wrap: anywhere; margin: 0.25rem 0 0; max-width: none; }
+  .plot-range { color: var(--ink-2); }
+  .plots[data-empty] svg, .plots[data-empty] .plot-range, .plots[data-empty] .plot-readout { display: none; }
+  .plots[data-empty] figure h2 { font-size: 1.1rem; margin-bottom: .2rem; }
+  .plots-waiting { margin: 0.6rem 0 0.4rem; color: var(--ink-2); }
   .legend-a { color: #0e5682; } .legend-b { color: #9a3b17; }
-  .share { margin: .8rem 0; } .share input, textarea { width: 100%; }
-  progress { width: min(30rem, 100%); }
-  td { overflow-wrap: anywhere; font: .7rem/1.5 "JetBrains Mono", monospace; }
+  .share { margin: .5rem 0; } .share input, textarea { width: 100%; }
+  progress { width: min(26rem, 100%); }
+  .table-wrap :global(td), td { overflow-wrap: anywhere; font: .75rem/1.5 var(--mono); }
   caption { text-align: left; padding: .5rem; font-weight: 700; }
   .notes { margin: 2rem 0; }
-  @media (max-width: 760px) { .runs, .plots { grid-template-columns: 1fr; } }
+  @media (max-width: 900px) {
+    .guided-challenge { grid-template-columns: minmax(0, 1fr); }
+    .units-control { margin-left: 0; }
+  }
+  @media (max-width: 760px) {
+    .runs, .plots, .tool-disclosures { grid-template-columns: minmax(0, 1fr); }
+    button, input, select, textarea, summary { min-height: 2.75rem; }
+    summary { padding: 0.65rem 0; }
+    label, select, input[type="number"], input[type="file"] { width: 100%; }
+  }
 </style>

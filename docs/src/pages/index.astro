@@ -3,6 +3,7 @@ import BaseLayout from '../layouts/BaseLayout.astro';
 import { normalizeBase } from '../lib/base';
 import { buildRevision } from '../lib/site';
 import { lessonOptions, sceneNames } from '../lib/lessonCatalog';
+import { skyEvents } from '../lib/skyEvents';
 import { coreBodyCount, jovianMoonCount, saturnianMoonCount, uranianMoonCount, neptunianMoonCount, plutonianMoonCount } from '../lib/siteCounts';
 
 // The simulator is the homepage (DESIGN.md, SPEC A100). Every control talks to
@@ -130,13 +131,19 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
     {/* Go to a date (A134): plays forward like Today, to a chosen instant. */}
     <dialog id="date-panel" class="sheet popover date-popover" aria-labelledby="date-heading">
       <header><h2 id="date-heading">Go to date</h2><button type="button" data-close-panel aria-label="Close date">Close</button></header>
-      <form class="body date-form" data-date-form>
-        <label>Date <input type="date" data-date-input min="2026-06-09" max="2076-06-08" required /></label>
-        <label>Time (TDB) <input type="time" data-time-input value="00:00" required /></label>
-        <p class="date-note" data-date-note aria-live="polite"></p>
-        <button type="submit">Go</button>
-        <button type="button" data-date-copy>Copy link</button>
-      </form>
+      <div class="body">
+        <label class="view-group">Sky event <select data-date-event>
+          <option value="">Custom date &amp; time</option>
+          {skyEvents.map(event => <option value={event.id}>{event.label}</option>)}
+        </select></label>
+        <form class="date-form" data-date-form>
+          <label>Date <input type="date" data-date-input min="2026-06-09" max="2076-06-08" required /></label>
+          <label>Time (TDB) <input type="time" data-time-input value="00:00" required /></label>
+          <p class="date-note" data-date-note aria-live="polite"></p>
+          <button type="submit">Go</button>
+          <button type="button" data-date-copy>Copy link</button>
+        </form>
+      </div>
     </dialog>
 
     <dialog id="view-panel" class="sheet popover" aria-labelledby="view-heading">
@@ -252,7 +259,7 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
           <button type="button" data-demo>Main scene</button>
         </div>
         <p data-experiment-status role="status"></p>
-        <p>All values are SI and come from the C runtime. <a href={`${base}about/#model`}>How the model works</a>.</p>
+        <p>All values are SI and come from the C runtime. <a href={`${base}about/#model`}>How the model works</a> · <a href={`${base}learn/compare/`}>Compare two runs</a>.</p>
       </fieldset>
     </dialog>
 

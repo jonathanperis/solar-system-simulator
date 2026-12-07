@@ -9,40 +9,40 @@ const indexMegabytes = Math.round(manifest.shards.reduce((bytes, shard) => bytes
 ---
 <BaseLayout title="Small-body atlas" description="Explore the complete pinned JPL asteroid and trans-Neptunian catalog, then build a selected-body C physics experiment.">
   <section class="small-atlas" data-small-atlas data-base={base} data-revision={buildRevision}>
-    <header class="atlas-heading">
-      <p class="eyebrow">Small-body field atlas / JPL source inventory</p>
+    <header class="atlas-header">
+      <p class="eyebrow"><a href={`${base}catalog/`}>Catalog</a> / small bodies</p>
       <h1>Small bodies</h1>
-      <p>{manifest.count.toLocaleString('en-US')} cataloged bodies. Asteroids, Trojans, Centaurs, and the distant trans-Neptunian population, including provisional designations.</p>
-      <p class="fine-print">Snapshot: {manifest.checked.slice(0,10)} · common preview epoch: JD {manifest.epoch} TDB · <a href={manifest.source}>JPL source query</a></p>
+      <p class="lede">{manifest.count.toLocaleString('en-US')} cataloged asteroids, Trojans, Centaurs, and trans-Neptunian objects. Search, inspect an orbit, and add up to 16 to an experiment.</p>
+      <p class="fine-print">JPL SBDB snapshot {manifest.checked.slice(0, 10)} · preview epoch JD {manifest.epoch} TDB · <a href={manifest.source}>JPL source query</a> · <a href={`${base}about/#data`}>Data policy</a> · <a href={`${base}about/#model`}>Model limits</a></p>
     </header>
-    <p>Search, open a body, add up to 16 to an experiment. Only the bodies you choose enter the simulation.</p>
-    <details class="map-disclosure"><summary>Explore the orbital-density map</summary>
-      <section class="chart-panel" aria-labelledby="map-heading">
-        <h2 id="map-heading">Orbital-density map</h2>
-        <canvas width="800" height="600" data-density aria-label="Logarithmic top-down orbital-density overview. All bodies are accessible through the results table."></canvas>
-        <p data-map-status role="status">Loading source-accounted density cells…</p>
-        <p>Top-down J2000 ecliptic projection, logarithmic distance: log₁₀(1 + AU). Density cells account for every mapped object in the chosen orbital class. Search, perihelion, and size filters apply to the results table.</p>
-        <p>Highlighted paths are C-computed two-body previews. Open trajectories show a ±100-year window around perihelion. Preview motion is approximate; the live experiment integrates gravitational forces.</p>
-      </section>
-    </details>
+    <div class="atlas-workspace" data-atlas-workspace>
+      <details class="map-disclosure" data-map-disclosure><summary>Explore the orbital-density map</summary>
+        <section class="chart-panel" aria-labelledby="map-heading">
+          <h2 id="map-heading">Orbital-density map</h2>
+          <canvas width="800" height="600" data-density aria-label="Logarithmic top-down orbital-density overview. All bodies are accessible through the results table."></canvas>
+          <p data-map-status role="status">Loading source-accounted density cells…</p>
+          <p class="fine-print">Top-down J2000 ecliptic projection, distance log₁₀(1 + AU). Select a result to highlight its C two-body preview orbit (±100 years for open paths). <a href={`${base}about/#model`}>Model limits</a>.</p>
+        </section>
+      </details>
       <dialog class="selection-panel" data-object-dialog aria-labelledby="selection-heading">
         <header><h2 id="selection-heading">Object details</h2><button type="button" data-close-object>Back to results</button></header>
         <h3 data-object-title>Select a result to inspect its source orbit.</h3>
         <p data-selection-status role="status" aria-live="polite"></p>
-        <button type="button" data-add disabled>Add to experiment</button>
+        <button type="button" class="primary" data-add disabled>Add to experiment</button>
         <dl data-object-details></dl>
         <p data-object-source></p>
-        <p>Preview motion is approximate. Adding a body prepares a choice; it does not start physics.</p>
+        <p class="fine-print">Two-body preview only. Adding a body stages it in your basket without starting physics.</p>
       </dialog>
-      <details class="experiment-basket"><summary data-basket-summary>Experiment basket · <span data-basket-count>0 / 16</span> selected</summary>
-        <ul data-basket></ul>
-        <div class="actions">
-          <button type="button" data-prepare disabled>Prepare live experiment</button>
-          <button type="button" data-export disabled>Download native input</button>
-        </div>
-        <p>Experiments use the Sun, all eight planets, and up to 16 selected bodies at the common epoch. Starting the experiment is an explicit action on the simulator page.</p>
-        <p data-basket-status role="status" aria-live="polite"></p>
-      </details>
+    </div>
+    <details class="experiment-basket"><summary data-basket-summary>Experiment basket · <span data-basket-count>0 / 16</span> selected</summary>
+      <ul data-basket></ul>
+      <div class="actions">
+        <button type="button" class="primary" data-prepare disabled>Prepare live experiment</button>
+        <button type="button" data-export disabled>Download native input</button>
+      </div>
+      <p class="fine-print">Stages the Sun, eight planets (Horizons barycenters), and up to 16 chosen bodies at JD {manifest.epoch} TDB. <a href={`${base}about/#model`}>Model limits</a>.</p>
+      <p data-basket-status role="status" aria-live="polite"></p>
+    </details>
     <section class="search-panel" aria-labelledby="search-heading">
       <h2 id="search-heading">Find any cataloged body</h2>
       <form data-catalog-search>
@@ -52,12 +52,12 @@ const indexMegabytes = Math.round(manifest.shards.reduce((bytes, shard) => bytes
         </select></label>
         <label>Closest approach to Sun (AU)<input name="qmax" type="number" min="0.001" step="any" placeholder="Any" /><small>Maximum perihelion; 1 AU is about Earth’s distance from the Sun.</small></label>
         <label>Physical size<select name="size"><option value="">Any</option><option value="known">Published size available</option><option value="unknown">Size unavailable</option></select></label>
-        <button type="submit">Search catalog</button>
+        <button type="submit" class="primary">Search catalog</button>
       </form>
       <p data-search-status role="status" aria-live="polite">Catalog index loads in bounded chunks. Full-catalog searches report progress.</p>
       <div class="scan-consent" data-scan-consent hidden>
         <p id="scan-consent-text">Name and filter searches read the whole catalog index: about {indexMegabytes} MB compressed, in {manifest.shards.length} files. After one download, every search and filter change runs from memory (about 60 MB) until you leave this page. Number and SPK ID look-ups, and browsing an orbital class, never need it.</p>
-        <button type="button" data-scan-confirm aria-describedby="scan-consent-text">Download index and search</button>
+        <button type="button" class="primary" data-scan-confirm aria-describedby="scan-consent-text">Download index and search</button>
         <button type="button" data-scan-dismiss>Not now</button>
       </div>
       <div class="scan-progress" data-scan-progress hidden>
@@ -73,12 +73,10 @@ const indexMegabytes = Math.round(manifest.shards.reduce((bytes, shard) => bytes
       </table></div>
       <nav class="result-pages" aria-label="Catalog result pages"><button type="button" data-previous disabled>Previous 50</button><span data-page>Page 1</span><button type="button" data-next disabled>Next 50</button></nav>
     </section>
-    <section class="panel">
-      <h2>Read the source boundary</h2>
-      <p>Cataloged, displayed, and actively simulated counts describe different things. The initial density overview accounts for {manifest.mappable.toLocaleString('en-US')} source orbits; {manifest.unavailableOrbits} records lack usable orbital data. Result pages contain at most 50 rows.</p>
-      <p>Missing mass becomes a massless test particle; missing radius stays Unknown with a wire marker. Published SBDB parameters have unclassified measurement/estimate provenance; explicitly sourced dwarf-planet supplements identify their quality. Known dwarf planets and other trans-Neptunian objects remain distinguished in their observation cards.</p>
-      <p>Source elements are propagated to one epoch using the shared C conic kernel. Their differing original epochs and solution quality remain visible. Planet initial states come from a pinned Sun-centered Horizons snapshot. Fixed-Sun point-mass experiments are educational approximations, especially for close encounters; they are not ephemeris predictions.</p>
-      <p><a href={base}>Open the simulator</a> · <a href={`${base}about/#model`}>How the model works</a> · <a href={`${base}catalog/manifest.json`}>Download the inventory manifest</a></p>
+    <section class="source-boundary" aria-labelledby="boundary-heading">
+      <h2 id="boundary-heading">Source boundary</h2>
+      <p>The overview maps {manifest.mappable.toLocaleString('en-US')} source orbits ({manifest.unavailableOrbits} lack usable elements). Search pages show at most 50 rows; preview paths and staged experiments propagate source elements to JD {manifest.epoch} TDB with the shared C conic kernel while keeping each record's original epoch and SBDB quality code (plus explicit dwarf-planet physical supplements).</p>
+      <p>Missing-mass test particles, unknown-radius markers, planet states, and fixed-Sun Newtonian limits follow the shared simulator rules: <a href={`${base}about/#model`}>model assumptions</a>, <a href={`${base}about/#data`}>data sources</a>, <a href={base}>open the simulator</a>, or <a href={`${base}catalog/manifest.json`}>download the inventory manifest</a>.</p>
     </section>
     <noscript><p>JavaScript and WebAssembly enable search and orbital previews. The source manifest and documentation remain available above.</p></noscript>
   </section>
@@ -89,41 +87,87 @@ const indexMegabytes = Math.round(manifest.shards.reduce((bytes, shard) => bytes
   if (root) mountCatalog(root);
 </script>
 <style>
-  .small-atlas { margin: 2rem 0; }
-  .atlas-heading h1 { max-width: 19ch; }
-  .map-disclosure, .experiment-basket { margin: 1rem 0; border: 1px solid var(--rule); padding: .75rem; background: var(--paper-2); }
-  summary { min-height: 44px; padding: .5rem; cursor: pointer; font-weight: 600; }
-  .chart-panel, .selection-panel, .search-panel { padding: 1.25rem; border: 1px solid var(--rule); background: var(--paper-2); min-width: 0; }
-  .chart-panel { background: var(--space); color: var(--paper); }
-  .selection-panel { width: min(40rem, calc(100% - 2rem)); max-height: 85dvh; overflow-y: auto; color: var(--ink); }
-  .selection-panel::backdrop { background: rgb(10 24 44 / .55); }
-  .selection-panel header { display: flex; justify-content: space-between; align-items: center; gap: .5rem; position: sticky; top: 0; z-index: 1; padding: .5rem 0; background: var(--paper-2); }
-  .selection-panel h2 { font-size: 1.8rem; margin: 0; }
-  .chart-panel h2, .chart-panel p { color: inherit; }
-  .chart-panel p, .selection-panel p { font-size: .95rem; }
-  canvas { width: 100%; height: auto; display: block; }
-  dl { font-family: monospace; font-size: .8rem; overflow-wrap: anywhere; }
-  form { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
-  label { display: flex; flex-direction: column; gap: .25rem; font-size: 1rem; }
-  input, select, button { min-height: 44px; padding: .5rem .65rem; border: 1px solid var(--ink-2); color: var(--ink); background: var(--paper-2); font: inherit; font-size: .9rem; max-width: 100%; }
-  .small-atlas :global(button) { min-height:44px; padding:.5rem .65rem; border:1px solid var(--ink-2); background:var(--paper-2); color:var(--ink); cursor:pointer; }
-  .small-atlas :global(button:focus-visible) { outline:3px solid var(--amber-ink); outline-offset:3px; }
-  button:disabled { opacity: .5; cursor: default; }
-  :is(input,select,button):focus-visible { outline: 3px solid var(--amber-ink); outline-offset: 3px; }
-  .result-wrap { overflow-x: auto; } table { width: 100%; } th, .result-wrap :global(td) { text-align: left; padding: .55rem; }
-  .scan-consent { margin: .75rem 0; padding: .75rem; border: 1px solid var(--amber-ink); background: var(--paper); }
-  .scan-consent p { margin-top: 0; }
-  .scan-consent button + button { margin-left: .5rem; }
-  .scan-progress { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin: .75rem 0; }
+  .small-atlas { margin: 0; }
+  .atlas-header { margin-bottom: 1.25rem; }
+  .atlas-header h1 { margin-top: 0; }
+  .atlas-workspace { margin: 1rem 0; }
+  .map-disclosure, .experiment-basket { margin: 1rem 0; border: 1px solid var(--rule); background: var(--paper-2); }
+  .map-disclosure { padding: 0; }
+  .experiment-basket { padding: 0.75rem 1rem; }
+  summary { display: list-item; min-height: 2.75rem; padding: 0.7rem 0.9rem; cursor: pointer; font: 600 0.875rem/1.4 var(--mono); color: var(--ink); }
+  .experiment-basket summary { padding: 0.45rem 0; }
+  .chart-panel, .selection-panel, .search-panel { border: 1px solid var(--rule); background: var(--paper-2); min-width: 0; }
+  .chart-panel { border-width: 1px 0 0; border-color: var(--line); padding: 1rem; background: var(--space); color: var(--text); }
+  .chart-panel h2, .selection-panel h2, .search-panel h2 { margin-top: 0; padding-top: 0; border-top: 0; }
+  .chart-panel h2 { font-size: 1.25rem; color: var(--text); margin-bottom: 0.5rem; }
+  .chart-panel p { color: var(--text); font-size: 0.9rem; margin: 0.5rem 0 0; }
+  .chart-panel .fine-print { color: var(--text-2); font-size: 0.8125rem; }
+  .chart-panel a { color: var(--amber); }
+  .selection-panel { padding: 0 1.1rem 1.1rem; color: var(--ink); }
+  .selection-panel header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem 0.75rem; position: sticky; top: 0; z-index: 1; padding: 0.85rem 0 0.65rem; margin-bottom: 0.75rem; border-bottom: 1px solid var(--rule); background: var(--paper-2); }
+  .selection-panel h2 { font-size: 1.45rem; margin: 0; }
+  .selection-panel h3 { margin: 0 0 0.4rem; font-size: 1.2rem; }
+  .selection-panel p { font-size: 0.9375rem; margin: 0.5rem 0; }
+  .selection-panel .fine-print { font-size: 0.8125rem; }
+  .selection-panel dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.3rem 0.75rem; margin: 0.85rem 0; font-family: var(--mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
+  .selection-panel :global(dt) { color: var(--ink-2); }
+  .selection-panel :global(dd) { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  canvas { width: 100%; max-width: 46rem; height: auto; display: block; margin-inline: auto; }
+  .search-panel { padding: 1.1rem; }
+  form { display: flex; flex-wrap: wrap; align-items: start; gap: 0.75rem 1rem; margin: 0.75rem 0; }
+  form label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.9375rem; min-width: 0; max-width: 100%; }
+  form button[type="submit"] { align-self: flex-start; margin-top: 1.75rem; }
+  small { font-size: 0.8125rem; color: var(--ink-2); }
+  input, select, button { min-height: 2.75rem; padding: 0.45rem 0.75rem; border: 1px solid var(--ink-2); color: var(--ink); background: var(--paper); font: inherit; font-size: 0.9375rem; max-width: 100%; min-width: 0; }
+  button, .small-atlas :global(button) { min-height: 2.75rem; padding: 0.45rem 0.8rem; border: 1px solid var(--ink); background: transparent; color: var(--ink); font: 600 0.8125rem/1.3 var(--mono); cursor: pointer; max-width: 100%; }
+  button.primary { background: var(--ink); color: var(--paper); }
+  button.primary:hover:enabled { background: var(--ink-2); border-color: var(--ink-2); }
+  button:hover:enabled, .small-atlas :global(button:hover:enabled) { border-color: var(--amber-ink); }
+  button:disabled, .small-atlas :global(button:disabled) { opacity: 0.5; cursor: not-allowed; }
+  :is(input, select, button, summary):focus-visible, .small-atlas :global(button:focus-visible) { outline: 2px solid var(--amber-ink); outline-offset: 2px; }
+  .chart-panel a:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .result-wrap { overflow-x: auto; max-width: 100%; margin-top: 0.75rem; }
+  table { width: 100%; border-collapse: collapse; }
+  th, .result-wrap :global(td) { text-align: left; padding: 0.5rem 0.55rem; vertical-align: middle; font-variant-numeric: tabular-nums; }
+  .result-wrap :global(button[data-catalog-id]) { font-family: var(--sans); font-size: 0.9375rem; font-weight: 500; border-color: var(--rule); background: var(--paper); text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  .result-wrap :global(button[data-catalog-id][data-selected]) { border-color: var(--amber-ink); box-shadow: inset 3px 0 0 var(--amber-ink); }
+  .scan-consent { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.75rem 0; padding: 0.85rem; border: 1px solid var(--amber-ink); background: var(--paper); }
+  .scan-consent p { flex: 1 0 100%; margin: 0 0 0.25rem; }
+  .scan-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin: 0.75rem 0; }
   .scan-progress[hidden] { display: none; }
-  .scan-progress progress { flex: 1 1 10rem; height: .75rem; accent-color: var(--amber-ink); }
-  .result-pages { display: flex; justify-content: space-between; align-items: center; margin: 1rem 0; }
-   @media (max-width: 760px) {
-     form label { width: 100%; }
-     .selection-panel { width: 100%; max-width: none; margin: auto 0 0; border-radius: 1rem 1rem 0 0; }
-     .result-wrap table, .result-wrap :global(tbody), .result-wrap :global(tr), .result-wrap :global(td) { display: block; }
-     .result-wrap thead { display: none; }
-     .result-wrap :global(tr) { border-bottom: 1px solid var(--rule); padding: .5rem 0; }
-     .result-wrap :global(td[data-label]::before) { content: attr(data-label) ': '; font-weight: 600; }
-   }
+  .scan-progress progress { flex: 1 1 10rem; min-width: 0; height: 0.75rem; accent-color: var(--amber-ink); }
+  .scan-progress span { font: 0.875rem var(--mono); font-variant-numeric: tabular-nums; }
+  .result-pages { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; margin: 1rem 0 0; }
+  .result-pages span { font: 0.875rem var(--mono); font-variant-numeric: tabular-nums; }
+  [data-basket] { list-style: none; padding: 0; margin: 0.5rem 0 0.75rem; display: flex; flex-direction: column; gap: 0.4rem; }
+  [data-basket] :global(li) { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; padding-bottom: 0.4rem; border-bottom: 1px solid var(--rule); }
+  @media (min-width: 900px) {
+    .atlas-workspace[data-details-open] { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; align-items: start; }
+    .atlas-workspace[data-details-open][data-map-open] { grid-template-columns: minmax(0, 1.35fr) minmax(20rem, 1fr); }
+    .atlas-workspace[data-details-open] .map-disclosure { margin: 0; }
+    .atlas-workspace[data-details-open][data-map-open] canvas { max-width: none; }
+    .selection-panel { position: static; inset: auto; width: 100%; max-width: none; height: auto; max-height: none; margin: 0; overflow: visible; }
+    .selection-panel header { position: static; }
+  }
+  @media (max-width: 899px) {
+    .selection-panel { width: min(40rem, calc(100% - 2rem)); max-height: 85dvh; overflow-y: auto; margin: auto; }
+    .selection-panel::backdrop { background: oklch(10% 0.01 260 / 0.55); }
+  }
+  @media (max-width: 760px) {
+    .experiment-basket, .search-panel { padding: 0.75rem; }
+    .chart-panel { padding: 0.75rem; }
+    form label { width: 100%; }
+    form input, form select { width: 100%; }
+    form button[type="submit"] { margin-top: 0; }
+    .selection-panel { width: 100%; max-width: none; margin: auto 0 0; padding: 0 0.9rem 0.9rem; }
+    .result-wrap table, .result-wrap :global(tbody), .result-wrap :global(tr), .result-wrap :global(td) { display: block; }
+    .result-wrap thead { display: none; }
+    .result-wrap :global(tr) { border-bottom: 1px solid var(--rule); padding: 0.5rem 0; }
+    .result-wrap :global(td) { border-bottom: 0; padding: 0.25rem 0; }
+    .result-wrap :global(td[data-label]::before) { content: attr(data-label) ': '; font-weight: 600; }
+  }
+  @media (max-width: 440px) {
+    .selection-panel dl { grid-template-columns: 1fr; gap: 0.1rem; }
+    .selection-panel :global(dd) { text-align: left; margin-bottom: 0.35rem; }
+  }
 </style>
