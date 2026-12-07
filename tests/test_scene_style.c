@@ -21,6 +21,9 @@ static double angle_degrees(Vec3d a, Vec3d b)
 
 static void test_texture_inventory_matches_assets(void)
 {
+    assert(RENDER_TEXTURE_VESTA_RELIEF == 31);
+    assert(RENDER_TEXTURE_COUNT == 32);
+    assert(strcmp(render_texture_file(RENDER_TEXTURE_VESTA_RELIEF), "vesta_relief.jpg") == 0);
     /* Every slot names a distinct file that exists in assets/textures/. The
      * browser fetches exactly these names, so a typo would silently fall back. */
     for (int i = 0; i < RENDER_TEXTURE_COUNT; ++i) {
@@ -37,10 +40,11 @@ static void test_texture_inventory_matches_assets(void)
     assert(render_texture_file(RENDER_TEXTURE_COUNT) == NULL);
 
     assert(render_texture_for_body(BODY_ID_EARTH) == RENDER_TEXTURE_EARTH_DAY);
-    /* Relief maps (A164): only the three bodies with measured global DEMs. */
+    /* Relief maps (A164, C9): the four worlds with measured global DEMs. */
     assert(render_relief_for_body(BODY_ID_MOON) == RENDER_TEXTURE_MOON_RELIEF);
     assert(render_relief_for_body(BODY_ID_MARS) == RENDER_TEXTURE_MARS_RELIEF);
     assert(render_relief_for_body(BODY_ID_MERCURY) == RENDER_TEXTURE_MERCURY_RELIEF);
+    assert(render_relief_for_body(BODY_ID_VESTA) == RENDER_TEXTURE_VESTA_RELIEF);
     assert(render_relief_for_body(BODY_ID_EARTH) == RENDER_TEXTURE_NONE && render_relief_for_body(BODY_ID_SUN) == RENDER_TEXTURE_NONE);
     assert(render_texture_for_body(BODY_ID_SATURN) == RENDER_TEXTURE_SATURN);
     assert(render_texture_for_body(BODY_ID_SUN) == RENDER_TEXTURE_SUN);
@@ -437,10 +441,11 @@ static void test_star_catalogue_and_looks(void)
         if (mag < best) { best = mag; brightest = k; }
     }
     assert(!render_star(render_star_count(), &d, &mag, &bv));
-    /* Stored brightest first; wide fields draw to 4.5, telescopes to 6. */
+    /* Stored brightest first; wide fields draw to 4.5, mid fields stay <= 6, telescopes to 8.0. */
     float previous = -10;
     for (size_t k = 0; k < render_star_count(); ++k) { render_star(k, &d, &mag, &bv); assert(mag >= previous); previous = mag; }
-    assert(render_star_limit_magnitude(45) == 4.5 && render_star_limit_magnitude(1) == 6.0 && render_star_limit_magnitude(NAN) == 4.5);
+    assert(render_star_limit_magnitude(45) == 4.5 && render_star_limit_magnitude(1) == 8.0 && render_star_limit_magnitude(NAN) == 4.5);
+    assert(render_star_limit_magnitude(15) < 6.0 && render_star_limit_magnitude(0.25) == 8.0);
     assert(render_star_limit_magnitude(10) > 4.5 && render_star_limit_magnitude(10) < render_star_limit_magnitude(5));
     assert(render_star_draw_count(45) == 921 && render_star_draw_count(2) == render_star_count());
     assert(render_star_draw_count(10) > 921 && render_star_draw_count(10) < render_star_count());
@@ -451,8 +456,14 @@ static void test_star_catalogue_and_looks(void)
     assert(mag < -1.4f && vec3d_dot(d, sirius) > cos(0.1 * 3.14159265358979323846 / 180.0));
     /* Brighter is bigger and stronger; hot stars bluer, cool stars redder. */
     RenderStarLook bright = render_star_look(-1.44f, 0.0f), faint = render_star_look(6.0f, 0.65f);
+    RenderStarLook mid_faint = render_star_look(7.0f, 0.65f);
+    RenderStarLook dimmer = render_star_look(8.0f, 0.65f);
     assert(bright.radius_px > faint.radius_px && bright.intensity > faint.intensity);
     assert(faint.radius_px > 1.0f && faint.intensity > 0.2f && bright.intensity <= 1.0f);
+    assert(mid_faint.radius_px > dimmer.radius_px && mid_faint.radius_px < faint.radius_px);
+    assert(mid_faint.intensity > dimmer.intensity && mid_faint.intensity < faint.intensity);
+    assert(dimmer.radius_px >= 0.9f && dimmer.radius_px < faint.radius_px);
+    assert(dimmer.intensity >= 0.11f && dimmer.intensity < faint.intensity);
     RenderStarLook blue = render_star_look(1.0f, -0.2f), red = render_star_look(1.0f, 1.8f);
     assert(blue.b > blue.r && red.r > red.b && red.b >= 0.5f);
     float sun[3], candle[3];
@@ -965,8 +976,151 @@ static void test_trails_about_a_parent_keep_the_last_orbits(void)
     assert(!render_trail_too_coarse(3600.0, NAN));
 }
 
+static void write_le_u16(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+}
+
+static void write_le_u32(unsigned char *p, unsigned long v)
+{
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+    p[2] = (unsigned char)((v >> 16) & 0xffu);
+    p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static void test_faint_star_binary_format_and_chunking(void)
+{
+    unsigned char buf[8 + 3 * 8];
+    memcpy(buf, "SSTF", 4);
+    write_le_u32(buf + 4, 3);
+    /* Star 0: RA 0, Dec +90 (+Y in simulation axes), mag 6.15, B-V 0.0 */
+    write_le_u16(buf + 8, 0);
+    write_le_u16(buf + 10, 32767);
+    write_le_u16(buf + 12, 615);
+    write_le_u16(buf + 14, 0);
+    /* Star 1: RA 90, Dec 0 (ICRF (0,1,0) -> sim (0,0,-1)), mag 7.00, B-V +0.65 */
+    write_le_u16(buf + 16, 16384);
+    write_le_u16(buf + 18, 0);
+    write_le_u16(buf + 20, 700);
+    write_le_u16(buf + 22, 650);
+    /* Star 2: RA 180, Dec -90 (-Y in sim), mag 7.95, B-V -0.25 */
+    write_le_u16(buf + 24, 32768);
+    write_le_u16(buf + 26, (unsigned)(unsigned short)(-32767));
+    write_le_u16(buf + 28, 795);
+    write_le_u16(buf + 30, (unsigned)(unsigned short)(-250));
+
+    size_t count = 0;
+    assert(render_faint_stars_header(buf, sizeof(buf), RENDER_FAINT_STAR_CAPACITY, &count) && count == 3);
+    assert(!render_faint_stars_header(buf, sizeof(buf) - 1, RENDER_FAINT_STAR_CAPACITY, &count));
+    assert(!render_faint_stars_header(buf, sizeof(buf), 2, &count));
+    assert(!render_faint_stars_header(NULL, sizeof(buf), RENDER_FAINT_STAR_CAPACITY, &count));
+
+    RenderFaintStar stars[3];
+    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 3) == 3);
+    Vec3d e0 = orbit_icrf_direction(0.0, 90.0);
+    Vec3d e1 = orbit_icrf_direction(16384.0 * (360.0 / 65535.0), 0.0);
+    Vec3d e2 = orbit_icrf_direction(32768.0 * (360.0 / 65535.0), -90.0);
+    assert(vec3d_dot(stars[0].direction, e0) > 0.999999 && fabsf(stars[0].magnitude - 6.15f) < 1e-4f && stars[0].mag_centi == 615);
+    assert(vec3d_dot(stars[1].direction, e1) > 0.999999 && fabsf(stars[1].magnitude - 7.00f) < 1e-4f && fabsf(stars[1].bv - 0.65f) < 1e-4f);
+    assert(vec3d_dot(stars[2].direction, e2) > 0.999999 && fabsf(stars[2].magnitude - 7.95f) < 1e-4f && fabsf(stars[2].bv + 0.25f) < 1e-4f);
+
+    /* Reject bad magic, zero count, non-monotonic magnitude, out-of-range mag. */
+    buf[0] = 'X';
+    assert(!render_faint_stars_header(buf, sizeof(buf), RENDER_FAINT_STAR_CAPACITY, &count));
+    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 3) == 0);
+    buf[0] = 'S';
+    write_le_u16(buf + 20, 610); /* 6.10 < 6.15 breaks brightest-first order */
+    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 3) == 0);
+    write_le_u16(buf + 20, 700);
+    write_le_u16(buf + 28, 850); /* > 8.00 */
+    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 3) == 0);
+    write_le_u32(buf + 4, 0);
+    assert(!render_faint_stars_header(buf, 8, RENDER_FAINT_STAR_CAPACITY, &count));
+
+    /* Chunking keeps every mesh <= 16,000 quads (<= 64,000 vertices). */
+    size_t chunks[RENDER_FAINT_STAR_MAX_CHUNKS] = {0};
+    assert(render_faint_star_chunks(0, RENDER_FAINT_STAR_CHUNK_CAPACITY, chunks, RENDER_FAINT_STAR_MAX_CHUNKS) == 0);
+    assert(render_faint_star_chunks(16000, RENDER_FAINT_STAR_CHUNK_CAPACITY, chunks, RENDER_FAINT_STAR_MAX_CHUNKS) == 1);
+    assert(chunks[0] == 16000);
+    assert(render_faint_star_chunks(16001, RENDER_FAINT_STAR_CHUNK_CAPACITY, chunks, RENDER_FAINT_STAR_MAX_CHUNKS) == 2);
+    assert(chunks[0] == 16000 && chunks[1] == 1);
+    assert(render_faint_star_chunks(36367, RENDER_FAINT_STAR_CHUNK_CAPACITY, chunks, RENDER_FAINT_STAR_MAX_CHUNKS) == 3);
+    assert(chunks[0] == 16000 && chunks[1] == 16000 && chunks[2] == 4367);
+    assert(render_faint_star_chunks(RENDER_FAINT_STAR_CAPACITY + 1, RENDER_FAINT_STAR_CHUNK_CAPACITY, chunks,
+        RENDER_FAINT_STAR_MAX_CHUNKS) == 0);
+
+    /* Magnitude slicing across sorted faint stars. */
+    const short mags[4] = {605, 650, 725, 800};
+    assert(render_faint_star_draw_count(mags, 4, 6.0) == 0);
+    assert(render_faint_star_draw_count(mags, 4, 6.49) == 1);
+    assert(render_faint_star_draw_count(mags, 4, 7.25) == 3);
+    assert(render_faint_star_draw_count(mags, 4, 8.0) == 4);
+
+    /* Verify the pinned asset on disk if present. */
+    FILE *asset = fopen("assets/sky/stars_faint.bin", "rb");
+    assert(asset);
+    fseek(asset, 0, SEEK_END);
+    long len = ftell(asset);
+    fseek(asset, 0, SEEK_SET);
+    assert(len > 8);
+    unsigned char *raw = malloc((size_t)len);
+    assert(raw && fread(raw, 1, (size_t)len, asset) == (size_t)len);
+    fclose(asset);
+    assert(render_faint_stars_header(raw, (size_t)len, RENDER_FAINT_STAR_CAPACITY, &count));
+    assert(count > 20000 && count <= RENDER_FAINT_STAR_CAPACITY);
+    RenderFaintStar *decoded = malloc(count * sizeof(*decoded));
+    assert(decoded && render_faint_stars_decode(raw, (size_t)len, decoded, count) == count);
+    for (size_t k = 0; k < count; ++k) {
+        assert(fabs(vec3d_length(decoded[k].direction) - 1.0) < 1e-6);
+        assert(decoded[k].magnitude >= 6.0f && decoded[k].magnitude <= 8.0f);
+        if (k > 0) assert(decoded[k].mag_centi >= decoded[k - 1].mag_centi);
+    }
+    free(decoded);
+    free(raw);
+}
+
+static void test_sun_corona_glare_size_and_icy_sheen(void)
+{
+    assert(render_sun_corona_intensity(0.0) == 1.0f);
+    assert(render_sun_corona_intensity(1.0 / 2.2) == 1.0f);
+    assert(render_sun_corona_intensity(1.0) == 0.0f && render_sun_corona_intensity(1.5) == 0.0f);
+    assert(render_sun_corona_intensity(NAN) == 0.0f);
+    float prev = 1.0f;
+    for (double r = 0.45; r <= 1.0; r += 0.05) {
+        float c = render_sun_corona_intensity(r);
+        assert(c >= 0.0f && c <= prev + 1e-6f);
+        prev = c;
+    }
+    assert(render_sun_corona_intensity(0.55) > 0.45f && render_sun_corona_intensity(1.5 / 2.2) > 0.14f);
+    assert(render_sun_corona_intensity(0.85) > 0.0f);
+
+    /* Orbit mode keeps original floor; From Earth lifts wide-field solar presence
+     * while returning to 7 * R_sun in zoomed telescope fields. */
+    double sun_r = 0.0465, ref = 10.0;
+    float orbit_sz = render_sun_glare_size(sun_r, ref, 45.0, false);
+    float sky_wide = render_sun_glare_size(sun_r, ref, 40.0, true);
+    float sky_wider = render_sun_glare_size(sun_r, ref, 70.0, true);
+    float sky_zoom = render_sun_glare_size(sun_r, ref, 1.0, true);
+    assert(fabsf(orbit_sz - 0.5f) < 1e-5f);
+    assert(sky_wide > orbit_sz * 1.5f && sky_wider > sky_wide);
+    assert(fabsf(sky_zoom - (float)(sun_r * 7.0)) < 1e-5f);
+
+    /* Icy sheen applies ONLY to Europa and Enceladus. */
+    assert(render_icy_sheen_for_body(BODY_ID_EUROPA) > 0.0f);
+    assert(render_icy_sheen_for_body(BODY_ID_ENCELADUS) >= render_icy_sheen_for_body(BODY_ID_EUROPA));
+    const BodyId matte[] = {BODY_ID_SUN, BODY_ID_EARTH, BODY_ID_MOON, BODY_ID_MARS, BODY_ID_VESTA,
+        BODY_ID_JUPITER, BODY_ID_IO, BODY_ID_GANYMEDE, BODY_ID_CALLISTO, BODY_ID_SATURN,
+        BODY_ID_TITAN, (BodyId)603, (BodyId)604, (BodyId)605, BODY_ID_TRITON, BODY_ID_PLUTO, BODY_ID_NONE};
+    for (size_t i = 0; i < sizeof(matte) / sizeof(matte[0]); ++i)
+        assert(render_icy_sheen_for_body(matte[i]) == 0.0f);
+}
+
 int main(void)
 {
+    test_faint_star_binary_format_and_chunking();
+    test_sun_corona_glare_size_and_icy_sheen();
     test_trails_about_a_parent_keep_the_last_orbits();
     test_captions_clear_page_panels_they_would_cross();
     test_texture_inventory_matches_assets();

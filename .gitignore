@@ -9,6 +9,7 @@ docs/playwright-report/
 docs/public/wasm/
 docs/public/textures/
 docs/public/belt/
+docs/public/sky/
 playwright-evidence/
 .playwright-cli/
 .specs/

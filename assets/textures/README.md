@@ -26,8 +26,8 @@ credit line: *Moon maps: USGS Astrogeology Science Center, NASA/JPL, ESA/DLR.*
 Downloaded 2026-10-07 from the source page above, then re-encoded with Pillow
 (Lanczos resampling, baseline JPEG, metadata stripped) so the 14 Solar System
 Scope maps (browser wave 1) total about 2.97 MB; together with the 14 USGS
-moon maps and 3 relief maps (wave 2), all 31 textures total about 6.80 MB. Every
-image is a power of two so WebGL 1 can build mipmaps.
+moon maps and 4 relief maps (wave 2), all 32 textures total 8,367,928 bytes
+(about 8.37 MB). Every image is a power of two so WebGL 1 can build mipmaps.
 
 | File | Source file | Size | Notes |
 | --- | --- | --- | --- |
@@ -69,20 +69,23 @@ areas are filled with the mean surface colour.
 | `phobos.jpg` | `Phobos_ME_SRC_Mosaic_Global_16ppd` | tint 132 118 104 |
 | `vesta.jpg` | `Vesta_Dawn_FC_HAMO_Mosaic_Global_74ppd` | tint 176 168 158 |
 
-Relief maps (SPEC A164) are tangent-space normal maps (east, north, up in
+Relief maps (SPEC A164, C9) are tangent-space normal maps (east, north, up in
 RGB, encoded n × 0.5 + 0.5) built by `python3 tools/relief_maps.py [--refresh]`
 from measured topography, all public domain; credit line: *Relief: NASA
-LRO LOLA, MGS MOLA and MESSENGER topography (NASA SVS, PDS Geosciences Node,
-USGS Astrogeology).* Heights are area-averaged, recentred on longitude 0 and
-turned into slopes on the sphere; the relief is exaggerated 4× (the shapes are
-measured, the height scale is presentation). JPEG quality 90 without chroma
-subsampling.
+LRO LOLA, MGS MOLA, MESSENGER and Dawn FC/HAMO DLR topography (NASA SVS, PDS
+Geosciences Node, USGS Astrogeology, PDS Imaging Node).* Heights are
+area-averaged (masking any nodata), recentred on longitude 0 and turned into
+slopes on the sphere; planetary slopes are exaggerated 4×, while Vesta's
+planetocentric-radius DTM subtracts its best-fit degree-2 triaxial ellipsoid
+and keeps 1× slopes (the shapes are measured, the height scale is presentation).
+JPEG quality 90 without chroma subsampling.
 
 | File | Source | Size |
 | --- | --- | --- |
 | `moon_relief.jpg` | LRO LOLA 16 px/degree, `ldem_16.tif` (NASA SVS CGI Moon Kit) | 2048 × 1024 |
 | `mars_relief.jpg` | MGS MOLA MEGDR 16 px/degree, `megt90n000eb.img` (PDS Geosciences) | 2048 × 1024 |
-| `mercury_relief.jpg` | `Mercury_Messenger_USGS_DEM_Global_665m_v2` (range-read rows) | 1024 × 512 |
+| `mercury_relief.jpg` | `Mercury_Messenger_USGS_DEM_Global_665m_v2` (range-read rows) | 2048 × 1024 |
+| `vesta_relief.jpg` | Dawn FC/HAMO DLR Global DTM 48 ppd, `Vesta_Dawn_HAMO_DTM_DLR_Global_48ppd` (PDS Imaging Node, range-read rows) | 2048 × 1024 |
 
 Each mapped body has an IAU WGCCRE 2015 rotation model, so longitude 0 of a
 synchronous moon faces its planet (checked by `make test`).

@@ -28,7 +28,7 @@ EM_JS(double, solar_web_pixel_ratio, (void), {
 /* Pointer cursor over a body (A118): a data attribute the stylesheet reads,
  * so no inline style is needed under the site's CSP. */
 EM_JS(void, solar_web_set_hover, (int on), {
-    if (Module.canvas) { if (on) Module.canvas.dataset.hover = ''; else delete Module.canvas.dataset.hover; }
+    if (Module.canvas) { if (on) Module.canvas.dataset.hover = ""; else delete Module.canvas.dataset.hover; }
 })
 
 /* Page panels floating over the canvas (HUD, inspector, dock, lesson strip),
@@ -956,6 +956,12 @@ EMSCRIPTEN_KEEPALIVE int solar_web_load_belt(const unsigned char *bytes, int len
     if (!app.render.ready || length <= 0) return 0;
     return renderer_load_belt_memory(&app.render, bytes, (size_t)length);
 }
+/* Telescopic faint stars (6.0 < V <= 8.0), fetched after Wave 2 textures. */
+EMSCRIPTEN_KEEPALIVE int solar_web_load_faint_stars(const unsigned char *bytes, int length)
+{
+    if (!app.render.ready || length <= 0) return 0;
+    return renderer_load_faint_stars_memory(&app.render, bytes, (size_t)length);
+}
 EMSCRIPTEN_KEEPALIVE int solar_web_load_texture(int slot, const unsigned char *bytes, int length)
 {
     if (!app.render.ready || length <= 0) return 0;
@@ -1518,6 +1524,29 @@ static void solar_app_update_draw(void *user_data)
 }
 
 #if !defined(PLATFORM_WEB)
+static void load_native_sky_assets(RenderResources *render)
+{
+    char sibling[1024] = "";
+    const char *override = getenv("SOLAR_TEXTURE_DIR");
+    if (override && override[0]) {
+        size_t len = strlen(override);
+        while (len > 1 && override[len - 1] == '/') --len;
+        snprintf(sibling, sizeof(sibling), "%.*s/../sky/stars_faint.bin", (int)len, override);
+    }
+    char app_path[1024] = "";
+    snprintf(app_path, sizeof(app_path), "%s../assets/sky/stars_faint.bin", GetApplicationDirectory());
+    const char *candidates[3] = {sibling[0] ? sibling : NULL, "assets/sky/stars_faint.bin", app_path};
+    for (int i = 0; i < 3; ++i) {
+        if (!candidates[i] || !render->ready || !FileExists(candidates[i])) continue;
+        int size = 0;
+        unsigned char *bytes = LoadFileData(candidates[i], &size);
+        bool loaded = bytes && size > 0 && renderer_load_faint_stars_memory(render, bytes, (size_t)size);
+        UnloadFileData(bytes);
+        TraceLog(LOG_INFO, "Faint stars %s from %s", loaded ? "loaded" : "unavailable", candidates[i]);
+        if (loaded) break;
+    }
+}
+
 /* Native builds read assets/textures/ from SOLAR_TEXTURE_DIR, the working
  * directory (make run) or next to build/ (a launched binary). A missing folder
  * only means flat-colour fallbacks, never a failed start. */
@@ -1540,8 +1569,9 @@ static void load_native_textures(RenderResources *render)
         bool loaded = bytes && size > 0 && renderer_load_belt_memory(render, bytes, (size_t)size);
         UnloadFileData(bytes);
         TraceLog(LOG_INFO, "Small-body cloud %s from %s", loaded ? "loaded" : "unavailable", belts[i]);
-        if (loaded) return;
+        if (loaded) break;
     }
+    load_native_sky_assets(render);
 }
 #endif
 

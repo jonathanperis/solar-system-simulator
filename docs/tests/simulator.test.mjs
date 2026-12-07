@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { createSimulatorModule, loadRuntimeTextures, filterRuntimeBodies, runtimeBodyFilterStatus, moveSelectByKey, routeSimulatorKeyboard, isEditableTarget, toggleHelpPanel, parseSceneLink, resolveStartupPlan, buildDateCopyUrl, parsePreparedExperiment, experimentTextLimitBytes, sceneDate, sceneSecondsAt, sceneSecondsAtDate, dateRunNote, dateRunArrived, sceneSecondsAtLink, linkForSceneSeconds, skyFieldAtLink, linkForSkyField, skyReadout, clockNote, speedLabels, findMatches, formatSpacing, formatDistance, formatSpeed, formatMass, formatRadius, formatPeriod, formatFromEarth } from '../src/lib/simulator.ts';
+import { createSimulatorModule, firstWaveTextures, loadRuntimeBelt, loadRuntimeFaintStars, loadRuntimeTextures, filterRuntimeBodies, runtimeBodyFilterStatus, moveSelectByKey, routeSimulatorKeyboard, isEditableTarget, toggleHelpPanel, parseSceneLink, resolveStartupPlan, buildDateCopyUrl, parsePreparedExperiment, experimentTextLimitBytes, sceneDate, sceneSecondsAt, sceneSecondsAtDate, dateRunNote, dateRunArrived, sceneSecondsAtLink, linkForSceneSeconds, skyFieldAtLink, linkForSkyField, skyReadout, clockNote, speedLabels, findMatches, formatSpacing, formatDistance, formatSpeed, formatMass, formatRadius, formatPeriod, formatFromEarth } from '../src/lib/simulator.ts';
 import { errorMessage, downloadText } from '../src/lib/browser.ts';
 import { implementedBodies } from '../src/lib/bodies.ts';
 import { findSkyEvent, skyEventHref, skyEvents } from '../src/lib/skyEvents.ts';
@@ -276,6 +276,147 @@ test('the belt loads once whether texture setup succeeds or gives up early (SPEC
     assert.equal(canvas.dataset.textures, '2/2');
   } finally {
     globalThis.fetch = realFetch;
+  }
+});
+
+test('faint-star loader fetches ../sky/stars_faint.bin after Wave 2 and handles load, invalid, 404, and OOM fallbacks', async t => {
+  const realFetch = globalThis.fetch;
+  const realWarn = console.warn;
+  t.after(() => {
+    globalThis.fetch = realFetch;
+    console.warn = realWarn;
+  });
+
+  const artifactUrl = new URL('https://example.test/solar/wasm/solar-system-simulator.js');
+  const warnings = [];
+  console.warn = message => warnings.push(message);
+
+  // 1. Valid binary load: verifies URL, _malloc/_free lifecycle, HEAPU8 write after growth, and dataset.faintStars = 'loaded'.
+  {
+    const freed = [];
+    const writes = [];
+    const loadedCalls = [];
+    const fetchedUrls = [];
+    const payload = new Uint8Array([0x53, 0x53, 0x54, 0x46, 1, 0, 0, 0, 0, 0, 0, 0, 0x59, 0x02, 0x8a, 0x02]);
+    const grownHeap = { set: (bytes, pointer) => writes.push([pointer, Array.from(bytes)]) };
+    const runtime = {
+      HEAPU8: new Uint8Array(16),
+      _malloc: bytes => {
+        // Simulate WebAssembly memory growth replacing HEAPU8 during _malloc.
+        runtime.HEAPU8 = grownHeap;
+        return 4096 + bytes;
+      },
+      _free: pointer => freed.push(pointer),
+      _solar_web_load_faint_stars: (pointer, length) => { loadedCalls.push([pointer, length]); return 1; }
+    };
+    globalThis.fetch = async url => {
+      fetchedUrls.push(String(url));
+      return new Response(payload);
+    };
+    const canvas = { dataset: {} };
+    await loadRuntimeFaintStars(runtime, canvas, artifactUrl);
+    assert.deepEqual(fetchedUrls, ['https://example.test/solar/sky/stars_faint.bin']);
+    assert.equal(canvas.dataset.faintStars, 'loaded');
+    assert.deepEqual(writes, [[4096 + payload.length, Array.from(payload)]]);
+    assert.deepEqual(loadedCalls, [[4096 + payload.length, payload.length]]);
+    assert.deepEqual(freed, [4096 + payload.length]);
+  }
+
+  // 2. Invalid binary rejected by C: _free still runs and dataset.faintStars = 'invalid'.
+  {
+    const freed = [];
+    const runtime = {
+      HEAPU8: new Uint8Array(64),
+      _malloc: () => 32,
+      _free: pointer => freed.push(pointer),
+      _solar_web_load_faint_stars: () => 0
+    };
+    globalThis.fetch = async () => new Response(new Uint8Array([1, 2, 3, 4]));
+    const canvas = { dataset: {} };
+    await loadRuntimeFaintStars(runtime, canvas, artifactUrl);
+    assert.equal(canvas.dataset.faintStars, 'invalid');
+    assert.deepEqual(freed, [32]);
+  }
+
+  // 3. HTTP 404: dataset.faintStars = 'unavailable' without throwing.
+  {
+    const runtime = {
+      HEAPU8: new Uint8Array(64),
+      _malloc: () => 32,
+      _free: () => {},
+      _solar_web_load_faint_stars: () => 1
+    };
+    globalThis.fetch = async () => new Response('', { status: 404 });
+    const canvas = { dataset: {} };
+    await loadRuntimeFaintStars(runtime, canvas, artifactUrl);
+    assert.equal(canvas.dataset.faintStars, 'unavailable');
+    assert.ok(warnings.some(w => w.includes('Telescopic faint stars unavailable') && w.includes('404')));
+  }
+
+  // 4. Null pointer from _malloc (B51): never writes at 0, never invokes C loader, sets 'unavailable'.
+  {
+    const writes = [];
+    let cCalls = 0;
+    const runtime = {
+      HEAPU8: { set: (_bytes, pointer) => writes.push(pointer) },
+      _malloc: () => 0,
+      _free: () => {},
+      _solar_web_load_faint_stars: () => { cCalls++; return 1; }
+    };
+    globalThis.fetch = async () => new Response(new Uint8Array([0x53, 0x53, 0x54, 0x46]));
+    const canvas = { dataset: {} };
+    await loadRuntimeFaintStars(runtime, canvas, artifactUrl);
+    assert.equal(canvas.dataset.faintStars, 'unavailable');
+    assert.deepEqual(writes, []);
+    assert.equal(cCalls, 0);
+    assert.ok(warnings.some(w => w.includes('out of WebAssembly memory')));
+  }
+
+  // 5. Wave sequencing across 32 textures: Wave 1 -> belt -> Wave 2 (ending with vesta_relief.jpg) -> faint stars.
+  {
+    const events = [];
+    const tag = slot => String.fromCharCode(97 + Math.floor(slot / 26)) + String.fromCharCode(97 + (slot % 26));
+    const files = Array.from({ length: 32 }, (_, slot) => slot === 31 ? 'vesta_relief.jpg' : `map_${tag(slot)}.jpg`);
+    globalThis.fetch = async url => {
+      const text = String(url);
+      if (text.includes('/textures/')) events.push(`fetch:${text.split('/').pop()}`);
+      else if (text.endsWith('/belt/small_bodies.bin')) events.push('fetch:belt');
+      else if (text.endsWith('/sky/stars_faint.bin')) events.push('fetch:faint');
+      return new Response(new Uint8Array([0x53, 0x53, 0x54, 0x46, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    };
+    const runtime = {
+      _solar_web_texture_count: () => files.length,
+      ccall: (_name, _res, _types, [slot]) => files[slot],
+      _malloc: bytes => 100 + bytes,
+      _free: () => {},
+      HEAPU8: { set: () => {} },
+      _solar_web_load_texture: slot => { events.push(`tex:${slot}`); return 1; },
+      _solar_web_load_belt: () => { events.push('c:belt'); return 1; },
+      _solar_web_load_faint_stars: () => { events.push('c:faint'); return 1; }
+    };
+    const canvas = { dataset: {} };
+    await loadRuntimeTextures(
+      runtime,
+      canvas,
+      artifactUrl,
+      () => loadRuntimeBelt(runtime, canvas, artifactUrl),
+      () => loadRuntimeFaintStars(runtime, canvas, artifactUrl)
+    );
+    assert.equal(canvas.dataset.textures, '32/32');
+    assert.equal(canvas.dataset.belt, 'loaded');
+    assert.equal(canvas.dataset.faintStars, 'loaded');
+    assert.ok(events.indexOf('fetch:belt') > events.indexOf(`fetch:${files[firstWaveTextures - 1]}`));
+    assert.ok(events.indexOf(`fetch:${files[firstWaveTextures]}`) > events.indexOf('c:belt'));
+    assert.ok(events.indexOf('fetch:faint') > events.indexOf('tex:31'));
+    assert.equal(events.at(-1), 'c:faint');
+
+    // Early bailout still runs faint-star callback once and ignores callback errors.
+    let secondCalls = 0;
+    await loadRuntimeTextures({}, { dataset: {} }, artifactUrl, async () => {}, async () => {
+      secondCalls++;
+      throw new Error('faint failed');
+    });
+    assert.equal(secondCalls, 1);
   }
 });
 

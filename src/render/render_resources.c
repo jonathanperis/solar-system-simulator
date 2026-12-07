@@ -85,6 +85,7 @@ static const char fragment_shader[] = SHADER_HEADER_FS
     "uniform vec3 shineColor;\n"      /* that source's colour, linear */
     "uniform float cloudShadow;\n"    /* 1 = Earth: texture2 is the cloud map, ringNormal the pole */
     "uniform float relief;\n"         /* 1 = texture1 is a relief (normal) map, ringNormal the pole */
+    "uniform float iceSheen;\n"       /* icy Fresnel/Blinn sheen (Europa, Enceladus) */
     SHADER_OUTPUT
     "vec3 toLinear(vec3 c) { return pow(c, vec3(2.2)); }\n"
     "vec3 toDisplay(vec3 c) { return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)); }\n"
@@ -102,13 +103,13 @@ static const char fragment_shader[] = SHADER_HEADER_FS
      * photosphere. u grows toward the blue (approximate visible-band values,
      * Allen's Astrophysical Quantities), so the limb is both dimmer and
      * redder while the centre runs to a warm white, as in white-light
-     * photographs. The map supplies texture only: its brightness about its
-     * mean linear luminance (0.41) modulates the disc by about +-10%. */
+     * white photographs. The map supplies texture only: its brightness about
+     * its mean linear luminance (0.41) modulates the disc at 0.28 weight. */
     "    if (mode > 0.5 && mode < 1.5) {\n"
     "        float mu = max(dot(n, v), 0.0);\n"
     "        vec3 limb = 1.0 - vec3(0.55, 0.68, 0.82) * (1.0 - mu);\n"
     "        float grain = dot(toLinear(surface.rgb), vec3(0.2126, 0.7152, 0.0722)) / 0.41;\n"
-    "        vec3 sun = vec3(1.0, 0.66, 0.30) * limb * mix(1.0, clamp(grain, 0.3, 2.0), 0.15) * 1.35;\n"
+    "        vec3 sun = vec3(1.0, 0.66, 0.30) * limb * mix(1.0, clamp(grain, 0.3, 2.0), 0.28) * 1.35;\n"
     /* Overexposed like a photograph: the centre rolls through the same soft
      * shoulder as lit bodies toward a pale yellow-white. */
     "        sun = mix(sun, 1.0 - 0.04 / max(sun - 0.6, vec3(0.2)), step(0.8, sun));\n"
@@ -180,23 +181,27 @@ static const char fragment_shader_lit[] =
     "            vec3 d = fragPosition - bodyCenter;\n"
     "            float b = dot(d, lightDir);\n"
     "            float miss = dot(d, d) - b * b;\n"
-    "            float r2 = bodyRadius * bodyRadius;\n"
-    "            if (b < 0.0) shade = smoothstep(r2 * 0.94, r2 * 1.02, miss);\n"
-    "        }\n"
+        "            float r2 = bodyRadius * bodyRadius;\n"
+        "            if (b < 0.0) shade = smoothstep(r2 * 0.99, r2 * 1.01, miss);\n"
+        "        }\n"
     /* From the unlit face the rings shine only by light passing through:
      * dense parts (high opacity, the B ring) go dark, sparse ones (the C ring,
      * the Cassini division) glow, as in Cassini's views from the night side. */
     "        float sunSide = step(0.0, dot(n, lightDir) * dot(n, v));\n"
     "        float through = mix(0.12 + 1.5 * (1.0 - surface.a), 1.0, sunSide);\n"
-    /* Fine dust scatters forward: looking back toward the Sun through a dusty
-     * ring it glows (Henyey-Greenstein lobe, g = 0.7: about 3.4 x the dust
-     * fraction dead ahead, 0.05 x side-on). Its brightness comes from the dust's optical
-     * depth along the light path, not from blocking the background, so the
-     * glow also raises the drawn opacity (A127). */
+    /* Fine dust scatters forward; icy rings (ringDust < 0.5) carry a Seeliger
+     * opposition surge and particulate cream/tan calibration (R14 map ~0.19). */
     "        float ahead = dot(v, -lightDir);\n"
     "        float glow = ringDust * 3.0 * 0.06 * 0.51 / pow(1.49 - 1.4 * ahead, 1.5);\n"
-    "        vec3 reflected = albedo * (0.02 + 0.98 * abs(ndl)) * shade * through * (1.0 - 0.5 * ringDust);\n"
-    "        FRAG_COLOR = vec4(toDisplay(reflected + albedo * glow * shade), clamp(surface.a * (1.0 + glow), 0.0, 1.0));\n"
+    "        float icy = 1.0 - step(0.5, ringDust);\n"
+    "        float mu0 = abs(ndl);\n"
+    "        float elev = mix(0.02 + 0.98 * mu0, 0.42 + 0.58 * sqrt(mu0), icy);\n"
+    "        float opp = icy * 0.45 * pow(max(dot(v, lightDir), 0.0), 8.0);\n"
+    "        vec3 ringAlbedo = mix(albedo, albedo * vec3(2.35, 2.22, 1.98), icy);\n"
+    "        vec3 reflected = ringAlbedo * elev * shade * through * (1.0 - 0.5 * ringDust) * (1.0 + opp);\n"
+    "        vec3 ringOut = reflected + ringAlbedo * glow * shade;\n"
+    "        ringOut = mix(ringOut, 1.0 - 0.04 / max(ringOut - 0.6, vec3(0.2)), step(0.8, ringOut));\n"
+    "        FRAG_COLOR = vec4(toDisplay(ringOut), clamp(surface.a * (1.0 + glow), 0.0, 1.0));\n"
     "        return;\n"
     "    }\n"
     "    if (mode > 1.5) {\n" /* clouds: the map's brightness is its opacity */
@@ -289,6 +294,14 @@ static const char fragment_shader_shadows[] =
     /* A sharp core plus a subtle sheen on clear water. */
     "        color += vec3(1.0, 0.93, 0.8) * (pow(nh, 380.0) * 1.2 + pow(nh, 64.0) * 0.015) * water * (1.0 - cloud) * max(ndl, 0.0) * sunlight;\n"
     "    }\n"
+    /* Subtle icy Fresnel/Blinn sheen (Europa, Enceladus). */
+    "    if (iceSheen > 0.01) {\n"
+    "        vec3 h = normalize(lightDir + v);\n"
+    "        float nh = max(dot(n, h), 0.0);\n"
+    "        float fresnel = 0.25 + 0.75 * pow(1.0 - muView, 3.0);\n"
+    "        float spec = pow(nh, 48.0) * 0.35 + pow(nh, 12.0) * 0.08;\n"
+    "        color += vec3(0.88, 0.94, 1.0) * iceSheen * spec * fresnel * max(ndl, 0.0) * sunlight;\n"
+    "    }\n"
     /* Atmosphere rim: grazing sight lines cross more air (Fresnel-like
      * falloff), lit mostly on the day side. */
     "    float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);\n"
@@ -380,6 +393,7 @@ static const char star_vertex_shader[] = SHADER_HEADER_VS
     "uniform float radius;\n"    /* sky sphere radius, render units */
     "uniform vec2 viewport;\n"   /* device pixels */
     "uniform float pixelScale;\n" /* device pixels per CSS pixel */
+    "uniform float starGain;\n"   /* telescopic gain: 1.0 for wide fields (>= 15 deg) */
     "OUT vec2 corner;\n"
     "OUT vec4 tint;\n"
     "void main() {\n"
@@ -387,7 +401,7 @@ static const char star_vertex_shader[] = SHADER_HEADER_VS
     "    corner = vertexTexCoord;\n"
     "    clip.xy += corner * vertexNormal.x * pixelScale / viewport * 2.0 * clip.w;\n"
     "    gl_Position = clip;\n"
-    "    tint = vec4(vertexColor.rgb, vertexNormal.y);\n"
+    "    tint = vec4(vertexColor.rgb, min(vertexNormal.y * starGain, 1.0));\n"
     "}\n";
 
 /* A soft Gaussian point, cut to zero at the quad's edge. In pixels it is
@@ -402,39 +416,55 @@ static const char star_fragment_shader[] = SHADER_HEADER_FS
     "    FRAG_COLOR = vec4(tint.rgb * tint.a * glow, 1.0);\n"
     "}\n";
 
+static bool alloc_star_mesh(size_t n, Mesh *mesh)
+{
+    *mesh = (Mesh){0};
+    if (n == 0 || n * 4 > 65535) return false;
+    mesh->vertexCount = (int)(n * 4);
+    mesh->triangleCount = (int)(n * 2);
+    mesh->vertices = RL_MALLOC(n * 4 * 3 * sizeof(float));
+    mesh->texcoords = RL_MALLOC(n * 4 * 2 * sizeof(float));
+    mesh->normals = RL_MALLOC(n * 4 * 3 * sizeof(float));
+    mesh->colors = RL_MALLOC(n * 4 * 4);
+    mesh->indices = RL_MALLOC(n * 6 * sizeof(unsigned short));
+    if (!mesh->vertices || !mesh->texcoords || !mesh->normals || !mesh->colors || !mesh->indices) {
+        RL_FREE(mesh->vertices); RL_FREE(mesh->texcoords); RL_FREE(mesh->normals);
+        RL_FREE(mesh->colors); RL_FREE(mesh->indices);
+        *mesh = (Mesh){0};
+        return false;
+    }
+    return true;
+}
+
+static void write_star_quad(Mesh *mesh, size_t k, Vec3d d, float magnitude, float bv)
+{
+    static const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    static const unsigned short order[6] = {0, 1, 2, 0, 2, 3};
+    RenderStarLook look = render_star_look(magnitude, bv);
+    for (int c = 0; c < 4; ++c) {
+        size_t v = k * 4 + (size_t)c;
+        mesh->vertices[v * 3] = (float)d.x; mesh->vertices[v * 3 + 1] = (float)d.y; mesh->vertices[v * 3 + 2] = (float)d.z;
+        mesh->texcoords[v * 2] = corners[c][0]; mesh->texcoords[v * 2 + 1] = corners[c][1];
+        /* The quad spans 1.25 half-widths: enough for the visible part of
+         * the Gaussian. Fill rate is the cost here (a software renderer
+         * halved its frame rate at twice the radius). */
+        mesh->normals[v * 3] = look.radius_px * 1.25f; mesh->normals[v * 3 + 1] = look.intensity; mesh->normals[v * 3 + 2] = 0;
+        mesh->colors[v * 4] = (unsigned char)(look.r * 255); mesh->colors[v * 4 + 1] = (unsigned char)(look.g * 255);
+        mesh->colors[v * 4 + 2] = (unsigned char)(look.b * 255); mesh->colors[v * 4 + 3] = 255;
+    }
+    unsigned short base = (unsigned short)(k * 4);
+    for (int t = 0; t < 6; ++t) mesh->indices[k * 6 + (size_t)t] = (unsigned short)(base + order[t]);
+}
+
 static Mesh build_star_mesh(void)
 {
     size_t n = render_star_count();
     Mesh mesh = {0};
-    mesh.vertexCount = (int)(n * 4);
-    mesh.triangleCount = (int)(n * 2);
-    mesh.vertices = RL_MALLOC(n * 4 * 3 * sizeof(float));
-    mesh.texcoords = RL_MALLOC(n * 4 * 2 * sizeof(float));
-    mesh.normals = RL_MALLOC(n * 4 * 3 * sizeof(float));
-    mesh.colors = RL_MALLOC(n * 4 * 4);
-    mesh.indices = RL_MALLOC(n * 6 * sizeof(unsigned short));
-    if (n * 4 > 65535 || !mesh.vertices || !mesh.texcoords || !mesh.normals || !mesh.colors || !mesh.indices) {
-        RL_FREE(mesh.vertices); RL_FREE(mesh.texcoords); RL_FREE(mesh.normals); RL_FREE(mesh.colors); RL_FREE(mesh.indices);
-        return (Mesh){0};
-    }
-    const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    if (!alloc_star_mesh(n, &mesh)) return (Mesh){0};
     for (size_t k = 0; k < n; ++k) {
         Vec3d d; float magnitude, bv;
         render_star(k, &d, &magnitude, &bv);
-        RenderStarLook look = render_star_look(magnitude, bv);
-        for (int c = 0; c < 4; ++c) {
-            size_t v = k * 4 + (size_t)c;
-            mesh.vertices[v * 3] = (float)d.x; mesh.vertices[v * 3 + 1] = (float)d.y; mesh.vertices[v * 3 + 2] = (float)d.z;
-            mesh.texcoords[v * 2] = corners[c][0]; mesh.texcoords[v * 2 + 1] = corners[c][1];
-            /* The quad spans 1.25 half-widths: enough for the visible part of
-             * the Gaussian. Fill rate is the cost here (a software renderer
-             * halved its frame rate at twice the radius). */
-            mesh.normals[v * 3] = look.radius_px * 1.25f; mesh.normals[v * 3 + 1] = look.intensity; mesh.normals[v * 3 + 2] = 0;
-            mesh.colors[v * 4] = (unsigned char)(look.r * 255); mesh.colors[v * 4 + 1] = (unsigned char)(look.g * 255);
-            mesh.colors[v * 4 + 2] = (unsigned char)(look.b * 255); mesh.colors[v * 4 + 3] = 255;
-        }
-        const unsigned short base = (unsigned short)(k * 4), order[6] = {0, 1, 2, 0, 2, 3};
-        for (int t = 0; t < 6; ++t) mesh.indices[k * 6 + (size_t)t] = (unsigned short)(base + order[t]);
+        write_star_quad(&mesh, k, d, magnitude, bv);
     }
     UploadMesh(&mesh, false);
     return mesh;
@@ -513,7 +543,7 @@ static Texture2D ring_strip_texture(const RenderRingSystem *system,
 /* A soft radial halo for the Sun, drawn with additive blending: each pixel's
  * colour is added to what is already on screen, so the glow brightens the
  * scene behind it without ever darkening it. */
-static Texture2D build_glow(void)
+static Texture2D build_radial_texture(float (*intensity_fn)(double), unsigned char r, unsigned char g, unsigned char b)
 {
     const int size = 128;
     Image image = GenImageColor(size, size, BLANK);
@@ -521,14 +551,24 @@ static Texture2D build_glow(void)
     for (int y = 0; y < size; ++y) {
         for (int x = 0; x < size; ++x) {
             double dx = (x + 0.5) / size * 2 - 1, dy = (y + 0.5) / size * 2 - 1;
-            float i = render_glow_intensity(sqrt(dx * dx + dy * dy));
-            pixels[y * size + x] = (Color){(unsigned char)(255 * i), (unsigned char)(220 * i), (unsigned char)(170 * i), 255};
+            float i = intensity_fn(sqrt(dx * dx + dy * dy));
+            pixels[y * size + x] = (Color){(unsigned char)(r * i), (unsigned char)(g * i), (unsigned char)(b * i), 255};
         }
     }
     Texture2D texture = LoadTextureFromImage(image);
     UnloadImage(image);
     SetTextureFilter(texture, TEXTURE_FILTER_BILINEAR);
     return texture;
+}
+
+static Texture2D build_glow(void)
+{
+    return build_radial_texture(render_glow_intensity, 255, 220, 170);
+}
+
+static Texture2D build_corona(void)
+{
+    return build_radial_texture(render_sun_corona_intensity, 255, 246, 232);
 }
 
 /* A soft circular 32x32 Gaussian dot so sub-pixel bodies and distant markers
@@ -584,6 +624,7 @@ bool renderer_resources_init(RenderResources *resources)
     resources->loc_shine_color = GetShaderLocation(resources->shader, "shineColor");
     resources->loc_cloud_shadow = GetShaderLocation(resources->shader, "cloudShadow");
     resources->loc_relief = GetShaderLocation(resources->shader, "relief");
+    resources->loc_ice_sheen = GetShaderLocation(resources->shader, "iceSheen");
     if (resources->loc_mode < 0 || resources->loc_light_dir < 0) {
         UnloadShader(resources->shader);
         resources->shader = (Shader){0};
@@ -609,6 +650,7 @@ bool renderer_resources_init(RenderResources *resources)
     resources->white = LoadTextureFromImage(white);
     UnloadImage(white);
     resources->glow = build_glow();
+    resources->corona = build_corona();
     resources->dot = build_dot();
     /* Rasterize at 32 px once and draw scaled down with bilinear filtering,
      * which stays crisp at label sizes; raylib's built-in font is pixel art. */
@@ -634,6 +676,11 @@ bool renderer_resources_init(RenderResources *resources)
         resources->loc_star_radius = GetShaderLocation(resources->star_shader, "radius");
         resources->loc_star_viewport = GetShaderLocation(resources->star_shader, "viewport");
         resources->loc_star_pixel_scale = GetShaderLocation(resources->star_shader, "pixelScale");
+        resources->loc_star_gain = GetShaderLocation(resources->star_shader, "starGain");
+        if (resources->loc_star_gain >= 0) {
+            float default_gain = 1.0f;
+            SetShaderValue(resources->star_shader, resources->loc_star_gain, &default_gain, SHADER_UNIFORM_FLOAT);
+        }
         resources->star_material = LoadMaterialDefault();
         resources->star_material.shader = resources->star_shader;
         resources->star_mesh = build_star_mesh();
@@ -660,6 +707,7 @@ void renderer_resources_unload(RenderResources *resources)
     }
     if (resources->white.id) UnloadTexture(resources->white);
     if (resources->glow.id) UnloadTexture(resources->glow);
+    if (resources->corona.id) UnloadTexture(resources->corona);
     if (resources->dot.id) UnloadTexture(resources->dot);
     if (resources->label_font_ready) UnloadFont(resources->label_font);
     for (int k = 0; k < resources->belt_mesh_count; ++k) UnloadMesh(resources->belt_meshes[k]);
@@ -668,6 +716,10 @@ void renderer_resources_unload(RenderResources *resources)
         UnloadShader(resources->belt_shader);
     }
     if (resources->star_mesh.vertexCount) UnloadMesh(resources->star_mesh);
+    for (int k = 0; k < resources->faint_star_mesh_num; ++k) {
+        if (resources->faint_star_meshes[k].vertexCount) UnloadMesh(resources->faint_star_meshes[k]);
+    }
+    free(resources->faint_star_mag_centi);
     if (resources->star_shader.id) {
         RL_FREE(resources->star_material.maps);
         UnloadShader(resources->star_shader);
@@ -771,4 +823,62 @@ bool renderer_load_belt_memory(RenderResources *resources, const unsigned char *
     }
     resources->belt_count = count;
     return resources->belt_mesh_count > 0;
+}
+
+bool renderer_load_faint_stars_memory(RenderResources *resources, const unsigned char *bytes, size_t length)
+{
+    if (!resources || !bytes || !resources->star_shader.id || resources->faint_star_mesh_num) return false;
+    size_t count = 0;
+    if (!render_faint_stars_header(bytes, length, RENDER_FAINT_STAR_CAPACITY, &count)) return false;
+    RenderFaintStar *stars = malloc(count * sizeof(*stars));
+    short *mag_centi = malloc(count * sizeof(*mag_centi));
+    if (!stars || !mag_centi) {
+        free(stars);
+        free(mag_centi);
+        return false;
+    }
+    if (render_faint_stars_decode(bytes, length, stars, count) != count) {
+        free(stars);
+        free(mag_centi);
+        return false;
+    }
+    size_t chunk_counts[RENDER_FAINT_STAR_MAX_CHUNKS] = {0};
+    int chunk_num = render_faint_star_chunks(count, RENDER_FAINT_STAR_CHUNK_CAPACITY,
+        chunk_counts, RENDER_FAINT_STAR_MAX_CHUNKS);
+    if (chunk_num <= 0) {
+        free(stars);
+        free(mag_centi);
+        return false;
+    }
+    for (size_t k = 0; k < count; ++k) mag_centi[k] = stars[k].mag_centi;
+
+    size_t first = 0;
+    for (int m = 0; m < chunk_num; ++m) {
+        size_t n = chunk_counts[m];
+        Mesh mesh = {0};
+        if (!alloc_star_mesh(n, &mesh)) {
+            for (int u = 0; u < m; ++u) UnloadMesh(resources->faint_star_meshes[u]);
+            memset(resources->faint_star_meshes, 0, sizeof(resources->faint_star_meshes));
+            memset(resources->faint_star_mesh_counts, 0, sizeof(resources->faint_star_mesh_counts));
+            memset(resources->faint_star_counts, 0, sizeof(resources->faint_star_counts));
+            resources->faint_star_mesh_num = 0;
+            resources->faint_star_total = 0;
+            free(stars);
+            free(mag_centi);
+            return false;
+        }
+        for (size_t k = 0; k < n; ++k) {
+            write_star_quad(&mesh, k, stars[first + k].direction, stars[first + k].magnitude, stars[first + k].bv);
+        }
+        UploadMesh(&mesh, false);
+        resources->faint_star_meshes[m] = mesh;
+        resources->faint_star_mesh_counts[m] = (int)n;
+        resources->faint_star_counts[m] = n;
+        first += n;
+    }
+    resources->faint_star_mesh_num = chunk_num;
+    resources->faint_star_total = count;
+    resources->faint_star_mag_centi = mag_centi;
+    free(stars);
+    return true;
 }
