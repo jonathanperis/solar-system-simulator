@@ -4,16 +4,18 @@ import test from 'node:test';
 import { familySceneBodies, implementedBodies, mainSceneBodies, plannedBodies } from '../src/lib/bodies.ts';
 
 test('the catalog lists the main scene, then each system’s small moons', () => {
-  assert.equal(mainSceneBodies.length, 32);
+  assert.equal(mainSceneBodies.length, 36);
   // Main scene, then each system's small moons, plus the Didymos and
   // Patroclus binaries.
-  assert.equal(implementedBodies.length, 32 + 111 + 284 + 24 + 15 + 4 + 2 + 2);
+  assert.equal(implementedBodies.length, 36 + 111 + 284 + 24 + 15 + 4 + 2 + 2);
   assert.deepEqual(implementedBodies[9], {
     slug: 'jupiter', name: 'Jupiter', kind: 'Planet', parent: 'Sun', milestone: 'Outer planet pass',
     initialization: 'Jovian-system barycenter at its Horizons state on 2026-06-09; Jupiter sits opposite its known-mass moons.',
     source: 'src/sim/solar_system.c', summary: 'The largest planet, with its four Galilean moons in the main scene.',
     scene: 'core'
   });
+  assert.deepEqual(mainSceneBodies.slice(32).map(body => body.name), ['Ceres', 'Eris', 'Haumea', 'Makemake']);
+  assert.ok(mainSceneBodies.slice(32).every(body => body.kind === 'Dwarf planet' && body.parent === 'Sun' && body.scene === 'core' && body.group === 'Dwarf planets'));
   assert.equal(new Set(implementedBodies.map(body => body.slug)).size, implementedBodies.length);
   assert.deepEqual(plannedBodies, []);
 });

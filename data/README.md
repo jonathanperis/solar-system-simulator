@@ -50,7 +50,7 @@ epochs are never presented as a dated snapshot.
 
 ## Scene epoch snapshot
 
-`scene_epoch.json` (compiled into `src/sim/scene_epoch.inc`, checked 2026-10-08)
+`scene_epoch.json` (compiled into `src/sim/scene_epoch.inc`, checked 2026-10-08 and updated for dwarf planets at JD 2461200.5)
 and `planet_epoch.json` (compiled into `src/sim/planet_epoch.inc`, checked
 2026-10-06) pin the real sky every astronomy scene (`core` and `*-system`) and
 the `barycentric-core` lesson start from: JPL Horizons geometric vectors at
@@ -58,7 +58,7 @@ JD 2461200.5 TDB (2026-06-09) in the J2000 ecliptic (`REF_PLANE=ECLIPTIC`,
 `REF_SYSTEM=ICRF`, `VEC_CORR=NONE`, `OUT_UNITS=KM-S`). `scene_epoch.json` holds
 each catalogued moon relative to its primary's centre (Earth's Moon, Phobos and
 Deimos under their legacy scene IDs 4, 6 and 7), and the heliocentric states of
-Vesta and the Pluto, Didymos and Patroclus system barycenters; the planetary-system
+Vesta, Ceres (`20000001`), Eris (`20136199`), Haumea (`20136108`), Makemake (`20136472`), and the Pluto, Didymos and Patroclus system barycenters; the planetary-system
 barycenters come from `planet_epoch.json` (see [SMALL_BODIES.md](SMALL_BODIES.md)).
 Other guided lessons retain their synthetic `*_at_perihelion` states or the
 Horizons DART s547 pre-impact orbit (`dart`). `tools/scene_epoch.py --refresh`
@@ -121,7 +121,8 @@ reviewed. Generated `src/sim/*_moons.inc` files are committed and checked in CI.
 | Jovian moons | `jovian_moons.json` | Checked 2026-09-10; individual frame/epoch fields retained | GM/radius uncertainties and references retained when available; missing values remain unknown |
 | Saturnian, Uranian and Neptunian moons | `saturnian_moons.json`, `uranian_moons.json`, `neptunian_moons.json` | Checked 2026-10-07; per-moon ephemeris, frame and epoch retained (2000, 2020 and 2025 epochs) | Same policy; GM quality from the published 1σ; Nereid's GM is unknown (7 of 16 Neptunian moons carry GM) |
 | Pluto, Didymos and Patroclus systems | `plutonian_moons.json`, `didymos_moons.json`, `patroclus_moons.json`, `src/sim/constants.h` | Pluto/Didymos checked 2026-10-07, Patroclus checked 2026-10-08; elements at 2000-01-01.5 (PLU060) or 2024-01-01 TDB (s547, JPL#82) | Pluto GM/radius from Horizons `999`; Kerberos/Styx have upper-limit GMs (unknown); Didymos/Dimorphos and Patroclus/Menoetius GMs and radii have no published 1σ and are labeled estimated |
-| Scene epoch snapshot | `planet_epoch.json`, `scene_epoch.json`, `src/sim/planet_epoch.inc`, `src/sim/scene_epoch.inc` | Horizons vectors at JD 2461200.5 TDB (2026-06-09); checked 2026-10-06 (`planet_epoch.json`) and 2026-10-08 (`scene_epoch.json`) | Exact J2000 ecliptic state vectors; Daphnis (`635`) and S/2025 U 1 (`75052`) are undated and fall back to mean elements |
+| Scene epoch snapshot | `planet_epoch.json`, `scene_epoch.json`, `src/sim/planet_epoch.inc`, `src/sim/scene_epoch.inc` | Horizons vectors at JD 2461200.5 TDB (2026-06-09); checked 2026-10-06 (`planet_epoch.json`) and 2026-10-08 / 2026-12-07 (`scene_epoch.json`, dwarf planets) | Exact J2000 ecliptic state vectors; Daphnis (`635`) and S/2025 U 1 (`75052`) are undated and fall back to mean elements |
+| Curated comets & interstellar visitors | `comets_snapshot.json`, `tools/comets_snapshot.py` | JPL SBDB + Horizons osculating elements at JD 2461200.5 TDB; checked offline by `tools/comets_snapshot.py --check` | 6 visitors (`1P/Halley`, `67P/Churyumov-Gerasimenko`, `C/1995 O1 (Hale-Bopp)`, `1I/'Oumuamua`, `2I/Borisov`, `3I/ATLAS (C/2025 N1)`); `67P` physicals measured, `1P`/`Hale-Bopp` radii estimated with unknown mass, ISOs unknown; Newtonian gravity omits outgassing thrust (`A1/A2/A3`) |
 | Selected small-body experiments | `planet_epoch.json`, `small_body_physical.json`, compressed catalog manifest/shards | See [SMALL_BODIES.md](SMALL_BODIES.md); dwarf-planet supplements checked 2026-09-14; experiments align to JD 2461200.5 TDB with DE440 system GMs | Quality and snapshot hashes remain explicit; no invented density/albedo estimates |
 
 The versioned constants make legacy runs reproducible, but do not reconstruct an original source response whose epoch or retrieval date was never saved. Refresh such data only with a reviewed source snapshot and uncertainty record. Guided lessons reuse physical masses/radii while explicitly changing orbital initial conditions; they are not additional astronomical measurements.

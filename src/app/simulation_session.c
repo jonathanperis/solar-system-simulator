@@ -30,13 +30,15 @@ void simulation_session_reset(SimulationSession *session)
     session->system = session->initial_system;
     session->clock = (SimulationClock){.step_seconds = simulation_clock_step_seconds(&session->clock),
         .integrator = session->clock.integrator, .collision_mode = session->clock.collision_mode,
-        .monitor_contact = lesson_monitors_contact(session->lesson)};
+        .monitor_contact = lesson_monitors_contact(session->lesson),
+        .relativistic_1pn = session->lesson == LESSON_GR_PRECESSION};
     /* Lesson steps need not divide 300 seconds. Align the initial cadence to
      * whole ticks, so later compaction doubles both actual and reported spacing. */
     session->trails.sample_interval_seconds = ceil(SOLAR_TRAIL_INITIAL_INTERVAL_SECONDS / session->clock.step_seconds)
         * session->clock.step_seconds;
     if (session->lesson == LESSON_COLLISION) session->trails.sample_interval_seconds = session->clock.step_seconds;
     physics_compute_accelerations(session->system.bodies, session->system.body_count);
+    if (session->clock.relativistic_1pn) physics_add_1pn_schwarzschild(session->system.bodies, session->system.body_count);
     PhysicsDiagnostics initial = physics_diagnostics(&session->system);
     session->initial_energy_j = initial.total_energy_j;
     session->energy_scale_j = initial.kinetic_energy_j + fabs(initial.potential_energy_j);
@@ -66,7 +68,7 @@ bool lesson_configuration_valid(LessonPreset lesson, double velocity_factor, Phy
     if (!isfinite(velocity_factor) || !(velocity_factor >= lesson_minimum_velocity_factor(lesson)) ||
         velocity_factor > maximum_factor) return false;
     if (!isfinite(step_seconds) || step_seconds < .01 || step_seconds > 3600) return false;
-    if (integrator != PHYSICS_VERLET && integrator != PHYSICS_EULER) return false;
+    if (integrator != PHYSICS_VERLET && integrator != PHYSICS_EULER && integrator != PHYSICS_YOSHIDA4) return false;
     bool core_policy = integrator == PHYSICS_VERLET && step_seconds == SOLAR_APP_MAX_PHYSICS_STEP_SECONDS;
     /* The main and family scenes always run the 15-second Verlet policy. */
     if (lesson_is_scene(lesson) && !core_policy) return false;
@@ -216,6 +218,7 @@ void simulation_session_single_step(SimulationSession *session)
     if (session->paused) {
         /* A manual step leaves the fractional playback remainder untouched. */
         physics_compute_accelerations(session->system.bodies, session->system.body_count);
+        if (session->clock.relativistic_1pn) physics_add_1pn_schwarzschild(session->system.bodies, session->system.body_count);
         simulation_session_advance_tick(session, true);
     }
 }

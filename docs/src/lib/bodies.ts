@@ -212,6 +212,52 @@ const [pluto] = named([
     source: 'src/sim/solar_system.c',
     summary: 'Dwarf planet with a JPL Horizons GM. Dated scenes keep its real orbital tilt.' }
 ]);
+const [ceres, eris, haumea, makemake] = named([
+  {
+    slug: 'ceres',
+    name: 'Ceres',
+    kind: 'Dwarf planet',
+    parent: 'Sun',
+    group: 'Dwarf planets',
+    milestone: 'Dwarf planets',
+    initialization: 'Horizons heliocentric state on 2026-06-09.',
+    source: 'src/sim/constants.h',
+    summary: 'Main-belt dwarf planet with measured Dawn GM (62.6284 km³/s²) and mean radius (469.73 km).'
+  },
+  {
+    slug: 'eris',
+    name: 'Eris',
+    kind: 'Dwarf planet',
+    parent: 'Sun',
+    group: 'Dwarf planets',
+    milestone: 'Dwarf planets',
+    initialization: 'Horizons heliocentric state on 2026-06-09.',
+    source: 'data/small_body_physical.json',
+    summary: 'Scattered-disc dwarf planet with measured mass (1.66 × 10²² kg) and radius (1,200 km).'
+  },
+  {
+    slug: 'haumea',
+    name: 'Haumea',
+    kind: 'Dwarf planet',
+    parent: 'Sun',
+    group: 'Dwarf planets',
+    milestone: 'Dwarf planets',
+    initialization: 'Horizons heliocentric state on 2026-06-09.',
+    source: 'data/small_body_physical.json',
+    summary: 'Kuiper-belt dwarf planet with measured mass (4.006 × 10²¹ kg) and estimated effective radius (715 km).'
+  },
+  {
+    slug: 'makemake',
+    name: 'Makemake',
+    kind: 'Dwarf planet',
+    parent: 'Sun',
+    group: 'Dwarf planets',
+    milestone: 'Dwarf planets',
+    initialization: 'Horizons heliocentric state on 2026-06-09.',
+    source: 'data/small_body_physical.json',
+    summary: 'Kuiper-belt dwarf planet with estimated mass (3.1 × 10²¹ kg) and measured radius (714 km).'
+  }
+]);
 /** Didymos lives only in its family scene. */
 const didymos: ImplementedBody = {
   slug: 'didymos', name: 'Didymos', kind: 'Asteroid', parent: 'Sun', milestone: 'Small-body satellite systems',
@@ -234,7 +280,7 @@ const familyOnlyPrimaries: Partial<Record<FamilyPrimary, ImplementedBody>> = { D
 /** The main scene, in the C order of solar_system_create_current(). */
 export const mainSceneBodies: ImplementedBody[] = [sun, mercury, venus, earth, moon, mars, phobos, deimos, vesta, jupiter,
   ...majorMoonsOf('Jupiter'), saturn, ...majorMoonsOf('Saturn'), uranus, ...majorMoonsOf('Uranus'), neptune,
-  ...majorMoonsOf('Neptune'), pluto, ...majorMoonsOf('Pluto')];
+  ...majorMoonsOf('Neptune'), pluto, ...majorMoonsOf('Pluto'), ceres, eris, haumea, makemake];
 
 /** A family scene, in the C order of solar_system_create_family(): Pluto,
  * Didymos and Patroclus, which are not planets, follow the eight planets at

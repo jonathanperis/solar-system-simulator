@@ -269,6 +269,245 @@ static void test_deimos_mimas_and_uranian_moons_use_honest_albedo_colors(void)
     assert(sizeof(((RenderResources *)0)->dot) == sizeof(Texture2D));
 }
 
+static void test_corotating_trail_frame_preserves_l4_and_falls_back_cleanly(void)
+{
+    assert(RENDER_TRAILS_COROTATING == 2);
+    assert(sizeof(((RenderFrameCache *)0)->corot_ref) == SOLAR_SYSTEM_BODY_CAPACITY * sizeof(int));
+
+    /* 1. Fixed star + rigid circular rotation: an L4 point stays stationary. */
+    {
+        SolarSystem system = solar_system_create_sun_only();
+        Body jupiter = solar_system_create_jupiter_at_perihelion();
+        Body trojan = body_create_identified("L4 point", BODY_KIND_ASTEROID, (BodyId)1000001, BODY_ID_SUN,
+            0.0, 0.0, vec3d_zero(), vec3d_zero(), false);
+        trojan.mass_quality = trojan.radius_quality = PHYSICAL_UNKNOWN;
+        assert(solar_system_append(&system, &jupiter));
+        assert(solar_system_append(&system, &trojan));
+
+        const double r = SOLAR_JUPITER_SEMI_MAJOR_AXIS_M;
+        const double pi = acos(-1.0);
+        const double angles_deg[] = {0.0, 40.0, 110.0, 215.0};
+        BodyTrails trails = body_trails_create();
+        for (size_t k = 0; k < sizeof(angles_deg) / sizeof(angles_deg[0]); ++k) {
+            double phi = angles_deg[k] * pi / 180.0;
+            double phi_l4 = phi + pi / 3.0;
+            system.bodies[1].position_m = (Vec3d){r * cos(phi), 0.0, -r * sin(phi)};
+            system.bodies[2].position_m = (Vec3d){r * cos(phi_l4), 0.0, -r * sin(phi_l4)};
+            system.elapsed_seconds = (double)k * 300.0;
+            body_trails_record_system(&trails, &system);
+        }
+
+        for (int mode = RENDER_SCALE_ILLUSTRATIVE; mode <= RENDER_SCALE_REAL; ++mode) {
+            RenderFrameCache cache;
+            renderer_frame_cache_build(&cache, &system, (RenderScaleMode)mode);
+            assert(cache.corot_ref[0] == -1);
+            assert(cache.corot_ref[1] == 1);
+            assert(cache.corot_ref[2] == 1);
+            Vec3d jup_now = renderer_body_position(&system, 1, (RenderScaleMode)mode);
+            Vec3d l4_now = renderer_body_position(&system, 2, (RenderScaleMode)mode);
+            for (size_t j = 0; j < body_trails_point_count(&trails, 2); ++j) {
+                Vec3d slow_j = renderer_trail_point_in_frame(&system, &trails, 1, j, (RenderScaleMode)mode, RENDER_TRAILS_COROTATING);
+                Vec3d fast_j = renderer_trail_point_cached(&cache, &system, &trails, 1, j, (RenderScaleMode)mode, RENDER_TRAILS_COROTATING);
+                assert(slow_j.x == fast_j.x && slow_j.y == fast_j.y && slow_j.z == fast_j.z);
+                assert(vec3d_length(vec3d_sub(slow_j, jup_now)) < 1e-11);
+
+                Vec3d slow_t = renderer_trail_point_in_frame(&system, &trails, 2, j, (RenderScaleMode)mode, RENDER_TRAILS_COROTATING);
+                Vec3d fast_t = renderer_trail_point_cached(&cache, &system, &trails, 2, j, (RenderScaleMode)mode, RENDER_TRAILS_COROTATING);
+                assert(slow_t.x == fast_t.x && slow_t.y == fast_t.y && slow_t.z == fast_t.z);
+                assert(vec3d_length(vec3d_sub(slow_t, l4_now)) < 1e-11);
+            }
+        }
+        body_trails_destroy(&trails);
+    }
+
+    /* 2. Moving Sun (LESSON_LAGRANGE): perturbed Trojan oscillates along L4 arc. */
+    {
+        SolarSystem lagrange;
+        assert(lesson_create(LESSON_LAGRANGE, 1.0, &lagrange));
+        assert(!lagrange.bodies[0].fixed);
+        BodyTrails trails = body_trails_create();
+        body_trails_record_system(&trails, &lagrange);
+
+        const double dt = 7200.0;
+        const int steps_per_sample = 60 * 12; /* 60 days per trail sample */
+        for (int s = 0; s < 300; ++s) { /* ~49.3 years (>4 Jupiter orbits) */
+            for (int k = 0; k < steps_per_sample; ++k) {
+                physics_step_with_integrator(lagrange.bodies, lagrange.body_count, dt, PHYSICS_YOSHIDA4);
+            }
+            lagrange.elapsed_seconds += (double)steps_per_sample * dt;
+            body_trails_record_system(&trails, &lagrange);
+        }
+
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &lagrange, RENDER_SCALE_REAL);
+        assert(cache.parent[0] == -1 && cache.corot_ref[0] == -1);
+        assert(cache.parent[1] == 0 && cache.corot_ref[1] == 1);
+        assert(cache.parent[2] == 0 && cache.corot_ref[2] == 1);
+
+        const size_t n = body_trails_point_count(&trails, 2);
+        assert(n >= 200);
+        Vec3d sun_now = cache.position[0];
+        Vec3d jup_rel = vec3d_sub(cache.position[1], sun_now);
+        double jup_angle = atan2(-jup_rel.z, jup_rel.x);
+        double jup_r = vec3d_length(jup_rel);
+        double min_deg = 1e9, max_deg = -1e9;
+        double parent_min_deg = 1e9, parent_max_deg = -1e9;
+        const double rad2deg = 180.0 / acos(-1.0);
+
+        for (size_t j = 0; j < n; ++j) {
+            for (int frame = RENDER_TRAILS_ABSOLUTE; frame <= RENDER_TRAILS_COROTATING; ++frame) {
+                for (size_t i = 0; i < lagrange.body_count; ++i) {
+                    Vec3d slow = renderer_trail_point_in_frame(&lagrange, &trails, i, j, RENDER_SCALE_REAL, (RenderTrailFrame)frame);
+                    Vec3d fast = renderer_trail_point_cached(&cache, &lagrange, &trails, i, j, RENDER_SCALE_REAL, (RenderTrailFrame)frame);
+                    assert(slow.x == fast.x && slow.y == fast.y && slow.z == fast.z);
+                }
+            }
+            Vec3d sun_abs = renderer_trail_point_cached(&cache, &lagrange, &trails, 0, j, RENDER_SCALE_REAL, RENDER_TRAILS_ABSOLUTE);
+            Vec3d sun_corot = renderer_trail_point_cached(&cache, &lagrange, &trails, 0, j, RENDER_SCALE_REAL, RENDER_TRAILS_COROTATING);
+            assert(sun_abs.x == sun_corot.x && sun_abs.y == sun_corot.y && sun_abs.z == sun_corot.z);
+
+            Vec3d pt = renderer_trail_point_cached(&cache, &lagrange, &trails, 2, j, RENDER_SCALE_REAL, RENDER_TRAILS_COROTATING);
+            Vec3d rel = vec3d_sub(pt, sun_now);
+            double r_ratio = vec3d_length(rel) / jup_r;
+            assert(r_ratio > 0.98 && r_ratio < 1.02);
+            double rel_deg = atan2(sin(atan2(-rel.z, rel.x) - jup_angle), cos(atan2(-rel.z, rel.x) - jup_angle)) * rad2deg;
+            if (rel_deg < min_deg) min_deg = rel_deg;
+            if (rel_deg > max_deg) max_deg = rel_deg;
+
+            Vec3d pt_parent = renderer_trail_point_cached(&cache, &lagrange, &trails, 2, j, RENDER_SCALE_REAL, RENDER_TRAILS_PARENT);
+            Vec3d rel_p = vec3d_sub(pt_parent, sun_now);
+            double p_deg = atan2(-rel_p.z, rel_p.x) * rad2deg;
+            if (p_deg < parent_min_deg) parent_min_deg = p_deg;
+            if (p_deg > parent_max_deg) parent_max_deg = p_deg;
+        }
+        assert(min_deg > 50.0 && min_deg < 58.0);
+        assert(max_deg > 62.0 && max_deg < 70.0);
+        assert(max_deg - min_deg > 6.0);
+        assert(parent_max_deg - parent_min_deg > 300.0);
+        body_trails_destroy(&trails);
+    }
+
+    /* 3. Clean fallbacks: missing ref samples, degenerate XZ distance, missing parent sample. */
+    {
+        SolarSystem sys = {0};
+        Body earth = solar_system_create_earth_at_perihelion();
+        earth.parent_id = BODY_ID_NONE;
+        earth.fixed = false;
+        Body moon = solar_system_create_moon_at_perigee_near_earth(&earth);
+        Body fixed_star = solar_system_create_sun_only().bodies[0];
+        fixed_star.parent_id = BODY_ID_EARTH;
+        fixed_star.fixed = true;
+        assert(solar_system_append(&sys, &earth));
+        assert(solar_system_append(&sys, &moon));
+        assert(solar_system_append(&sys, &fixed_star));
+
+        BodyTrails trails = body_trails_create();
+        body_trails_record_system(&trails, &sys);
+        sys.bodies[0].position_m.x += 1e9;
+        sys.bodies[1].position_m.x += 1e9;
+        sys.elapsed_seconds = 300.0;
+        body_trails_record_system(&trails, &sys);
+
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &sys, RENDER_SCALE_REAL);
+        assert(cache.corot_ref[1] == 2); /* heaviest child, fixed star with 0 trail samples */
+        assert(body_trails_point_count(&trails, 2) == 0);
+        for (size_t j = 0; j < body_trails_point_count(&trails, 1); ++j) {
+            Vec3d parent_rel = renderer_trail_point_in_frame(&sys, &trails, 1, j, RENDER_SCALE_REAL, RENDER_TRAILS_PARENT);
+            Vec3d slow = renderer_trail_point_in_frame(&sys, &trails, 1, j, RENDER_SCALE_REAL, RENDER_TRAILS_COROTATING);
+            Vec3d fast = renderer_trail_point_cached(&cache, &sys, &trails, 1, j, RENDER_SCALE_REAL, RENDER_TRAILS_COROTATING);
+            assert(slow.x == parent_rel.x && slow.y == parent_rel.y && slow.z == parent_rel.z);
+            assert(fast.x == parent_rel.x && fast.y == parent_rel.y && fast.z == parent_rel.z);
+        }
+        body_trails_destroy(&trails);
+    }
+
+    {
+        SolarSystem sys = solar_system_create_sun_only();
+        Body ref = solar_system_create_jupiter_at_perihelion();
+        Body probe = body_create_identified("Probe", BODY_KIND_ASTEROID, (BodyId)1000001, BODY_ID_SUN,
+            0.0, 0.0, (Vec3d){0.0, 0.0, SOLAR_AU_METERS}, vec3d_zero(), false);
+        ref.position_m = (Vec3d){0.0, SOLAR_JUPITER_SEMI_MAJOR_AXIS_M, 0.0}; /* zero XZ projection */
+        assert(solar_system_append(&sys, &ref));
+        assert(solar_system_append(&sys, &probe));
+
+        BodyTrails trails = body_trails_create();
+        body_trails_record_system(&trails, &sys);
+        sys.bodies[1].position_m = (Vec3d){SOLAR_JUPITER_SEMI_MAJOR_AXIS_M, 0.0, 0.0};
+        sys.bodies[2].position_m = (Vec3d){SOLAR_AU_METERS, 0.0, 0.0};
+        sys.elapsed_seconds = 300.0;
+        body_trails_record_system(&trails, &sys);
+
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &sys, RENDER_SCALE_REAL);
+        Vec3d p0_parent = renderer_trail_point_in_frame(&sys, &trails, 2, 0, RENDER_SCALE_REAL, RENDER_TRAILS_PARENT);
+        Vec3d p0_slow = renderer_trail_point_in_frame(&sys, &trails, 2, 0, RENDER_SCALE_REAL, RENDER_TRAILS_COROTATING);
+        Vec3d p0_fast = renderer_trail_point_cached(&cache, &sys, &trails, 2, 0, RENDER_SCALE_REAL, RENDER_TRAILS_COROTATING);
+        assert(isfinite(p0_slow.x) && isfinite(p0_slow.y) && isfinite(p0_slow.z));
+        assert(p0_slow.x == p0_parent.x && p0_slow.y == p0_parent.y && p0_slow.z == p0_parent.z);
+        assert(p0_fast.x == p0_parent.x && p0_fast.y == p0_parent.y && p0_fast.z == p0_parent.z);
+        body_trails_destroy(&trails);
+    }
+
+    {
+        SolarSystem sys = {0};
+        Body earth = solar_system_create_earth_at_perihelion();
+        earth.parent_id = BODY_ID_NONE;
+        earth.fixed = false;
+        Body moon = solar_system_create_moon_at_perigee_near_earth(&earth);
+        assert(solar_system_append(&sys, &earth));
+        assert(solar_system_append(&sys, &moon));
+
+        BodyTrails trails = body_trails_create();
+        body_trails_record_system(&trails, &sys);
+        sys.bodies[0].position_m.x += 1e9;
+        sys.bodies[1].position_m.x += 1e9;
+        sys.elapsed_seconds = 300.0;
+        body_trails_record_system(&trails, &sys);
+        /* Force missing parent sample at index 1 while keeping latest_seconds == last_sample_seconds. */
+        trails.trails[0].count = 1;
+
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &sys, RENDER_SCALE_REAL);
+        Vec3d p1_parent = renderer_trail_point_in_frame(&sys, &trails, 1, 1, RENDER_SCALE_REAL, RENDER_TRAILS_PARENT);
+        Vec3d p1_slow = renderer_trail_point_in_frame(&sys, &trails, 1, 1, RENDER_SCALE_REAL, RENDER_TRAILS_COROTATING);
+        Vec3d p1_fast = renderer_trail_point_cached(&cache, &sys, &trails, 1, 1, RENDER_SCALE_REAL, RENDER_TRAILS_COROTATING);
+        assert(isfinite(p1_slow.x) && isfinite(p1_slow.y) && isfinite(p1_slow.z));
+        assert(p1_slow.x == p1_parent.x && p1_slow.y == p1_parent.y && p1_slow.z == p1_parent.z);
+        assert(p1_fast.x == p1_parent.x && p1_fast.y == p1_parent.y && p1_fast.z == p1_parent.z);
+        body_trails_destroy(&trails);
+    }
+}
+
+static void test_dwarf_planet_albedo_colors(void)
+{
+    const struct {
+        BodyId id;
+        const char *label;
+        Color expected;
+    } cases[] = {
+        {BODY_ID_CERES, "Dwarf A", {142, 140, 136, 255}},
+        {BODY_ID_ERIS, "Dwarf B", {232, 234, 238, 255}},
+        {BODY_ID_HAUMEA, "Dwarf C", {214, 218, 224, 255}},
+        {BODY_ID_MAKEMAKE, "Dwarf D", {206, 174, 152, 255}},
+    };
+    Body pluto = solar_system_create_pluto_at_perihelion();
+    Color pluto_color = renderer_body_color(&pluto);
+    Color got[4];
+    for (size_t i = 0; i < 4; ++i) {
+        Body dwarf = body_create_identified(cases[i].label, BODY_KIND_DWARF_PLANET, cases[i].id, BODY_ID_SUN,
+            1e21, 5e5, vec3d_zero(), vec3d_zero(), false);
+        got[i] = renderer_body_color(&dwarf);
+        assert(got[i].r == cases[i].expected.r && got[i].g == cases[i].expected.g
+            && got[i].b == cases[i].expected.b && got[i].a == cases[i].expected.a);
+        assert(!(got[i].r == LIGHTGRAY.r && got[i].g == LIGHTGRAY.g && got[i].b == LIGHTGRAY.b));
+        assert(!(got[i].r == pluto_color.r && got[i].g == pluto_color.g && got[i].b == pluto_color.b));
+        for (size_t j = 0; j < i; ++j) {
+            assert(!(got[i].r == got[j].r && got[i].g == got[j].g && got[i].b == got[j].b));
+        }
+    }
+}
+
 static void test_trail_rendering_keeps_long_runs_bounded(void)
 {
     size_t points_after_500_days = 1 + (size_t)500 * 288;
@@ -412,7 +651,7 @@ static void test_cached_trail_points_match_uncached_exactly(void)
     for (int mode = 0; mode < 2; ++mode) {
         RenderFrameCache cache;
         renderer_frame_cache_build(&cache, &system, (RenderScaleMode)mode);
-        for (int frame = 0; frame < 2; ++frame) {
+        for (int frame = RENDER_TRAILS_ABSOLUTE; frame <= RENDER_TRAILS_COROTATING; ++frame) {
             for (size_t i = 0; i < system.body_count; ++i) {
                 for (size_t j = 0; j < body_trails_point_count(&trails, i); ++j) {
                     Vec3d slow = renderer_trail_point_in_frame(&system, &trails, i, j, (RenderScaleMode)mode, (RenderTrailFrame)frame);
@@ -423,6 +662,203 @@ static void test_cached_trail_points_match_uncached_exactly(void)
         }
     }
     body_trails_destroy(&trails);
+}
+
+static void assert_cached_corotating_matches_uncached(const SolarSystem *system, const BodyTrails *trails, RenderScaleMode mode)
+{
+    RenderFrameCache cache;
+    renderer_frame_cache_build(&cache, system, mode);
+    for (size_t i = 0; i < system->body_count; ++i) {
+        size_t n = body_trails_point_count(trails, i);
+        for (size_t j = 0; j < n; ++j) {
+            Vec3d slow = renderer_trail_point_in_frame(system, trails, i, j, mode, RENDER_TRAILS_COROTATING);
+            Vec3d fast = renderer_trail_point_cached(&cache, system, trails, i, j, mode, RENDER_TRAILS_COROTATING);
+            assert(slow.x == fast.x && slow.y == fast.y && slow.z == fast.z);
+        }
+    }
+}
+
+static void test_corotating_cache_matches_300_body_saturn_and_tie_breaks(void)
+{
+    /* 1. 300-body saturn-system: cached RENDER_TRAILS_COROTATING matches uncached
+     * bit-for-bit across all 300 bodies in both scale modes. */
+    {
+        static SolarSystem saturn;
+        assert(solar_system_create_family(BODY_ID_SATURN, &saturn));
+        assert(saturn.body_count == 300);
+        assert(saturn.body_count == SOLAR_SYSTEM_BODY_CAPACITY);
+        assert(saturn.bodies[5].id == BODY_ID_JUPITER);
+        assert(saturn.bodies[6].id == BODY_ID_SATURN);
+        int titan = -1;
+        for (size_t i = 0; i < saturn.body_count; ++i) {
+            if (saturn.bodies[i].id == BODY_ID_TITAN) {
+                titan = (int)i;
+                break;
+            }
+        }
+        assert(titan >= 9);
+
+        BodyTrails trails = body_trails_create();
+        for (int step = 0; step < 3; ++step) {
+            body_trails_record_system(&trails, &saturn);
+            for (int k = 0; k < 20; ++k) physics_step(saturn.bodies, saturn.body_count, 15.0);
+            saturn.elapsed_seconds += 300.0;
+        }
+        for (int mode = RENDER_SCALE_ILLUSTRATIVE; mode <= RENDER_SCALE_REAL; ++mode) {
+            RenderFrameCache cache;
+            renderer_frame_cache_build(&cache, &saturn, (RenderScaleMode)mode);
+            assert(cache.corot_ref[0] == -1);
+            assert(cache.corot_ref[6] == 5);
+            for (size_t i = 9; i < saturn.body_count; ++i) {
+                assert(cache.parent[i] == 6);
+                assert(cache.corot_ref[i] == titan);
+            }
+            assert_cached_corotating_matches_uncached(&saturn, &trails, (RenderScaleMode)mode);
+        }
+        body_trails_destroy(&trails);
+    }
+
+    /* 2. Equal-mass tie-breaking among children: lowest index wins. */
+    {
+        SolarSystem sys = solar_system_create_sun_only();
+        sys.bodies[0].fixed = false;
+        Body a = body_create_identified("A", BODY_KIND_PLANET, (BodyId)1001, BODY_ID_SUN,
+            1e24, 1e6, (Vec3d){1e11, 0.0, 0.0}, vec3d_zero(), false);
+        Body b = body_create_identified("B", BODY_KIND_PLANET, (BodyId)1002, BODY_ID_SUN,
+            5e24, 1e6, (Vec3d){2e11, 0.0, 0.0}, vec3d_zero(), false);
+        Body c = body_create_identified("C", BODY_KIND_PLANET, (BodyId)1003, BODY_ID_SUN,
+            5e24, 1e6, (Vec3d){0.0, 0.0, 2e11}, vec3d_zero(), false);
+        Body d = body_create_identified("D", BODY_KIND_PLANET, (BodyId)1004, BODY_ID_SUN,
+            2e24, 1e6, (Vec3d){-2e11, 0.0, 0.0}, vec3d_zero(), false);
+        assert(solar_system_append(&sys, &a));
+        assert(solar_system_append(&sys, &b));
+        assert(solar_system_append(&sys, &c));
+        assert(solar_system_append(&sys, &d));
+
+        BodyTrails trails = body_trails_create();
+        body_trails_record_system(&trails, &sys);
+        sys.bodies[1].position_m = (Vec3d){0.0, 0.0, 1e11};
+        sys.bodies[2].position_m = (Vec3d){0.0, 0.0, 2e11};
+        sys.bodies[3].position_m = (Vec3d){-2e11, 0.0, 0.0};
+        sys.bodies[4].position_m = (Vec3d){0.0, 0.0, -2e11};
+        sys.elapsed_seconds = 300.0;
+        body_trails_record_system(&trails, &sys);
+
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &sys, RENDER_SCALE_REAL);
+        assert(cache.corot_ref[0] == -1);
+        for (size_t i = 1; i <= 4; ++i) assert(cache.corot_ref[i] == 2);
+        assert_cached_corotating_matches_uncached(&sys, &trails, RENDER_SCALE_REAL);
+        body_trails_destroy(&trails);
+    }
+
+    /* 3. Childless-parent fallback: second_heaviest_body when p == heaviest_body,
+     * otherwise heaviest_body, with lowest-index tie-breaking and single-body -1. */
+    {
+        SolarSystem single = {0};
+        Body self = body_create_identified("Self", BODY_KIND_PLANET, (BodyId)1001, (BodyId)1001,
+            100.0, 1e6, (Vec3d){1e11, 0.0, 0.0}, vec3d_zero(), false);
+        assert(solar_system_append(&single, &self));
+        RenderFrameCache single_cache;
+        renderer_frame_cache_build(&single_cache, &single, RENDER_SCALE_REAL);
+        assert(single_cache.parent[0] == 0);
+        assert(single_cache.corot_ref[0] == -1);
+    }
+
+    /* 3a. p == heaviest_body falls back to second_heaviest_body (tie picks lowest index 2). */
+    {
+        SolarSystem sys = {0};
+        Body p0 = body_create_identified("P0", BODY_KIND_PLANET, (BodyId)1001, (BodyId)1001,
+            100.0, 1e6, (Vec3d){1e11, 0.0, 0.0}, vec3d_zero(), false);
+        Body b1 = body_create_identified("B1", BODY_KIND_PLANET, (BodyId)1002, BODY_ID_NONE,
+            10.0, 1e6, (Vec3d){2e11, 0.0, 0.0}, vec3d_zero(), false);
+        Body b2 = body_create_identified("B2", BODY_KIND_PLANET, (BodyId)1003, BODY_ID_NONE,
+            50.0, 1e6, (Vec3d){0.0, 0.0, 2e11}, vec3d_zero(), false);
+        Body b3 = body_create_identified("B3", BODY_KIND_PLANET, (BodyId)1004, BODY_ID_NONE,
+            50.0, 1e6, (Vec3d){-2e11, 0.0, 0.0}, vec3d_zero(), false);
+        assert(solar_system_append(&sys, &p0));
+        assert(solar_system_append(&sys, &b1));
+        assert(solar_system_append(&sys, &b2));
+        assert(solar_system_append(&sys, &b3));
+
+        BodyTrails trails = body_trails_create();
+        body_trails_record_system(&trails, &sys);
+        sys.bodies[0].position_m = (Vec3d){0.0, 0.0, 1e11};
+        sys.bodies[2].position_m = (Vec3d){2e11, 0.0, 0.0};
+        sys.bodies[3].position_m = (Vec3d){0.0, 0.0, -2e11};
+        sys.elapsed_seconds = 300.0;
+        body_trails_record_system(&trails, &sys);
+
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &sys, RENDER_SCALE_REAL);
+        assert(cache.parent[0] == 0);
+        assert(cache.corot_ref[0] == 2);
+        assert_cached_corotating_matches_uncached(&sys, &trails, RENDER_SCALE_REAL);
+        body_trails_destroy(&trails);
+    }
+
+    /* 3b. p != heaviest_body falls back to heaviest_body (tie picks lowest index 0). */
+    {
+        SolarSystem sys = {0};
+        Body b0 = body_create_identified("B0", BODY_KIND_PLANET, (BodyId)1001, BODY_ID_NONE,
+            100.0, 1e6, (Vec3d){1e11, 0.0, 0.0}, vec3d_zero(), false);
+        Body b1 = body_create_identified("B1", BODY_KIND_PLANET, (BodyId)1002, BODY_ID_NONE,
+            100.0, 1e6, (Vec3d){0.0, 0.0, 1e11}, vec3d_zero(), false);
+        Body p2 = body_create_identified("P2", BODY_KIND_PLANET, (BodyId)1003, (BodyId)1003,
+            50.0, 1e6, (Vec3d){2e11, 0.0, 0.0}, vec3d_zero(), false);
+        assert(solar_system_append(&sys, &b0));
+        assert(solar_system_append(&sys, &b1));
+        assert(solar_system_append(&sys, &p2));
+
+        BodyTrails trails = body_trails_create();
+        body_trails_record_system(&trails, &sys);
+        sys.bodies[0].position_m = (Vec3d){0.0, 0.0, -1e11};
+        sys.bodies[2].position_m = (Vec3d){0.0, 0.0, 2e11};
+        sys.elapsed_seconds = 300.0;
+        body_trails_record_system(&trails, &sys);
+
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &sys, RENDER_SCALE_REAL);
+        assert(cache.parent[2] == 2);
+        assert(cache.corot_ref[2] == 0);
+        assert_cached_corotating_matches_uncached(&sys, &trails, RENDER_SCALE_REAL);
+        body_trails_destroy(&trails);
+    }
+
+    /* 3c. Equal-mass heaviest pair: p == heaviest_body -> second, p != heaviest_body -> first;
+     * plus heaviest at highest index with tied lighter bodies. */
+    {
+        SolarSystem sys = {0};
+        Body b0 = body_create_identified("B0", BODY_KIND_PLANET, (BodyId)1001, (BodyId)1001,
+            100.0, 1e6, (Vec3d){1e11, 0.0, 0.0}, vec3d_zero(), false);
+        Body b1 = body_create_identified("B1", BODY_KIND_PLANET, (BodyId)1002, (BodyId)1002,
+            100.0, 1e6, (Vec3d){0.0, 0.0, 1e11}, vec3d_zero(), false);
+        Body b2 = body_create_identified("B2", BODY_KIND_PLANET, (BodyId)1003, BODY_ID_NONE,
+            50.0, 1e6, (Vec3d){2e11, 0.0, 0.0}, vec3d_zero(), false);
+        assert(solar_system_append(&sys, &b0));
+        assert(solar_system_append(&sys, &b1));
+        assert(solar_system_append(&sys, &b2));
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &sys, RENDER_SCALE_REAL);
+        assert(cache.corot_ref[0] == 1);
+        assert(cache.corot_ref[1] == 0);
+    }
+
+    {
+        SolarSystem sys = {0};
+        Body b0 = body_create_identified("B0", BODY_KIND_PLANET, (BodyId)1001, BODY_ID_NONE,
+            50.0, 1e6, (Vec3d){1e11, 0.0, 0.0}, vec3d_zero(), false);
+        Body b1 = body_create_identified("B1", BODY_KIND_PLANET, (BodyId)1002, BODY_ID_NONE,
+            50.0, 1e6, (Vec3d){0.0, 0.0, 1e11}, vec3d_zero(), false);
+        Body p2 = body_create_identified("P2", BODY_KIND_PLANET, (BodyId)1003, (BodyId)1003,
+            100.0, 1e6, (Vec3d){2e11, 0.0, 0.0}, vec3d_zero(), false);
+        assert(solar_system_append(&sys, &b0));
+        assert(solar_system_append(&sys, &b1));
+        assert(solar_system_append(&sys, &p2));
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &sys, RENDER_SCALE_REAL);
+        assert(cache.corot_ref[2] == 0);
+    }
 }
 
 /* Moon maps (SPEC A109) are oriented by the IAU rotation models. For a
@@ -713,6 +1149,7 @@ int main(void)
     test_illustrative_martian_moons_read_as_two_orbits();
     test_tidally_locked_maps_face_their_parent();
     test_cached_trail_points_match_uncached_exactly();
+    test_corotating_cache_matches_300_body_saturn_and_tie_breaks();
     test_moving_sun_history_preserves_parent_relative_frames();
     test_encounter_probe_is_visible_and_frames_its_parent();
     test_parent_relative_history_vectors_and_magnification();
@@ -742,6 +1179,8 @@ int main(void)
     test_body_color_uses_catalog_id_not_name();
     test_vesta_color_uses_catalog_id_not_name();
     test_deimos_mimas_and_uranian_moons_use_honest_albedo_colors();
+    test_dwarf_planet_albedo_colors();
+    test_corotating_trail_frame_preserves_l4_and_falls_back_cleanly();
     test_trail_rendering_keeps_long_runs_bounded();
     puts("test_renderer passed");
     return 0;

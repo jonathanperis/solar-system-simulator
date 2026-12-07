@@ -1,15 +1,26 @@
 #ifndef SOLAR_PHYSICS_H
 #define SOLAR_PHYSICS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 #include "body.h"
 #include "vec3d.h"
 
-typedef enum PhysicsIntegrator { PHYSICS_VERLET, PHYSICS_EULER } PhysicsIntegrator;
+typedef enum PhysicsIntegrator { PHYSICS_VERLET, PHYSICS_EULER, PHYSICS_YOSHIDA4 = 2 } PhysicsIntegrator;
 
+const char *physics_integrator_name(PhysicsIntegrator method);
 void physics_step_with_integrator(Body *bodies, size_t body_count, double dt_seconds, PhysicsIntegrator method);
 void physics_step_euler_from_accelerations(Body *bodies, size_t body_count, double dt_seconds);
+/* 3-stage 4th-order symplectic Yoshida composition (S_2(w1*dt) o S_2(w0*dt) o
+ * S_2(w1*dt)); requires valid entry accelerations and leaves them current. */
+void physics_step_yoshida4_from_accelerations(Body *bodies, size_t body_count, double dt_seconds);
+/* Lesson-only 1PN Schwarzschild correction (V3/A93): default Newtonian
+ * physics_compute_accelerations stays unmodified; callers add this only when
+ * SimulationClock.relativistic_1pn is explicitly enabled. */
+void physics_add_1pn_schwarzschild(Body *bodies, size_t body_count);
+void physics_step_clock_from_accelerations(Body *bodies, size_t body_count, double dt_seconds,
+    PhysicsIntegrator method, bool relativistic_1pn);
 
 Vec3d gravitational_acceleration_from(const Body *target, const Body *source);
 /* Extra acceleration of `moon` from `primary`'s J2 oblateness (zero unless the

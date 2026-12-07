@@ -168,6 +168,44 @@ static void test_strict_descriptor_parsing_and_empty_point_guard(void)
     }
 }
 
+static void test_yoshida4_and_new_lessons_in_comparison(void)
+{
+    LabConfiguration config, parsed;
+    assert(lab_configuration_parse("SOLAR_LAB_V1 eccentric 1 verlet 600 none yoshida4 600 none 3600 864000", &config));
+    assert(config.integrator[0] == PHYSICS_VERLET && config.integrator[1] == PHYSICS_YOSHIDA4);
+    char serialized[SOLAR_LAB_CONFIG_BYTES];
+    assert(lab_configuration_format(&config, serialized, sizeof(serialized)));
+    assert(strstr(serialized, "yoshida4") != NULL);
+    assert(lab_configuration_parse(serialized, &parsed));
+    assert(parsed.integrator[1] == PHYSICS_YOSHIDA4);
+
+    /* Core and family scenes keep fixed 15 s Verlet and reject yoshida4. */
+    assert(!lab_configuration_parse("SOLAR_LAB_V1 core 1 yoshida4 15 none verlet 15 none 3600 86400", &parsed));
+    assert(!lab_configuration_parse("SOLAR_LAB_V1 saturn-system 1 yoshida4 15 none verlet 15 none 3600 86400", &parsed));
+
+    ComparisonRun run = {0};
+    assert(comparison_start(&run, &config));
+    while (!run.complete && !run.failed) comparison_advance(&run, 2048);
+    assert(!run.failed);
+    assert(run.latest.run[1][LAB_PHASE_ERROR_DEG] < run.latest.run[0][LAB_PHASE_ERROR_DEG] * 1e-4);
+    assert(run.latest.run[1][LAB_REFERENCE_ERROR_M] < run.latest.run[0][LAB_REFERENCE_ERROR_M] * 1e-4);
+    comparison_destroy(&run);
+
+    const char *new_configs[] = {
+        "SOLAR_LAB_V1 j2-precession 1 verlet 15 none yoshida4 15 none 3600 7200",
+        "SOLAR_LAB_V1 lagrange 1 verlet 300 none yoshida4 300 none 3600 7200",
+        "SOLAR_LAB_V1 transfer 1 verlet 300 none yoshida4 300 none 3600 7200",
+        "SOLAR_LAB_V1 gr-precession 1 verlet 300 none yoshida4 300 none 3600 7200",
+    };
+    for (size_t i = 0; i < sizeof(new_configs) / sizeof(new_configs[0]); ++i) {
+        assert(lab_configuration_parse(new_configs[i], &config));
+        assert(comparison_start(&run, &config));
+        while (!run.complete && !run.failed) comparison_advance(&run, 2048);
+        assert(!run.failed && run.sample_index == 2);
+        comparison_destroy(&run);
+    }
+}
+
 int main(void)
 {
     test_strict_descriptor_parsing_and_empty_point_guard();
@@ -177,6 +215,7 @@ int main(void)
     test_contact_withholds_reference_errors();
     test_configuration_round_trip_and_matched_bounded_runs();
     test_trace_is_bounded_and_missing_merged_subject_is_explicit();
+    test_yoshida4_and_new_lessons_in_comparison();
     puts("test_comparison passed");
     return 0;
 }

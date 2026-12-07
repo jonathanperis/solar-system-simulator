@@ -63,7 +63,7 @@ static int usage(FILE *stream)
 {
     fputs("solar-lab [--scene NAME] (use --lessons for available presets)\n"
         "  [--duration SECONDS | --days DAYS] [--dt SECONDS] [--sample SECONDS]\n"
-        "  [--integrator verlet|euler] [--velocity-factor F (lesson minimum..2)] [--collision none|bounce|merge] [--output FILE]\n"
+        "  [--integrator verlet|euler|yoshida4] [--velocity-factor F (lesson minimum..2)] [--collision none|bounce|merge] [--output FILE]\n"
         "  [--experiment FILE] | --compare FILE | --catalog [SCENE] | --events [--days DAYS] | --lessons | --version | --help\n"
         "Defaults: circular, 86400 s duration, 15 s step, 3600 s samples, Verlet.\n"
         "Duration and sample spacing must be whole multiples of dt. Core/catalog use 15 s Verlet.\n"
@@ -207,8 +207,10 @@ int main(int argc, char **argv)
             for (int j = 0; j < LESSON_COUNT; ++j) if (!strcmp(value, lesson_name((LessonPreset)j))) lesson = (LessonPreset)j;
             if (lesson == LESSON_COUNT) return usage(stderr);
         } else if (!strcmp(key, "--integrator")) {
-            if (strcmp(value, "verlet") && strcmp(value, "euler")) return usage(stderr);
-            method = !strcmp(value, "euler") ? PHYSICS_EULER : PHYSICS_VERLET;
+            method = (PhysicsIntegrator)-1;
+            for (int m = PHYSICS_VERLET; m <= PHYSICS_YOSHIDA4; ++m)
+                if (!strcmp(value, physics_integrator_name((PhysicsIntegrator)m))) method = (PhysicsIntegrator)m;
+            if ((int)method < 0) return usage(stderr);
         } else if (!strcmp(key, "--collision")) {
             explicit_collision = true; collision = (CollisionMode)-1;
             for (int mode = COLLISION_NONE; mode <= COLLISION_MERGE; ++mode)
@@ -262,6 +264,7 @@ int main(int argc, char **argv)
     /* Stream samples instead of retaining a series. No graphics or wall clock
      * enters this run: ticks are the sole source of simulation time. */
     physics_compute_accelerations(session.system.bodies, session.system.body_count);
+    if (session.clock.relativistic_1pn) physics_add_1pn_schwarzschild(session.system.bodies, session.system.body_count);
     for (uint64_t tick = 1; ok && tick <= total_ticks; ++tick) {
         simulation_session_advance_tick(&session, false);
         if (tick % sample_ticks == 0 || tick == total_ticks) {

@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "app/simulation_session.h"
 #include "sim/collisions.h"
@@ -252,6 +253,189 @@ static void test_pluto_charon_lesson_orbits_a_point_outside_pluto(void)
     assert(lesson_reference_position(&pair, 1, 86400, &relative));
 }
 
+static void test_new_lesson_metadata_and_bounds(void)
+{
+    assert(LESSON_DART == 19);
+    assert(LESSON_J2_PRECESSION == 20 && LESSON_LAGRANGE == 21 && LESSON_TRANSFER == 22 &&
+           LESSON_GR_PRECESSION == 23 && LESSON_COUNT == 24);
+    const struct {
+        LessonPreset preset;
+        const char *name;
+        size_t subject;
+        double min_low, min_high;
+        bool has_reference;
+    } cases[] = {
+        {LESSON_J2_PRECESSION, "j2-precession", 1, 0.88, 0.90, true},
+        {LESSON_LAGRANGE, "lagrange", 2, 0.10, 0.10, false},
+        {LESSON_TRANSFER, "transfer", 3, 0.10, 0.10, false},
+        {LESSON_GR_PRECESSION, "gr-precession", 1, 0.15, 0.17, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        LessonPreset p = cases[i].preset;
+        assert(strcmp(lesson_name(p), cases[i].name) == 0);
+        assert(!lesson_is_scene(p));
+        assert(!lesson_starts_at_epoch(p));
+        assert(lesson_monitors_contact(p));
+        assert(lesson_default_step(p) == 15.0);
+        assert(lesson_subject_index(p) == cases[i].subject);
+        double minimum = lesson_minimum_velocity_factor(p);
+        assert(minimum >= cases[i].min_low && minimum <= cases[i].min_high);
+        SolarSystem system;
+        assert(lesson_create(p, 1.0, &system));
+        Vec3d relative;
+        assert(lesson_reference_position(&system, cases[i].subject, 3600.0, &relative) == cases[i].has_reference);
+        if (minimum > 0.1) assert(!lesson_create(p, minimum - 0.01, &system));
+    }
+}
+
+static void test_j2_precession_lesson_matches_secular_nodal_rate(void)
+{
+    SimulationSession session = simulation_session_create();
+    assert(simulation_session_start_lesson(&session, LESSON_J2_PRECESSION, 1.0, PHYSICS_VERLET, 15.0));
+    assert(!session.clock.relativistic_1pn);
+    const Body *earth = &session.system.bodies[0];
+    assert(earth->id == BODY_ID_EARTH && earth->j2 == SOLAR_EARTH_J2 && earth->j2_radius_m == SOLAR_EARTH_RADIUS_M);
+    assert(earth->pole.x == 0.0 && earth->pole.y == 1.0 && earth->pole.z == 0.0);
+
+    const double a = 1.5 * SOLAR_EARTH_RADIUS_M, e = 0.05, inc = acos(-1.0) / 4.0;
+    const double mu = SOLAR_G * SOLAR_EARTH_MASS_KG;
+    const double p = a * (1.0 - e * e), n = sqrt(mu / (a * a * a));
+    const double expected = -1.5 * n * SOLAR_EARTH_J2 * (SOLAR_EARTH_RADIUS_M / p) * (SOLAR_EARTH_RADIUS_M / p) * cos(inc);
+
+    const int days = 20;
+    double first = 0.0, previous = 0.0, unwrapped = 0.0;
+    for (int day = 0; day <= days; ++day) {
+        Vec3d r = vec3d_sub(session.system.bodies[1].position_m, session.system.bodies[0].position_m);
+        Vec3d v = vec3d_sub(session.system.bodies[1].velocity_mps, session.system.bodies[0].velocity_mps);
+        Vec3d h = vec3d_cross(r, v);
+        Vec3d node = vec3d_cross((Vec3d){0, 1, 0}, h);
+        double angle = atan2(-node.z, node.x);
+        if (day == 0) first = previous = unwrapped = angle;
+        else {
+            unwrapped += atan2(sin(angle - previous), cos(angle - previous));
+            previous = angle;
+        }
+        for (int i = 0; i < 5760 && day < days; ++i) simulation_session_advance_tick(&session, false);
+    }
+    double measured = (unwrapped - first) / (days * SOLAR_DAY_SECONDS);
+    assert(measured < 0.0 && fabs(measured / expected - 1.0) < 0.01);
+    assert(session.clock.contact_tick == 0);
+    simulation_session_destroy(&session);
+}
+
+static void test_lagrange_l4_trojan_librates_around_l4(void)
+{
+    SimulationSession session = simulation_session_create();
+    assert(simulation_session_start_lesson(&session, LESSON_LAGRANGE, 1.0, PHYSICS_YOSHIDA4, 3600.0));
+    assert(session.system.body_count == 3 && session.system.bodies[2].mass_kg == 0.0);
+    PhysicsDiagnostics diag = physics_diagnostics(&session.system);
+    assert(diag.isolated && vec3d_length(diag.center_of_mass_m) < 1e-4);
+    assert(vec3d_length(diag.momentum_kg_mps) < 1e-9 * SOLAR_JUPITER_MASS_KG * 13000.0);
+    assert(isnan(lesson_resonant_angle_degrees(&session.system)));
+
+    /* Run 100 years (at dt = 3600 s with Yoshida4) and verify tadpole libration around L4 (+60 deg). */
+    double min_deg = 1e9, max_deg = -1e9, min_r = 1e30, max_r = 0.0;
+    const double rad2deg = 180.0 / acos(-1.0);
+    const int total_steps = 100 * 365 * 24;
+    for (int step = 0; step <= total_steps; ++step) {
+        if (step % 240 == 0) {
+            Vec3d sj = vec3d_sub(session.system.bodies[1].position_m, session.system.bodies[0].position_m);
+            Vec3d st = vec3d_sub(session.system.bodies[2].position_m, session.system.bodies[0].position_m);
+            double th_j = atan2(-sj.z, sj.x), th_t = atan2(-st.z, st.x);
+            double rel_deg = atan2(sin(th_t - th_j), cos(th_t - th_j)) * rad2deg;
+            if (step == 0) assert(fabs(rel_deg - 65.0) < 1e-9);
+            if (rel_deg < min_deg) min_deg = rel_deg;
+            if (rel_deg > max_deg) max_deg = rel_deg;
+            double r_ratio = vec3d_length(st) / SOLAR_JUPITER_SEMI_MAJOR_AXIS_M;
+            if (r_ratio < min_r) min_r = r_ratio;
+            if (r_ratio > max_r) max_r = r_ratio;
+        }
+        if (step < total_steps) simulation_session_advance_tick(&session, false);
+    }
+    assert(min_deg > 50.0 && min_deg < 58.0);
+    assert(max_deg > 62.0 && max_deg < 70.0);
+    assert(min_r > 0.99 && max_r < 1.01);
+    assert(session.clock.contact_tick == 0);
+    simulation_session_destroy(&session);
+}
+
+static double run_transfer_min_mars_distance(double velocity_factor, uint64_t *contact_tick)
+{
+    SimulationSession session = simulation_session_create();
+    const double dt = 900.0;
+    assert(simulation_session_start_lesson(&session, LESSON_TRANSFER, velocity_factor, PHYSICS_VERLET, dt));
+    assert(session.system.body_count == 4);
+    double a_t = 0.5 * (SOLAR_AU_METERS + SOLAR_MARS_SEMI_MAJOR_AXIS_M);
+    double t_h = acos(-1.0) * sqrt(a_t * a_t * a_t / (SOLAR_G * SOLAR_SUN_MASS_KG));
+    int steps = (int)llround(1.05 * t_h / dt);
+    double min_mars = 1e30;
+    for (int s = 0; s < steps; ++s) {
+        simulation_session_advance_tick(&session, false);
+        double d = vec3d_length(vec3d_sub(session.system.bodies[3].position_m, session.system.bodies[2].position_m));
+        if (d < min_mars) min_mars = d;
+    }
+    *contact_tick = session.clock.contact_tick;
+    simulation_session_destroy(&session);
+    return min_mars;
+}
+
+static void test_transfer_lesson_hits_mars_at_hohmann_speed_and_misses_otherwise(void)
+{
+    uint64_t contact_ideal = 1, contact_slow = 1, contact_fast = 1;
+    double hit = run_transfer_min_mars_distance(1.0, &contact_ideal);
+    double slow = run_transfer_min_mars_distance(0.95, &contact_slow);
+    double fast = run_transfer_min_mars_distance(1.05, &contact_fast);
+    assert(contact_ideal == 0 && contact_slow == 0 && contact_fast == 0);
+    assert(hit < 0.005 * SOLAR_MARS_SEMI_MAJOR_AXIS_M);
+    assert(slow > 0.20 * SOLAR_MARS_SEMI_MAJOR_AXIS_M);
+    assert(fast > 0.05 * SOLAR_MARS_SEMI_MAJOR_AXIS_M);
+}
+
+static double measure_mercury_precession_arcsec_per_century(bool with_1pn)
+{
+    SimulationSession session = simulation_session_create();
+    const double dt = 300.0;
+    assert(simulation_session_start_lesson(&session, LESSON_GR_PRECESSION, 1.0, PHYSICS_YOSHIDA4, dt));
+    assert(session.clock.relativistic_1pn);
+    if (!with_1pn) {
+        session.clock.relativistic_1pn = false;
+        physics_compute_accelerations(session.system.bodies, session.system.body_count);
+    }
+    const double mu = SOLAR_G * SOLAR_SUN_MASS_KG;
+    const double a = SOLAR_MERCURY_SEMI_MAJOR_AXIS_M;
+    const double period = 2.0 * acos(-1.0) * sqrt(a * a * a / mu);
+    const int orbits = 40;
+    const int steps = (int)llround(orbits * period / dt);
+    for (int s = 0; s < steps; ++s) simulation_session_advance_tick(&session, false);
+    const Body *merc = &session.system.bodies[1];
+    Vec3d r = merc->position_m, v = merc->velocity_mps;
+    Vec3d h = vec3d_cross(r, v);
+    Vec3d evec = vec3d_sub(vec3d_scale(vec3d_cross(v, h), 1.0 / mu), vec3d_scale(r, 1.0 / vec3d_length(r)));
+    double omega = atan2(-evec.z, evec.x);
+    double century_seconds = 100.0 * 365.25 * SOLAR_DAY_SECONDS;
+    double arcsec_per_rad = 180.0 / acos(-1.0) * 3600.0;
+    double rate = omega * (century_seconds / session.system.elapsed_seconds) * arcsec_per_rad;
+    simulation_session_destroy(&session);
+    return rate;
+}
+
+static void test_gr_precession_lesson_matches_schwarzschild_rate(void)
+{
+    const double c = 299792458.0;
+    const double mu = SOLAR_G * SOLAR_SUN_MASS_KG;
+    const double a = SOLAR_MERCURY_SEMI_MAJOR_AXIS_M, e = SOLAR_MERCURY_ECCENTRICITY;
+    const double period = 2.0 * acos(-1.0) * sqrt(a * a * a / mu);
+    const double century_seconds = 100.0 * 365.25 * SOLAR_DAY_SECONDS;
+    const double arcsec_per_rad = 180.0 / acos(-1.0) * 3600.0;
+    const double theory = (6.0 * acos(-1.0) * mu / (c * c * a * (1.0 - e * e))) * (century_seconds / period) * arcsec_per_rad;
+
+    double rate_1pn = measure_mercury_precession_arcsec_per_century(true);
+    double rate_newton = measure_mercury_precession_arcsec_per_century(false);
+    assert(fabs(theory - 42.98) < 0.02);
+    assert(fabs(rate_1pn - theory) < 0.05);
+    assert(fabs(rate_newton) < 0.01);
+}
+
 int main(void)
 {
     test_lessons_refuse_speeds_whose_orbit_enters_the_parent();
@@ -261,6 +445,11 @@ int main(void)
     test_barycentric_translation_and_force_decomposition();
     test_resonance_and_encounter_states_are_explicit_experiments();
     test_head_on_collision_conservation_and_reset();
+    test_new_lesson_metadata_and_bounds();
+    test_j2_precession_lesson_matches_secular_nodal_rate();
+    test_lagrange_l4_trojan_librates_around_l4();
+    test_transfer_lesson_hits_mars_at_hohmann_speed_and_misses_otherwise();
+    test_gr_precession_lesson_matches_schwarzschild_rate();
     puts("test_advanced_lessons passed");
     return 0;
 }

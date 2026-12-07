@@ -46,7 +46,12 @@ typedef enum BodyId {
     BODY_ID_DIDYMOS = 920065803,
     /* Horizons IDs of the Patroclus binary (primary body and Menoetius). */
     BODY_ID_MENOETIUS = 120000617,
-    BODY_ID_PATROCLUS = 920000617
+    BODY_ID_PATROCLUS = 920000617,
+    /* JPL SBDB / Horizons SPK IDs for the dwarf planets in the main scene. */
+    BODY_ID_CERES = 20000001,
+    BODY_ID_ERIS = 20136199,
+    BODY_ID_HAUMEA = 20136108,
+    BODY_ID_MAKEMAKE = 20136472
 } BodyId;
 
 typedef enum PhysicalQuality {

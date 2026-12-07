@@ -224,7 +224,7 @@ bool simulation_csv_begin(FILE *stream, const SimulationSession *session)
         "# velocity_factor: %.17g\n# frame: absolute simulation SI; (x, y, z) = J2000 ecliptic (X, Z, -Y), +y north\n"
         "# initial_energy_j: %.17g\n# energy_normalization_j: %.17g\n",
         solar_build_revision(), session->catalog_experiment ? "catalog" : lesson_name(session->lesson),
-        session->clock.integrator == PHYSICS_EULER ? "euler" : "verlet",
+        physics_integrator_name(session->clock.integrator),
         simulation_clock_step_seconds(&session->clock), session->velocity_factor,
         session->initial_energy_j, session->energy_scale_j);
     if (session->catalog_experiment) fprintf(stream, "# epoch_jd_tdb: %.1f\n", SOLAR_CATALOG_EPOCH_JD);

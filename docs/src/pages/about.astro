@@ -13,7 +13,9 @@ const sources = [
   ['Sun and inner-planet masses', 'DE440 GM / CODATA 2018 G (Sun–Mars; system GMs in small-body runs)', 'https://ssd.jpl.nasa.gov/astro_par.html'],
   ['Giant-planet masses', 'JPL Horizons planet-only GM (599, 699, 799, 899) / CODATA 2018 G', 'https://ssd.jpl.nasa.gov/horizons/'],
   ['Pluto mass and radius', 'Horizons 999 planet-only GM / G and mean radius (Brozovic & Jacobson 2024)', 'https://ssd.jpl.nasa.gov/horizons/'],
-  ['4 Vesta', 'JPL SBDB solution 36 GM / G and effective diameter', 'https://ssd-api.jpl.nasa.gov/sbdb.api?sstr=4%20Vesta&phys-par=1&full-prec=1'],
+  ['4 Vesta and 1 Ceres', 'JPL SBDB / Dawn GM / G and effective/mean radius', 'https://ssd-api.jpl.nasa.gov/sbdb.api?sstr=4%20Vesta&phys-par=1&full-prec=1'],
+  ['Eris, Haumea and Makemake', 'JPL dwarf-planet physical table (data/small_body_physical.json)', 'https://ssd.jpl.nasa.gov/planets/phys_par.html'],
+  ['Comets and interstellar visitors', 'JPL SBDB & Horizons JD 2461200.5 TDB snapshot (data/comets_snapshot.json)', 'https://ssd-api.jpl.nasa.gov/sbdb.api'],
   ['Starting positions', 'JPL Horizons vectors at JD 2461200.5 TDB (2026-06-09)', 'https://ssd.jpl.nasa.gov/horizons/'],
   ['Moon elements', 'JPL planetary satellite mean elements', 'https://ssd.jpl.nasa.gov/sats/elem/'],
   ['Moon masses and radii', 'JPL satellite physical parameters', 'https://ssd.jpl.nasa.gov/sats/phys_par/'],
@@ -49,9 +51,9 @@ const sources = [
     <ul>
       <li>State is SI: metres, kilograms, seconds, in double precision, in the J2000 ecliptic (simulation axes x, y, z = X, Z, −Y, so +y is ecliptic north).</li>
       <li>Gravity is Newtonian between point masses. Earth, Mars, Jupiter, Saturn, Uranus and Neptune add their J2 flattening for their own moons, and feel the reaction.</li>
-      <li>Time advances in fixed 15-second velocity-Verlet steps. Faster playback runs more steps per frame, never longer ones; if a device falls behind, the achieved speed is shown.</li>
-      <li>Every scene starts from the real sky of 2026-06-09, then follows only this model: a fixed Sun, no relativity, no tides, nothing outside the scene. It drifts from the real sky over time; it is not an ephemeris.</li>
-      <li>The solar-system scene holds {coreBodyCount} large bodies. Each giant planet, Pluto, Didymos and Patroclus also has a scene with every catalogued moon ({totalBodyCount} bodies in all).</li>
+      <li>Time in astronomy scenes advances in fixed 15-second velocity-Verlet steps. Guided lessons also offer 4th-order symplectic Yoshida-4 and Euler (plus the 1PN Schwarzschild term in the Mercury GR lesson only). Faster playback runs more steps per frame, never longer ones; if a device falls behind, the achieved speed is shown.</li>
+      <li>Every scene starts from the real sky of 2026-06-09, then follows only this model: a fixed Sun, no relativity (outside the explicit Mercury GR lesson), no tides, nothing outside the scene. It drifts from the real sky over time; it is not an ephemeris.</li>
+      <li>The solar-system scene holds {coreBodyCount} large bodies (the Sun, eight planets, Vesta, five dwarf planets Pluto, Ceres, Eris, Haumea and Makemake, Earth/Mars moons and 18 major moons). Each giant planet, Pluto, Didymos and Patroclus also has a scene with every catalogued moon ({totalBodyCount} bodies in all).</li>
       <li>Moons with no published mass are test particles: they feel gravity but exert none. Unknown radii are shown as Unknown and drawn as wire markers.</li>
       <li>Checks: Phobos keeps its phase within 1° of the analytic orbit over 100 days; scenes agree within 1% with half-size steps; J2 reproduces the textbook nodal precession within 2%.</li>
     </ul>
@@ -63,7 +65,7 @@ const sources = [
         <tbody>{sources.map(([what, source, href]) => <tr><td>{what}</td><td><a href={href}>{source}</a></td></tr>)}</tbody>
       </table>
     </div>
-    <p>Snapshots are pinned in <a href={`${repoUrl}/tree/main/data`}><code>data/</code></a> and checked offline on every build; refreshing them is an explicit, reviewed step. The small-body atlas holds {formatCount(smallBodyCatalogCount)} objects. <a href={`${repoUrl}/blob/main/data/README.md`}>Provenance and precision notes</a>.</p>
+    <p>Snapshots are pinned in <a href={`${repoUrl}/tree/main/data`}><code>data/</code></a> and checked offline on every build (<code>tools/comets_snapshot.py --check</code> verifies the 6 curated comets and interstellar visitors); refreshing them is an explicit, reviewed step. The small-body atlas holds {formatCount(smallBodyCatalogCount)} objects. <a href={`${repoUrl}/blob/main/data/README.md`}>Provenance and precision notes</a>.</p>
 
     <h2 id="code">Code</h2>
     <p>Physics in <code>src/sim/</code> never includes raylib; rendering in <code>src/render/</code> reads physical state and never writes it.</p>
@@ -86,7 +88,7 @@ const sources = [
     <dl class="glossary">
       <dt>Scale</dt><dd>Illustrative enlarges bodies and pushes each moon out past its enlarged planet by the same amount, so moons keep their true order and spacing; real uses physical sizes and distances. Switching morphs between them.</dd>
       <dt>Orbit guides</dt><dd>Each body's two-body ellipse about its parent, from its current position and velocity: where it would go if only its parent pulled on it.</dd>
-      <dt>Trails</dt><dd>The path each body actually took. Guide and trail separate slowly where other bodies perturb the orbit.</dd>
+      <dt>Trails</dt><dd>The path each body actually took, drawn around its parent, the Sun, or co-rotating with its heaviest sibling (for example Jupiter in the L4 Trojan lesson). Guide and trail separate slowly where other bodies perturb the orbit.</dd>
       <dt>Surfaces</dt><dd>Planet maps by Solar System Scope; moon maps are USGS mosaics (maps without colour are tinted, unimaged edges feathered). The Moon, Mars and Mercury add relief from measured heights, exaggerated four times so it reads at the terminator. Airless bodies use lunar-Lambert regolith shading; Earth's clouds shade the ground and dim ocean glint and night city lights; dark sides catch faint planetshine (and Saturn's ringshine). Every map turns on its IAU spin axis.</dd>
       <dt>Shadows</dt><dd>Eclipses from the true geometry: they appear exactly when a moon's shadow really falls on its planet, or a planet's on a moon.</dd>
       <dt>Rings</dt><dd>Saturn's from a map; Uranus's, Neptune's and Jupiter's from NASA ring tables, as faint as reality in real scale. Dusty rings (Jupiter and Neptune) glow when backlit.</dd>
@@ -109,9 +111,9 @@ const sources = [
           <tr><td>Go back</td><td><kbd>Esc</kbd> steps out, <kbd>Backspace</kbd> or the browser's Back retraces</td></tr>
           <tr><td>Play</td><td><kbd>Space</kbd> pause, <kbd>N</kbd> step, <kbd>R</kbd> restart, <kbd>P</kbd> run to the present (the Date button picks any instant), <kbd>[</kbd> <kbd>]</kbd> speed, <kbd>M</kbd> contact mode</td></tr>
           <tr><td>Frame</td><td><kbd>F</kbd> system, <kbd>B</kbd> body, <kbd>V</kbd> scale, <kbd>A</kbd> camera rotation, <kbd>Y</kbd> follow an orbit, <kbd>U</kbd> tour, <kbd>W</kbd> view from Earth</td></tr>
-          <tr><td>Show</td><td><kbd>O</kbd> orbits, <kbd>T</kbd> trails, <kbd>X</kbd> vectors, <kbd>Q</kbd> asteroids, <kbd>S</kbd> constellations, <kbd>G</kbd> grid, <kbd>H</kbd> labels</td></tr>
+          <tr><td>Show</td><td><kbd>O</kbd> orbits, <kbd>T</kbd> trails (parent, Sun, co-rotating), <kbd>X</kbd> vectors, <kbd>Q</kbd> asteroids, <kbd>S</kbd> constellations, <kbd>G</kbd> grid, <kbd>H</kbd> labels</td></tr>
           <tr><td>Export &amp; help</td><td><kbd>E</kbd> download or save an SI CSV snapshot, <kbd>?</kbd> toggle Keys</td></tr>
-          <tr><td>Native app only</td><td><kbd>Tab</kbd> cycles bodies, <kbd>K</kbd> scenes, <kbd>L</kbd> lessons, <kbd>I</kbd> integrator, <kbd>D</kbd> step size, <kbd>-</kbd> <kbd>=</kbd> initial speed</td></tr>
+          <tr><td>Native app only</td><td><kbd>Tab</kbd> cycles bodies, <kbd>K</kbd> scenes, <kbd>L</kbd> lessons, <kbd>I</kbd> integrator (Verlet, Euler, Yoshida-4), <kbd>D</kbd> step size, <kbd>-</kbd> <kbd>=</kbd> initial speed</td></tr>
         </tbody>
       </table>
     </div>

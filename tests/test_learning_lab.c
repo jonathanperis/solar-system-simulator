@@ -57,14 +57,19 @@ static double circular_error(int steps, PhysicsIntegrator method, double *energy
 
 static void test_verlet_convergence_and_euler_comparison(void)
 {
-    double coarse_energy, fine_energy, euler_energy;
+    double coarse_energy, fine_energy, euler_energy, y4_coarse_energy, y4_fine_energy;
     double coarse = circular_error(100, PHYSICS_VERLET, &coarse_energy);
     double fine = circular_error(200, PHYSICS_VERLET, &fine_energy);
     double euler = circular_error(100, PHYSICS_EULER, &euler_energy);
+    double y4_coarse = circular_error(50, PHYSICS_YOSHIDA4, &y4_coarse_energy);
+    double y4_fine = circular_error(100, PHYSICS_YOSHIDA4, &y4_fine_energy);
     assert(coarse / fine > 3.9 && coarse / fine < 4.1);
     assert(fine_energy < coarse_energy && coarse_energy < 1e-7);
     assert(euler > coarse * 10 && euler_energy > coarse_energy * 100);
-    printf("Verlet step-halving position ratio %.6f; Euler energy error %.6g\n", coarse / fine, euler_energy);
+    assert(y4_coarse / y4_fine > 14.5 && y4_coarse / y4_fine < 17.5);
+    assert(y4_fine < fine * 0.02 && y4_fine_energy < y4_coarse_energy && y4_fine_energy < 1e-13);
+    printf("Verlet step-halving position ratio %.6f; Yoshida4 ratio %.6f; Euler energy error %.6g\n",
+        coarse / fine, y4_coarse / y4_fine, euler_energy);
 }
 
 int main(void)

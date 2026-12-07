@@ -30,6 +30,8 @@ const lessons = [
   ['inclined', 250 * day, 'scene'], ['earth-moon', 25 * day, 'system'], ['pluto-charon', 6 * day, 'lesson'],
   ['dart', 1 * day, 'lesson'], ['phobos', 0.6 * day, 'system'], ['barycentric-core', 400 * day, 'scene'],
   ['resonance', 900 * day, 'scene'], ['encounter', 3 * day, 'system'], ['collision', 400, 'lesson'],
+  ['j2-precession', 1 * day, 'lesson'], ['lagrange', 500 * day, 'lesson'], ['transfer', 220 * day, 'scene'],
+  ['gr-precession', 150 * day, 'scene'],
 ];
 
 mkdirSync(out, { recursive: true });

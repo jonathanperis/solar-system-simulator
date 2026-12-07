@@ -36,6 +36,8 @@ typedef struct SimulationClock {
      * even when no sampled position is inside. Lesson errors are withheld. */
     bool monitor_contact;
     uint64_t contact_tick;
+    /* Lesson-only 1PN Schwarzschild teaching correction (LESSON_GR_PRECESSION). */
+    bool relativistic_1pn;
 } SimulationClock;
 
 double simulation_clock_step_seconds(const SimulationClock *clock);

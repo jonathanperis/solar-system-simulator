@@ -42,6 +42,26 @@ class HeadlessLab(unittest.TestCase):
         euler = self.run_lab(*args, "--integrator", "euler")
         self.assertEqual(euler.returncode, 0, euler.stderr)
         self.assertNotEqual(euler.stdout, a.stdout)
+        yoshida = self.run_lab(*args, "--integrator", "yoshida4")
+        self.assertEqual(yoshida.returncode, 0, yoshida.stderr)
+        self.assertIn("# integrator: yoshida4", yoshida.stdout)
+        self.assertNotEqual(yoshida.stdout, a.stdout)
+
+    def test_new_lessons_list_and_run_in_cli(self):
+        listed = self.run_lab("--lessons")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        names = listed.stdout.splitlines()
+        self.assertEqual(names[-4:], ["j2-precession", "lagrange", "transfer", "gr-precession"])
+        for scene in names[-4:]:
+            with self.subTest(scene=scene):
+                result = self.run_lab("--scene", scene, "--integrator", "yoshida4", "--duration", "300", "--dt", "15", "--sample", "300")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"# scene: {scene}", result.stdout)
+                self.assertIn("# integrator: yoshida4", result.stdout)
+        bad_core = self.run_lab("--scene", "core", "--integrator", "yoshida4")
+        self.assertNotEqual(bad_core.returncode, 0)
+        self.assertEqual(bad_core.stdout, "")
+        self.assertTrue(bad_core.stderr)
 
     def test_invalid_or_unaligned_inputs_fail_without_csv(self):
         for args in [("--dt", "nan"), ("--duration", "31"), ("--sample", "14"),

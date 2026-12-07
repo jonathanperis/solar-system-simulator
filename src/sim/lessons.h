@@ -13,6 +13,9 @@ typedef enum LessonPreset {
     LESSON_PLUTO_SYSTEM, LESSON_DIDYMOS_SYSTEM, LESSON_PATROCLUS_SYSTEM,
     /* Two-body lessons on small-body binaries (SPEC A96). */
     LESSON_PLUTO_CHARON, LESSON_DART,
+    /* Canonical mechanics lessons: oblate J2 precession, L4 Trojan libration,
+     * Earth-Mars Hohmann transfer, and Mercury 1PN Schwarzschild precession. */
+    LESSON_J2_PRECESSION, LESSON_LAGRANGE, LESSON_TRANSFER, LESSON_GR_PRECESSION,
     LESSON_COUNT, LESSON_CATALOG = -1
 } LessonPreset;
 

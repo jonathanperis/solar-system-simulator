@@ -94,9 +94,15 @@ bool lab_configuration_parse(const char *text, LabConfiguration *config)
     if (candidate.lesson == LESSON_CATALOG || !parse_decimal(tokens[1], &candidate.velocity_factor)) return false;
     for (size_t side = 0; side < 2; ++side) {
         size_t base = 2 + side * 3;
-        if (token_equals(tokens[base], "verlet")) candidate.integrator[side] = PHYSICS_VERLET;
-        else if (token_equals(tokens[base], "euler")) candidate.integrator[side] = PHYSICS_EULER;
-        else return false;
+        bool matched_integrator = false;
+        for (int method = PHYSICS_VERLET; method <= PHYSICS_YOSHIDA4; ++method) {
+            if (token_equals(tokens[base], physics_integrator_name((PhysicsIntegrator)method))) {
+                candidate.integrator[side] = (PhysicsIntegrator)method;
+                matched_integrator = true;
+                break;
+            }
+        }
+        if (!matched_integrator) return false;
         if (!parse_decimal(tokens[base + 1], &candidate.step_seconds[side])) return false;
         bool matched_collision = false;
         for (int mode = COLLISION_NONE; mode <= COLLISION_MERGE; ++mode) {
@@ -120,8 +126,8 @@ bool lab_configuration_format(const LabConfiguration *config, char *out, size_t 
     if (!lab_configuration_valid(config)) return false;
     int count = snprintf(out, size, "SOLAR_LAB_V1 %s %.17g %s %.17g %s %s %.17g %s %.17g %.17g\n",
         lesson_name(config->lesson), config->velocity_factor,
-        config->integrator[0] == PHYSICS_EULER ? "euler" : "verlet", config->step_seconds[0], collision_mode_name(config->collision[0]),
-        config->integrator[1] == PHYSICS_EULER ? "euler" : "verlet", config->step_seconds[1], collision_mode_name(config->collision[1]),
+        physics_integrator_name(config->integrator[0]), config->step_seconds[0], collision_mode_name(config->collision[0]),
+        physics_integrator_name(config->integrator[1]), config->step_seconds[1], collision_mode_name(config->collision[1]),
         config->sample_seconds, config->duration_seconds);
     return count >= 0 && (size_t)count < size;
 }

@@ -158,7 +158,7 @@ test('3D controls export the same SI snapshot across render scales', async ({ pa
   await expect(page.locator('[data-active-scene]')).toContainText('Head-on collisions');
   await factor.fill('1');
   await page.getByRole('button', { name: 'Load', exact: true }).click();
-  await expect(page.locator('[data-active-scene]')).toContainText('32 active bodies');
+  await expect(page.locator('[data-active-scene]')).toContainText('36 active bodies');
   await expect(timestep).toHaveValue('15');
   await openSheet('Data');
   await page.getByRole('button', { name: 'Step +15 s', exact: true }).click();
@@ -202,7 +202,7 @@ test('Learn links open telescope views of the simulated sky (SPEC A148)', async 
 test('Learn lesson Compare bridges open /learn/compare/?lab= with the matching preset', async ({ page }) => {
   await page.goto(`${base}learn/`);
   const compareLinks = page.locator('.lessons a.lesson-compare');
-  await expect(compareLinks).toHaveCount(12);
+  await expect(compareLinks).toHaveCount(16);
   await page.locator('.lessons li', { hasText: 'How did DART move an asteroid?' }).getByRole('link', { name: 'Compare', exact: true }).click();
   await expect(page).toHaveURL(/\/learn\/compare\/\?lab=/);
   await expect(page.locator('[data-lab-status]')).toContainText('Shared configuration loaded');
@@ -211,12 +211,12 @@ test('Learn lesson Compare bridges open /learn/compare/?lab= with the matching p
   await expect(page.getByRole('status')).toHaveText('Comparison complete.');
 });
 
-test('comparison lab offers 9 guided challenges and keeps controls plus top plots above the fold at 1440x900', async ({ page }) => {
+test('comparison lab offers 13 guided challenges and keeps controls plus top plots above the fold at 1440x900', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`${base}learn/compare/`);
   await expect(page.locator('[data-lab-status]')).toContainText('Comparison lab ready');
   const challengeOptions = page.locator('select[name="challenge"] option');
-  await expect(challengeOptions).toHaveCount(9);
+  await expect(challengeOptions).toHaveCount(13);
 
   for (const [id, pattern] of [
     ['collision', /Collisions: A 1.*kinetic loss 1\.0000e\+3 J/],
@@ -267,4 +267,37 @@ test('two-body lessons open framed on their pair, not 0.2 AU away (SPEC B60)', a
     await expect.poll(async () => Number(((await page.locator('[data-runtime-camera]').textContent()) ?? '').split('·')[1]?.trim().split(' ')[0]))
       .toBeLessThan(2);
   }
+});
+
+test('Yoshida-4 runs in comparison lab, Lagrange defaults to co-rotating trails, and Learn launches comets', async ({ page }) => {
+  await page.goto(`${base}learn/compare/`);
+  await expect(page.locator('[data-lab-status]')).toContainText('Comparison lab ready');
+  await page.getByLabel('Guided challenges').selectOption('j2');
+  await page.getByRole('button', { name: 'Load challenge' }).click();
+  await expect(page.getByLabel('Integrator B')).toHaveValue('yoshida4');
+  await page.getByRole('button', { name: 'Start comparison', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Comparison complete.');
+  await expect(page.locator('[data-displayed-definition]')).toContainText('yoshida4');
+  await expect(page.locator('[data-challenge-feedback]')).toContainText('Departure from point-mass Kepler reference');
+
+  await page.goto(`${base}?lesson=lagrange`);
+  await expect(page.locator('[data-lesson-strip]')).toBeVisible({ timeout: 30000 });
+  await expect(page.locator('[data-active-scene]')).toContainText('L4 Trojan libration');
+  await page.getByRole('button', { name: 'View', exact: true }).click();
+  const corotating = page.getByRole('button', { name: 'Co-rotating', exact: true });
+  await expect(corotating).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Parent', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Parent', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(corotating).toHaveAttribute('aria-pressed', 'false');
+
+  await page.goto(`${base}learn/`);
+  await expect(page.locator('.comets')).toContainText('Non-gravitational outgassing caveat');
+  await page.locator('.comets tr', { hasText: '1P/Halley' }).getByRole('button', { name: 'Launch in simulator' }).click();
+  await expect(page).toHaveURL(new RegExp(`${base}\\?experiment=1$`));
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running', { timeout: 30000 });
+  await expect(page.locator('[data-experiment-status]')).toContainText('Prepared: 1 catalog bodies');
+  await page.getByRole('button', { name: 'Start prepared experiment', exact: true }).click();
+  await expect(page.locator('[data-experiment-status]')).toContainText('Catalog experiment started with 10 active bodies');
+  await expect(page.locator('[data-active-scene]')).toContainText('10 active bodies · Catalog epoch JD 2461200.5 TDB');
+  await expect(page.getByRole('combobox', { name: 'Body', exact: true, includeHidden: true }).locator('option', { hasText: '1P/Halley' })).toHaveCount(1);
 });

@@ -60,7 +60,7 @@ const plots = [
             {['A', 'B'].map(side => <section>
               <h2>Run {side}</h2>
               <div class="controls">
-                <label>Integrator {side}<select name={`method${side}`}><option value="verlet">Velocity-Verlet</option><option value="euler">Euler</option></select></label>
+                <label>Integrator {side}<select name={`method${side}`}><option value="verlet">Velocity-Verlet</option><option value="yoshida4">Yoshida-4 (4th-order symplectic)</option><option value="euler">Euler</option></select></label>
                 <label>Timestep {side} (seconds)<input name={`dt${side}`} type="number" min="0.01" max="3600" step="any" value={side === 'A' ? '300' : '150'} required /></label>
                 <label>Contact policy {side}<select name={`collision${side}`}><option value="none">None</option><option value="bounce">Elastic bounce</option><option value="merge">Inelastic merge</option></select></label>
               </div>

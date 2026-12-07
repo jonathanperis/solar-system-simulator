@@ -35,6 +35,8 @@ test('rejected comparison settings identify the responsible field without unrela
   assert.equal(comparisonInputIssue({ ...values, sample: '3600', scene: 'phobos', factor: '0.73' }, 0.73), undefined);
   assert.equal(comparisonInputIssue({ ...values, scene: 'collision', dtA: '1' }).field, 'dtA');
   assert.equal(comparisonInputIssue({ ...values, scene: 'core', sample: '3600' }).field, 'dtA');
+  assert.equal(comparisonInputIssue({ ...values, scene: 'core', dtA: '15', dtB: '15', methodB: 'yoshida4', sample: '3600' }).field, 'methodB');
+  assert.equal(comparisonInputIssue({ ...values, scene: 'lagrange', methodA: 'verlet', methodB: 'yoshida4', dtA: '3600', dtB: '3600', sample: '864000', duration: '315360000' }), undefined);
 });
 
 test('shared-link revisions are shown only when they look like a commit hash', () => {
@@ -78,11 +80,11 @@ test('plotBounds clamps floating-point noise on flat curves without distorting r
   assert.ok(Math.abs((traj[1] - traj[0]) / (traj[3] - traj[2]) - 435 / 150) < 1e-9);
 });
 
-test('guidedChallenges exposes all 9 presets with valid comparison descriptors and feedback', () => {
-  assert.equal(guidedChallenges.length, 9);
+test('guidedChallenges exposes all 13 presets with valid comparison descriptors and feedback', () => {
+  assert.equal(guidedChallenges.length, 13);
   assert.deepEqual(
     guidedChallenges.map(item => item.id),
-    ['timestep', 'escape', 'momentum', 'phase', 'scale', 'resonance', 'encounter', 'collision', 'dart']
+    ['timestep', 'escape', 'momentum', 'phase', 'scale', 'resonance', 'encounter', 'collision', 'dart', 'j2', 'lagrange', 'transfer', 'gr']
   );
   for (const challenge of guidedChallenges) {
     assert.ok(comparisonPresets[challenge.preset], `missing preset for ${challenge.id}`);
@@ -92,6 +94,9 @@ test('guidedChallenges exposes all 9 presets with valid comparison descriptors a
     assert.equal(guidedChallengeById(challenge.id), challenge);
   }
   assert.equal(guidedChallengeById('unknown-id').id, 'timestep');
+  for (const preset of ['j2-precession', 'lagrange', 'transfer', 'gr-precession']) {
+    assert.match(comparisonPresets[preset], /\byoshida4\b/);
+  }
 
   const emptySide = { phase_error_deg: 0.002, specific_energy_jpkg: -0.015, linear_momentum_kg_mps: 1e20,
     resonant_angle_deg: -144.78, minimum_distance_m: 1158.3, collision_count: 1, kinetic_loss_j: 0,
@@ -116,6 +121,22 @@ test('guidedChallenges exposes all 9 presets with valid comparison descriptors a
     challengeId: 'phase', activeDefinition: comparisonPresets.phobos, time: 8640000, difference: 1,
     values: [{ ...emptySide, contact_sphere_crossed: 1 }, emptySide], maxPhaseError: [NaN, 0.4]
   }), /Budget not demonstrated.*crossed the contact sphere/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'j2', activeDefinition: comparisonPresets['j2-precession'], time: 86400, difference: 12.5,
+    values: [{ ...emptySide, energy_change: 1e-10 }, { ...emptySide, phase_error_deg: 0.25, energy_change: 1e-13 }], maxPhaseError: [0.25, 0.25]
+  }), /Departure from point-mass Kepler reference:.*energy change/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'lagrange', activeDefinition: comparisonPresets.lagrange, time: 315360000, difference: 500,
+    values: [{ ...emptySide, radius_m: 7.78e11, energy_change: 1e-9 }, { ...emptySide, radius_m: 7.79e11, energy_change: 1e-13 }], maxPhaseError: [NaN, NaN]
+  }), /Trojan distance from Sun:.*A\/B discrepancy/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'transfer', activeDefinition: comparisonPresets.transfer, time: 25920000, difference: 15,
+    values: [{ ...emptySide, radius_m: 2.279e11, speed_mps: 24100 }, { ...emptySide, radius_m: 2.279e11, speed_mps: 24100 }], maxPhaseError: [NaN, NaN]
+  }), /Probe heliocentric radius:.*Compare factor 1\.0 against 0\.95/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'gr', activeDefinition: comparisonPresets['gr-precession'], time: 31536000, difference: 2,
+    values: [{ ...emptySide, energy_change: 1e-9 }, { ...emptySide, phase_error_deg: 1.2e-4, energy_change: 1e-14 }], maxPhaseError: [1.2e-4, 1.2e-4]
+  }), /Departure from Newtonian Kepler reference:.*energy change/);
 });
 
 test('plot crosshair helpers find nearest checkpoints, step cleanly, and format readouts', () => {

@@ -6,13 +6,13 @@
 #include "body.h"
 #include "satellite_catalog.h"
 
-/* Main scene inventory (V5, SPEC 2026-10-07 scene split): the large bodies.
- * Sun; Mercury, Venus, Earth, Moon, Mars, Phobos, Deimos, Vesta, Jupiter and
- * its 4 major moons; Saturn and 7; Uranus and 5; Neptune and Triton; the dwarf
- * planet Pluto and Charon. Every other moon lives only in its primary's family
- * scene. */
+/* Main scene inventory (V5, SPEC 2026-10-07 scene split + dwarf planets): the
+ * large bodies. Sun; Mercury, Venus, Earth, Moon, Mars, Phobos, Deimos, Vesta,
+ * Jupiter and its 4 major moons; Saturn and 7; Uranus and 5; Neptune and
+ * Triton; the dwarf planet Pluto and Charon; plus Ceres, Eris, Haumea and
+ * Makemake. Every other moon lives only in its primary's family scene. */
 #define SOLAR_MAJOR_MOON_COUNT 18
-#define SOLAR_CORE_SCENE_BODY_COUNT (14 + SOLAR_MAJOR_MOON_COUNT)
+#define SOLAR_CORE_SCENE_BODY_COUNT (18 + SOLAR_MAJOR_MOON_COUNT)
 /* A family scene: the Sun, the eight planets and one primary's complete moon
  * catalog (major moons first). Pluto, Didymos and Patroclus, which are not
  * planets, sit at index 9 ahead of their moons. Saturn's scene is the largest. */
@@ -41,6 +41,10 @@ Body solar_system_create_saturn_at_perihelion(void);
 Body solar_system_create_uranus_at_perihelion(void);
 Body solar_system_create_neptune_at_perihelion(void);
 Body solar_system_create_pluto_at_perihelion(void);
+Body solar_system_create_ceres_at_perihelion(void);
+Body solar_system_create_eris_at_perihelion(void);
+Body solar_system_create_haumea_at_perihelion(void);
+Body solar_system_create_makemake_at_perihelion(void);
 Body solar_system_create_didymos_at_perihelion(void);
 Body solar_system_create_patroclus_at_perihelion(void);
 SolarSystem solar_system_create_sun_only(void);
