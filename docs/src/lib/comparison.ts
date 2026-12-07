@@ -1,5 +1,5 @@
-import { comparisonPresets } from './lessonCatalog.ts';
-import { downloadText, errorMessage as messageOf } from './browser.ts';
+import { comparisonPresets, guidedChallengeById } from './lessonCatalog.ts';
+import { downloadText as download, errorMessage as messageOf } from './browser.ts';
 
 interface LabModule {
   ccall(name: string, result: string, types: string[], args: unknown[]): unknown;
@@ -17,6 +17,21 @@ interface LabModule {
   _lab_force(side: number, index: number, field: number): number;
 }
 type PlotPoint = { x: number; y: number };
+export interface PlotCheckpoint {
+  time: number;
+  a: PlotPoint;
+  b: PlotPoint;
+}
+export interface ChallengeFeedbackInput {
+  challengeId: string;
+  activeDefinition: string;
+  time: number;
+  difference: number;
+  values: [Record<string, number>, Record<string, number>];
+  maxPhaseError: [number, number];
+}
+
+export const DEFAULT_PLOT_READOUT = 'Hover or focus chart to inspect (t, A, B) values.';
 
 /** A shared link's `revision` parameter is untrusted text from the URL. Show
  * it only when it looks like a commit hash (optionally marked dirty). */
@@ -47,23 +62,152 @@ export function plotBounds(series: PlotPoint[][], trajectory: boolean): [number,
   return [xmin, xmax, ymin, ymax];
 }
 
-export function plotSegments(points: PlotPoint[], bounds: [number, number, number, number], wrap = false): string[] {
+export function plotPointToSvg(point: PlotPoint, bounds: [number, number, number, number]): PlotPoint {
   const [xmin, xmax, ymin, ymax] = bounds;
+  return {
+    x: 45 + 435 * (point.x - xmin) / (xmax - xmin || 1),
+    y: 175 - 150 * (point.y - ymin) / (ymax - ymin || 1)
+  };
+}
+
+export function plotSegments(points: PlotPoint[], bounds: [number, number, number, number], wrap = false): string[] {
   const segments: string[] = []; let current: string[] = []; let previous: number | undefined;
   const flush = () => { if (current.length) segments.push(current.join(' ')); current = []; };
   for (const point of points) {
     if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) { flush(); previous = undefined; continue; }
     if (wrap && previous !== undefined && Math.abs(point.y - previous) > 180) flush();
-    const x = 45 + 435 * (point.x - xmin) / (xmax - xmin || 1);
-    const y = 175 - 150 * (point.y - ymin) / (ymax - ymin || 1);
+    const { x, y } = plotPointToSvg(point, bounds);
     current.push(`${x.toFixed(2)},${y.toFixed(2)}`); previous = point.y;
   }
   flush(); return segments;
 }
 
-const download = downloadText;
+const finitePoint = (point: PlotPoint): boolean => Number.isFinite(point.x) && Number.isFinite(point.y);
+
+function checkpointVisible(checkpoint: PlotCheckpoint, singleSeries: boolean): boolean {
+  return finitePoint(checkpoint.a) || (!singleSeries && finitePoint(checkpoint.b));
+}
+
+export function nearestPlotIndex(
+  checkpoints: PlotCheckpoint[],
+  bounds: [number, number, number, number] | undefined,
+  svgX: number,
+  svgY: number,
+  trajectory: boolean,
+  singleSeries = false
+): number {
+  if (!bounds || !checkpoints.length) return -1;
+  let bestIndex = -1;
+  let bestDistance = Infinity;
+  for (let i = 0; i < checkpoints.length; i++) {
+    const candidates = singleSeries ? [checkpoints[i].a] : [checkpoints[i].a, checkpoints[i].b];
+    for (const candidate of candidates) {
+      if (!finitePoint(candidate)) continue;
+      const mapped = plotPointToSvg(candidate, bounds);
+      const distance = trajectory
+        ? Math.hypot(mapped.x - svgX, mapped.y - svgY)
+        : Math.abs(mapped.x - svgX);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestIndex = i;
+      }
+    }
+  }
+  return bestIndex;
+}
+
+export function stepPlotIndex(checkpoints: PlotCheckpoint[], current: number, delta: number, singleSeries = false): number {
+  const valid = checkpoints.reduce<number[]>((indices, point, index) => {
+    if (checkpointVisible(point, singleSeries)) indices.push(index);
+    return indices;
+  }, []);
+  if (!valid.length) return -1;
+  if (delta === -Infinity) return valid[0];
+  if (delta === Infinity) return valid[valid.length - 1];
+  const position = valid.indexOf(current);
+  if (position < 0) return valid[valid.length - 1];
+  const next = Math.max(0, Math.min(valid.length - 1, position + delta));
+  return valid[next];
+}
 
 const compact = (value: number) => Number.isFinite(value) ? value.toExponential(4) : 'Unavailable';
+
+const fieldUnitSuffix: Record<string, string> = {
+  radius_m: ' m',
+  speed_mps: ' m/s',
+  phase_error_deg: '°',
+  resonant_angle_deg: '°'
+};
+
+const formatReadoutTime = (seconds: number): string =>
+  Number.isFinite(seconds) ? `${Number.isInteger(seconds) ? seconds : Number(seconds.toPrecision(6))} s` : 'Unavailable';
+
+const formatScalarValue = (value: number, suffix: string): string =>
+  Number.isFinite(value) ? `${compact(value)}${suffix}` : 'Unavailable';
+
+export function formatPlotReadout(field: string, checkpoint: PlotCheckpoint, trajectoryUnits: 'm' | 'au' = 'm'): string {
+  const timeText = formatReadoutTime(checkpoint.time);
+  if (field === 'trajectory') {
+    const unit = trajectoryUnits === 'au' ? 'AU' : 'm';
+    const pair = (point: PlotPoint) => finitePoint(point) ? `(${compact(point.x)}, ${compact(point.y)}) ${unit}` : 'Unavailable';
+    return `t = ${timeText} · A: ${pair(checkpoint.a)} · B: ${pair(checkpoint.b)}`;
+  }
+  if (field === 'difference') {
+    return `t = ${timeText} · A–B: ${formatScalarValue(checkpoint.a.y, ' m')}`;
+  }
+  const suffix = fieldUnitSuffix[field] ?? '';
+  return `t = ${timeText} · A: ${formatScalarValue(checkpoint.a.y, suffix)} · B: ${formatScalarValue(checkpoint.b.y, suffix)}`;
+}
+
+// NaN means C withheld the maximum after a contact-sphere crossing: the
+// budget is then unproven, not exceeded.
+const phobosBudgetVerdict = (maximum: number): string => !Number.isFinite(maximum)
+  ? 'Budget not demonstrated: run A crossed a contact sphere; reduce A timestep and repeat.'
+  : maximum < 1 ? 'Budget met: below 1°.' : 'Budget exceeded: reduce A timestep and repeat.';
+
+const formatPhase = (degrees: number): string =>
+  Number.isFinite(degrees) ? `${degrees.toFixed(6)}°` : 'unavailable after a contact-sphere crossing';
+
+const challengeFeedbackHandlers: Record<string, (ctx: ChallengeFeedbackInput, scene: string, factor: number) => string> = {
+  timestep: (ctx, scene) => scene === 'circular'
+    ? `Analytical phase error: A ${compact(ctx.values[0].phase_error_deg)}°, B ${compact(ctx.values[1].phase_error_deg)}°. Compare both at this same time; small energy change alone does not prove accurate motion.`
+    : 'These measurements describe your selected preset. Load the circular-orbit question to compare timestep accuracy.',
+  phase: (ctx, scene, factor) => scene !== 'phobos' || factor !== 1
+    ? 'Load the Phobos challenge with initial speed factor 1 to measure its analytical phase error.'
+    : ctx.time < 8640000 ? 'Complete 100 simulated days before judging the phase budget.'
+    : `Run A maximum sampled phase error: ${formatPhase(ctx.maxPhaseError[0])}. ${phobosBudgetVerdict(ctx.maxPhaseError[0])} Run B: ${formatPhase(ctx.maxPhaseError[1])}.`,
+  escape: (ctx) =>
+    `Specific energy A: ${compact(ctx.values[0].specific_energy_jpkg)} J/kg. Negative is bound, positive unbound, near zero marginal. Repeat the escape preset at factors 0.99 and 1.01.`,
+  momentum: (ctx) =>
+    `Linear momentum magnitude A: ${compact(ctx.values[0].linear_momentum_kg_mps)} kg·m/s. Compare a moving-Sun or Earth–Moon run with the constrained core; interpret roundoff relative to the bodies' individual momenta.`,
+  scale: () =>
+    'Pause, export CSV, change the trajectory display units, then export again. The physical data should be identical. The 3D simulator also supports this check across illustrative/real scale.',
+  resonance: (ctx, scene) => scene === 'resonance'
+    ? `Resonant angle: A ${formatScalarValue(ctx.values[0].resonant_angle_deg, '°')}, B ${formatScalarValue(ctx.values[1].resonant_angle_deg, '°')}. Watch whether 3λ Jupiter − 2λ particle − ϖ librates or circulates across ±180° (wrap gaps are not physical jumps); try factor 1.05 to break the lock.`
+    : 'Load the resonance challenge to inspect the 3:2 resonant angle over 100 simulated years.',
+  encounter: (ctx, scene) => scene === 'encounter'
+    ? `Minimum distance: A ${compact(ctx.values[0].minimum_distance_m)} m, B ${compact(ctx.values[1].minimum_distance_m)} m; A/B discrepancy ${compact(ctx.difference)} m. Compare how fixed step size alters closest approach and deflection.`
+    : 'Load the encounter challenge to compare closest approach and deflection across step sizes.',
+  collision: (ctx, scene) => scene === 'collision'
+    ? `Collisions: A ${ctx.values[0].collision_count} (kinetic loss ${compact(ctx.values[0].kinetic_loss_j)} J, bodies ${ctx.values[0].body_count}), B ${ctx.values[1].collision_count} (kinetic loss ${compact(ctx.values[1].kinetic_loss_j)} J, bodies ${ctx.values[1].body_count}). Both conserve linear momentum; only elastic bounce preserves kinetic energy.`
+    : 'Load the collision challenge to compare elastic bounce against inelastic merge.',
+  dart: (ctx, scene) => scene === 'dart'
+    ? `Minimum Didymos–Dimorphos distance: A ${compact(ctx.values[0].minimum_distance_m)} m; analytical phase error A ${compact(ctx.values[0].phase_error_deg)}°, B ${compact(ctx.values[1].phase_error_deg)}°. Halving the Verlet step cuts error by ~4×; compare factor 0.985 against 1.0.`
+    : 'Load the DART challenge to measure Dimorphos’s inward-shifted orbit and step convergence.'
+};
+
+export function challengeFeedbackText(ctx: ChallengeFeedbackInput): string {
+  const parts = ctx.activeDefinition.trim().split(/\s+/);
+  const scene = parts[1] ?? '';
+  const factor = Number(parts[2]);
+  const handler = challengeFeedbackHandlers[ctx.challengeId] ?? challengeFeedbackHandlers.scale;
+  let text = handler(ctx, scene, factor);
+  const touched = [0, 1].filter(side => ctx.values[side].contact_sphere_crossed === 1).map(side => side ? 'B' : 'A');
+  if (touched.length) {
+    text += ` Run ${touched.join(' and ')}: a step's straight-line drift crossed the contact sphere (possibly a coarse-step artifact), so its analytical errors are withheld.`;
+  }
+  return text;
+}
 
 // Explain a rejected form at its field. C remains the authority for accepting
 // descriptors (including imported/shared ones); this is not a second validator.
@@ -88,6 +232,23 @@ export function comparisonInputIssue(values: Record<string, string>, minimumFact
   }
   if (!wholeTicks(duration, sample)) return { field: 'duration', message: `Duration must contain whole samples. Try ${Number((Math.ceil(duration / sample) * sample).toPrecision(12))} seconds.` };
   return undefined;
+}
+
+interface PlotChartState {
+  field: string;
+  trajectory: boolean;
+  singleSeries: boolean;
+  trajectoryUnits: 'm' | 'au';
+  bounds: [number, number, number, number] | undefined;
+  checkpoints: PlotCheckpoint[];
+  activeIndex: number;
+  hovered: boolean;
+  focused: boolean;
+  crosshair?: SVGGElement;
+  lineX?: SVGLineElement;
+  lineY?: SVGLineElement;
+  dotA?: SVGCircleElement;
+  dotB?: SVGCircleElement;
 }
 
 export async function mountComparison(root: HTMLElement): Promise<void> {
@@ -155,24 +316,140 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
   };
   const setStatus = (text: string) => { if (status.textContent !== text) status.textContent = text; };
 
-  const drawPlot = (svg: SVGSVGElement, series: PlotPoint[][], trajectory: boolean, wrap: boolean): void => {
+  const plotStates = new Map<SVGSVGElement, PlotChartState>();
+  const applyCrosshair = (svg: SVGSVGElement, state: PlotChartState): void => {
+    const figure = svg.closest('figure')!;
+    const readout = figure.querySelector<HTMLElement>('[data-plot-readout]')!;
+    if (!state.bounds || !state.checkpoints.length) {
+      state.crosshair?.setAttribute('visibility', 'hidden');
+      readout.textContent = 'Unavailable for the current preset or subject.';
+      return;
+    }
+    if ((!state.hovered && !state.focused) || state.activeIndex < 0 || state.activeIndex >= state.checkpoints.length) {
+      state.crosshair?.setAttribute('visibility', 'hidden');
+      readout.textContent = DEFAULT_PLOT_READOUT;
+      return;
+    }
+    const checkpoint = state.checkpoints[state.activeIndex];
+    const svgA = finitePoint(checkpoint.a) ? plotPointToSvg(checkpoint.a, state.bounds) : undefined;
+    const svgB = !state.singleSeries && finitePoint(checkpoint.b) ? plotPointToSvg(checkpoint.b, state.bounds) : undefined;
+    const anchor = svgA ?? svgB;
+    if (state.crosshair && anchor) {
+      state.crosshair.setAttribute('visibility', 'visible');
+      if (state.lineX) {
+        state.lineX.setAttribute('x1', anchor.x.toFixed(2));
+        state.lineX.setAttribute('x2', anchor.x.toFixed(2));
+      }
+      if (state.lineY) {
+        state.lineY.setAttribute('visibility', state.trajectory ? 'visible' : 'hidden');
+        if (state.trajectory) {
+          state.lineY.setAttribute('y1', anchor.y.toFixed(2));
+          state.lineY.setAttribute('y2', anchor.y.toFixed(2));
+        }
+      }
+      if (state.dotA) {
+        state.dotA.setAttribute('visibility', svgA ? 'visible' : 'hidden');
+        if (svgA) { state.dotA.setAttribute('cx', svgA.x.toFixed(2)); state.dotA.setAttribute('cy', svgA.y.toFixed(2)); }
+      }
+      if (state.dotB) {
+        state.dotB.setAttribute('visibility', svgB ? 'visible' : 'hidden');
+        if (svgB) { state.dotB.setAttribute('cx', svgB.x.toFixed(2)); state.dotB.setAttribute('cy', svgB.y.toFixed(2)); }
+      }
+    } else {
+      state.crosshair?.setAttribute('visibility', 'hidden');
+    }
+    readout.textContent = formatPlotReadout(state.field, checkpoint, state.trajectoryUnits);
+  };
+
+  root.querySelectorAll<SVGSVGElement>('[data-plot]').forEach(svg => {
+    const field = svg.dataset.plot!;
+    const state: PlotChartState = {
+      field,
+      trajectory: field === 'trajectory',
+      singleSeries: field === 'difference',
+      trajectoryUnits: 'm',
+      bounds: undefined,
+      checkpoints: [],
+      activeIndex: -1,
+      hovered: false,
+      focused: false
+    };
+    plotStates.set(svg, state);
+    const updateFromPointer = (event: PointerEvent) => {
+      if (!state.bounds || !state.checkpoints.length) return;
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const svgX = (event.clientX - rect.left) * 500 / rect.width;
+      const svgY = (event.clientY - rect.top) * 210 / rect.height;
+      const index = nearestPlotIndex(state.checkpoints, state.bounds, svgX, svgY, state.trajectory, state.singleSeries);
+      if (index >= 0) {
+        state.hovered = true;
+        state.activeIndex = index;
+        applyCrosshair(svg, state);
+      }
+    };
+    svg.addEventListener('pointerenter', updateFromPointer);
+    svg.addEventListener('pointermove', updateFromPointer);
+    svg.addEventListener('pointerleave', () => {
+      state.hovered = false;
+      if (!state.focused) state.activeIndex = -1;
+      applyCrosshair(svg, state);
+    });
+    svg.addEventListener('focus', () => {
+      state.focused = true;
+      if (state.activeIndex < 0 || state.activeIndex >= state.checkpoints.length) {
+        state.activeIndex = stepPlotIndex(state.checkpoints, -1, 0, state.singleSeries);
+      }
+      applyCrosshair(svg, state);
+    });
+    svg.addEventListener('blur', () => {
+      state.focused = false;
+      if (!state.hovered) state.activeIndex = -1;
+      applyCrosshair(svg, state);
+    });
+    svg.addEventListener('keydown', event => {
+      const deltaMap: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity };
+      if (!(event.key in deltaMap) || !state.bounds || !state.checkpoints.length) return;
+      event.preventDefault();
+      state.focused = true;
+      state.activeIndex = stepPlotIndex(state.checkpoints, state.activeIndex, deltaMap[event.key], state.singleSeries);
+      applyCrosshair(svg, state);
+    });
+  });
+
+  const drawPlot = (svg: SVGSVGElement, checkpoints: PlotCheckpoint[], series: PlotPoint[][], trajectory: boolean, wrap: boolean, units: 'm' | 'au'): void => {
     const bounds = plotBounds(series, trajectory);
     svg.replaceChildren();
+    const state = plotStates.get(svg)!;
+    state.bounds = bounds;
+    state.checkpoints = checkpoints;
+    state.trajectoryUnits = units;
+    state.crosshair = undefined;
     const range = svg.closest('figure')!.querySelector('[data-plot-range]')!;
-    if (!bounds) { range.textContent = 'Unavailable for the current preset or subject.'; return; }
+    if (!bounds) {
+      range.textContent = 'Unavailable for the current preset or subject.';
+      applyCrosshair(svg, state);
+      return;
+    }
     const [xmin, xmax, ymin, ymax] = bounds;
-    const node = (tag: string, attributes: Record<string, string>, text?: string) => {
+    const node = <K extends keyof SVGElementTagNameMap>(parent: Element, tag: K, attributes: Record<string, string>) => {
       const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
       Object.entries(attributes).forEach(([key, value]) => element.setAttribute(key, value));
-      if (text) element.textContent = text;
-      svg.append(element); return element;
+      parent.append(element); return element;
     };
-    node('path', { d: 'M45 25V175H480', fill: 'none', stroke: 'currentColor', 'stroke-opacity': '.4' });
-    series.forEach((points, side) => plotSegments(points, bounds, wrap).forEach(points => {
-      node('polyline', { points, fill: 'none', stroke: side ? '#9a3b17' : '#0e5682', 'stroke-width': '2',
+    node(svg, 'path', { d: 'M45 25V175H480', fill: 'none', stroke: 'currentColor', 'stroke-opacity': '.4' });
+    series.forEach((points, side) => plotSegments(points, bounds, wrap).forEach(pts => {
+      node(svg, 'polyline', { points: pts, fill: 'none', stroke: side ? '#9a3b17' : '#0e5682', 'stroke-width': '2',
         'stroke-dasharray': side ? '6 3' : 'none', 'data-series': side ? 'B' : 'A' });
     }));
+    const crosshair = node(svg, 'g', { 'data-crosshair': '', visibility: 'hidden', 'aria-hidden': 'true' });
+    state.crosshair = crosshair;
+    state.lineX = node(crosshair, 'line', { 'data-crosshair-x': '', y1: '25', y2: '175', stroke: 'currentColor', 'stroke-opacity': '.45', 'stroke-dasharray': '3 3' });
+    state.lineY = node(crosshair, 'line', { 'data-crosshair-y': '', x1: '45', x2: '480', stroke: 'currentColor', 'stroke-opacity': '.45', 'stroke-dasharray': '3 3', visibility: 'hidden' });
+    state.dotA = node(crosshair, 'circle', { 'data-crosshair-dot': 'A', r: '4', fill: '#0e5682', stroke: '#ffffff', 'stroke-width': '1.5', visibility: 'hidden' });
+    state.dotB = node(crosshair, 'circle', { 'data-crosshair-dot': 'B', r: '4', fill: '#9a3b17', stroke: '#ffffff', 'stroke-width': '1.5', visibility: 'hidden' });
     range.textContent = `Y: ${compact(ymin)} … ${compact(ymax)} · X: ${compact(xmin)} … ${compact(xmax)}`;
+    applyCrosshair(svg, state);
   };
 
   const render = (): void => {
@@ -183,6 +460,9 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
     root.querySelector('[data-plots]')?.toggleAttribute('data-empty', !drawable);
     const waiting = root.querySelector<HTMLElement>('[data-plots-waiting]');
     if (waiting) waiting.hidden = drawable;
+    if (!drawable) {
+      plotStates.forEach(state => { state.activeIndex = -1; state.hovered = false; });
+    }
     if (!count) return;
     const points = Array.from({ length: count }, (_, index) => ({
       time: lab._lab_point(index, 0, -1), difference: lab._lab_point(index, 0, -2),
@@ -194,7 +474,8 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
     root.querySelector('[data-matched-time]')!.textContent = `${latest.time} s`;
     root.querySelector('[data-retention]')!.textContent = `${count} points; retaining every ${lab._lab_status(6)} checkpoint(s), plus the latest endpoint.`;
     root.querySelector('[data-subject]')!.textContent = lab.UTF8ToString(lab._lab_subject());
-    const divisor = input('units').value === 'au' ? 149597870700 : 1;
+    const units = input('units').value === 'au' ? 'au' : 'm';
+    const divisor = units === 'au' ? 149597870700 : 1;
     root.querySelectorAll<SVGSVGElement>('[data-plot]').forEach(svg => {
       const field = svg.dataset.plot!, trajectory = field === 'trajectory';
       const series = [0, 1].map(side => points.map(point => ({
@@ -202,7 +483,12 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
         // Ecliptic Y is simulation -Z, so prograde orbits plot counterclockwise.
         y: trajectory ? -point.values[side].z_m / divisor : field === 'difference' ? point.difference : point.values[side][field]
       })));
-      drawPlot(svg, field === 'difference' ? [series[0]] : series, trajectory, field === 'resonant_angle_deg');
+      const checkpoints: PlotCheckpoint[] = points.map((point, index) => ({
+        time: point.time,
+        a: series[0][index],
+        b: series[1][index]
+      }));
+      drawPlot(svg, checkpoints, field === 'difference' ? [series[0]] : series, trajectory, field === 'resonant_angle_deg', units);
     });
     root.querySelector('[data-trajectory-units]')!.textContent = `Ecliptic-plane projection seen from north (X right, Y = −z up) in ${divisor === 1 ? 'meters' : 'AU'}; equal axis scale; prograde motion is counterclockwise. Parent-relative when a parent exists, otherwise inertial. Lines join recorded checkpoints; coarse sampling can obscure orbital loops.`;
     const table = root.querySelector<HTMLTableSectionElement>('[data-measurements]')!;
@@ -231,27 +517,14 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
       }
     }
     const feedback = root.querySelector<HTMLElement>('[data-challenge-feedback]')!;
-    const scene = activeDefinition.split(/\s+/)[1];
-    const touched = [0, 1].filter(side => latest.values[side].contact_sphere_crossed === 1).map(side => side ? 'B' : 'A');
-    // NaN means C withheld the maximum after a contact-sphere crossing: the
-    // budget is then unproven, not exceeded.
-    const budgetVerdict = (maximum: number) => !Number.isFinite(maximum)
-      ? 'Budget not demonstrated: run A crossed a contact sphere; reduce A timestep and repeat.'
-      : maximum < 1 ? 'Budget met: below 1°.' : 'Budget exceeded: reduce A timestep and repeat.';
-    const phase = (side: number) => Number.isFinite(lab._lab_status(7 + side)) ? `${lab._lab_status(7 + side).toFixed(6)}°` : 'unavailable after a contact-sphere crossing';
-    if (input('challenge').value === 'timestep') {
-      feedback.textContent = scene === 'circular' ? `Analytical phase error: A ${compact(latest.values[0].phase_error_deg)}°, B ${compact(latest.values[1].phase_error_deg)}°. Compare both at this same time; small energy change alone does not prove accurate motion.`
-        : 'These measurements describe your selected preset. Load the circular-orbit question to compare timestep accuracy.';
-    } else if (input('challenge').value === 'phase') {
-      feedback.textContent = scene !== 'phobos' || Number(activeDefinition.split(/\s+/)[2]) !== 1 ? 'Load the Phobos challenge with initial speed factor 1 to measure its analytical phase error.'
-        : latest.time < 8640000 ? 'Complete 100 simulated days before judging the phase budget.'
-        : `Run A maximum sampled phase error: ${phase(0)}. ${budgetVerdict(lab._lab_status(7))} Run B: ${phase(1)}.`;
-    } else if (input('challenge').value === 'escape') {
-      feedback.textContent = `Specific energy A: ${compact(latest.values[0].specific_energy_jpkg)} J/kg. Negative is bound, positive unbound, near zero marginal. Repeat the escape preset at factors 0.99 and 1.01.`;
-    } else if (input('challenge').value === 'momentum') {
-      feedback.textContent = `Linear momentum magnitude A: ${compact(latest.values[0].linear_momentum_kg_mps)} kg·m/s. Compare a moving-Sun or Earth–Moon run with the constrained core; interpret roundoff relative to the bodies' individual momenta.`;
-    } else feedback.textContent = 'Pause, export CSV, change the trajectory display units, then export again. The physical data should be identical. The 3D simulator also supports this check across illustrative/real scale.';
-    if (touched.length) feedback.textContent += ` Run ${touched.join(' and ')}: a step's straight-line drift crossed the contact sphere (possibly a coarse-step artifact), so its analytical errors are withheld.`;
+    feedback.textContent = challengeFeedbackText({
+      challengeId: input('challenge').value,
+      activeDefinition,
+      time: latest.time,
+      difference: latest.difference,
+      values: [latest.values[0], latest.values[1]],
+      maxPhaseError: [lab._lab_status(7), lab._lab_status(8)]
+    });
   };
 
   const schedule = () => { if (!frame) frame = requestAnimationFrame(tick); };
@@ -315,15 +588,11 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
     } catch (error) { setStatus(`${messageOf(error)} Previous configuration retained.`); }
   });
   root.querySelector('[data-load-challenge]')!.addEventListener('click', () => {
-    const choice = input('challenge').value;
-    fill(comparisonPresets[choice === 'phase' ? 'phobos' : choice === 'escape' ? 'escape' : choice === 'momentum' ? 'barycentric-core' : 'circular']);
-    root.querySelector('[data-question]')!.textContent = (input('challenge') as HTMLSelectElement).selectedOptions[0].text;
-    root.querySelector('[data-question-description]')!.textContent = choice === 'timestep' ? 'Run A calculates motion every 300 seconds; run B every 150 seconds. Which will stay closer to an ideal circular orbit?' : 'Change one variable, predict the outcome, then compare measurements at the same simulated time.';
-    root.querySelector('[data-challenge-feedback]')!.textContent = choice === 'timestep' ? 'Settings are ready. Start the comparison, then look at analytical phase error and energy change.' : choice === 'phase'
-      ? 'Goal: complete 100 simulated days with initial speed factor 1 and maximum sampled phase error below 1°. Reduce run A timestep; keep the initial conditions fixed.'
-      : choice === 'escape' ? 'Goal: run the escape preset at factors 0.99 and 1.01, then explain the specific-energy sign.'
-      : choice === 'momentum' ? 'Goal: compare momentum behavior in the moving-Sun and constrained core presets. Explain the external constraint and floating-point scale.'
-      : 'Goal: pause a completed run, export CSV, change display units, then verify the next CSV is identical.';
+    const challenge = guidedChallengeById(input('challenge').value);
+    fill(comparisonPresets[challenge.preset]);
+    root.querySelector('[data-question]')!.textContent = challenge.question;
+    root.querySelector('[data-question-description]')!.textContent = challenge.description;
+    root.querySelector('[data-challenge-feedback]')!.textContent = challenge.loadGoal;
     setStatus('Challenge loaded. Write a prediction, then start the comparison.');
   });
   panel.disabled = false;

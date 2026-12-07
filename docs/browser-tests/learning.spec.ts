@@ -32,6 +32,17 @@ test('comparison, save/share/import and display units retain reproducible C meas
   await expect(page.getByRole('status')).toHaveText('Comparison complete.');
   await expect(page.locator('[data-plot="trajectory"]')).toBeVisible();
   await expect(page.locator('[data-plot="trajectory"] [data-series]')).toHaveCount(2);
+  // Hovering and keyboard-stepping on plots move the crosshair and update exact (t, A, B) readouts.
+  const energySvg = page.locator('[data-plot="energy_change"]');
+  await energySvg.scrollIntoViewIfNeeded();
+  await energySvg.hover();
+  await expect(energySvg.locator('[data-crosshair]')).toHaveAttribute('visibility', 'visible');
+  await expect(page.locator('#plot-readout-energy_change')).toContainText(/t = \d+ s · A: .* · B: /);
+  const trajSvg = page.locator('[data-plot="trajectory"]');
+  await trajSvg.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(trajSvg.locator('[data-crosshair]')).toHaveAttribute('visibility', 'visible');
+  await expect(page.locator('#plot-readout-trajectory')).toContainText(/t = \d+ s · A: \(.*\) m · B: \(.*\) m/);
   // Circular radius and speed plots clamp 1e-11 FP noise rather than amplifying it across the axis.
   for (const field of ['radius_m', 'speed_mps']) {
     const ys = await page.locator(`[data-plot="${field}"] polyline`).first().getAttribute('points');
@@ -178,12 +189,72 @@ test('Learn links open telescope views of the simulated sky (SPEC A148)', async 
   test.setTimeout(90000);
   await page.goto(`${base}learn/`);
   const links = page.locator('.look-ups a');
-  await expect(links).toHaveCount(4);
+  await expect(links).toHaveCount(6);
+  await expect(links.filter({ hasText: 'Crescent Moon terminator relief' })).toHaveAttribute('href', /body=moon&at=2026-06-19T18:37&from=earth&fov=1/);
+  await expect(links.filter({ hasText: "Ganymede's shadow on Jupiter" })).toHaveAttribute('href', /body=jupiter&at=2027-01-07T14:20&from=earth&fov=0\.035/);
   await links.filter({ hasText: 'The waxing gibbous Moon' }).click();
   await expect(page.locator('[data-runtime-elapsed]')).toHaveText('2026-06-25 00:00 TDB', { timeout: 60000 });
   await page.getByRole('button', { name: 'View', exact: true }).click();
   await expect(page.getByRole('switch', { name: 'From Earth' })).toHaveAttribute('aria-checked', 'true');
   await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Moon');
+});
+
+test('Learn lesson Compare bridges open /learn/compare/?lab= with the matching preset', async ({ page }) => {
+  await page.goto(`${base}learn/`);
+  const compareLinks = page.locator('.lessons a.lesson-compare');
+  await expect(compareLinks).toHaveCount(12);
+  await page.locator('.lessons li', { hasText: 'How did DART move an asteroid?' }).getByRole('link', { name: 'Compare', exact: true }).click();
+  await expect(page).toHaveURL(/\/learn\/compare\/\?lab=/);
+  await expect(page.locator('[data-lab-status]')).toContainText('Shared configuration loaded');
+  await expect(page.getByRole('combobox', { name: 'Preset', exact: true })).toHaveValue('dart');
+  await page.getByRole('button', { name: 'Start comparison', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Comparison complete.');
+});
+
+test('comparison lab offers 9 guided challenges and keeps controls plus top plots above the fold at 1440x900', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${base}learn/compare/`);
+  await expect(page.locator('[data-lab-status]')).toContainText('Comparison lab ready');
+  const challengeOptions = page.locator('select[name="challenge"] option');
+  await expect(challengeOptions).toHaveCount(9);
+
+  for (const [id, pattern] of [
+    ['collision', /Collisions: A 1.*kinetic loss 1\.0000e\+3 J/],
+    ['encounter', /Minimum distance: A .* B .* A\/B discrepancy/],
+    ['dart', /Minimum Didymos–Dimorphos distance:.*analytical phase error/]
+  ] as const) {
+    await page.getByLabel('Guided challenges').selectOption(id);
+    await page.getByRole('button', { name: 'Load challenge' }).click();
+    await page.getByRole('button', { name: 'Start comparison', exact: true }).click();
+    await expect(page.getByRole('status')).toHaveText('Comparison complete.');
+    await expect(page.locator('[data-challenge-feedback]')).toContainText(pattern);
+  }
+
+  await page.getByLabel('Guided challenges').selectOption('resonance');
+  await page.getByRole('button', { name: 'Load challenge' }).click();
+  await expect(page.locator('[data-question]')).toHaveText('Does a 3:2 period ratio stay locked?');
+  await page.getByLabel('Guided challenges').selectOption('dart');
+  await page.getByRole('button', { name: 'Load challenge' }).click();
+  await page.getByRole('button', { name: 'Start comparison', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Comparison complete.');
+
+  for (const locator of [
+    page.getByRole('button', { name: 'Start comparison', exact: true }),
+    page.getByRole('button', { name: 'Reset comparison', exact: true }),
+    page.locator('[data-plot="trajectory"]'),
+    page.locator('[data-plot="energy_change"]')
+  ]) {
+    const box = (await locator.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height).toBeLessThanOrEqual(900);
+  }
+
+  await page.setViewportSize({ width: 320, height: 800 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  const smallest = await page.evaluate(() => Math.min(...[...document.querySelectorAll('body *')]
+    .filter(element => element.checkVisibility() && [...element.childNodes].some(node => node.nodeType === 3 && node.textContent!.trim()))
+    .map(element => parseFloat(getComputedStyle(element).fontSize))));
+  expect(smallest).toBeGreaterThanOrEqual(12);
 });
 
 test('two-body lessons open framed on their pair, not 0.2 AU away (SPEC B60)', async ({ page }) => {

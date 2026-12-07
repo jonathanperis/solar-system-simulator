@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { plotBounds, plotSegments, comparisonInputIssue, sharedRevisionLabel } from '../src/lib/comparison.ts';
+import {
+  challengeFeedbackText,
+  comparisonInputIssue,
+  formatPlotReadout,
+  nearestPlotIndex,
+  plotBounds,
+  plotPointToSvg,
+  plotSegments,
+  sharedRevisionLabel,
+  stepPlotIndex
+} from '../src/lib/comparison.ts';
+import { comparisonPresets, guidedChallengeById, guidedChallenges } from '../src/lib/lessonCatalog.ts';
 
 test('plotting preserves unavailable gaps and periodic angle seams', () => {
   assert.equal(plotSegments([{x:0,y:1},{x:1,y:NaN},{x:2,y:2}], [0,2,0,2]).length, 2);
@@ -65,4 +76,77 @@ test('plotBounds clamps floating-point noise on flat curves without distorting r
   const traj = plotBounds([[{ x: -1, y: -1 }, { x: 1, y: 1 }]], true);
   assert.ok(traj);
   assert.ok(Math.abs((traj[1] - traj[0]) / (traj[3] - traj[2]) - 435 / 150) < 1e-9);
+});
+
+test('guidedChallenges exposes all 9 presets with valid comparison descriptors and feedback', () => {
+  assert.equal(guidedChallenges.length, 9);
+  assert.deepEqual(
+    guidedChallenges.map(item => item.id),
+    ['timestep', 'escape', 'momentum', 'phase', 'scale', 'resonance', 'encounter', 'collision', 'dart']
+  );
+  for (const challenge of guidedChallenges) {
+    assert.ok(comparisonPresets[challenge.preset], `missing preset for ${challenge.id}`);
+    assert.ok(challenge.question.length > 5);
+    assert.ok(challenge.description.length > 10);
+    assert.ok(challenge.loadGoal.length > 10);
+    assert.equal(guidedChallengeById(challenge.id), challenge);
+  }
+  assert.equal(guidedChallengeById('unknown-id').id, 'timestep');
+
+  const emptySide = { phase_error_deg: 0.002, specific_energy_jpkg: -0.015, linear_momentum_kg_mps: 1e20,
+    resonant_angle_deg: -144.78, minimum_distance_m: 1158.3, collision_count: 1, kinetic_loss_j: 0,
+    body_count: 2, contact_sphere_crossed: 0 };
+  assert.match(challengeFeedbackText({
+    challengeId: 'resonance', activeDefinition: comparisonPresets.resonance, time: 3153600000, difference: 52.4,
+    values: [emptySide, { ...emptySide, resonant_angle_deg: -144.79 }], maxPhaseError: [NaN, NaN]
+  }), /Resonant angle:.*-144\.78.*librate|librates/i);
+  assert.match(challengeFeedbackText({
+    challengeId: 'encounter', activeDefinition: comparisonPresets.encounter, time: 86400, difference: 66591.7,
+    values: [{ ...emptySide, minimum_distance_m: 2.2163e7 }, { ...emptySide, minimum_distance_m: 2.2102e7 }], maxPhaseError: [NaN, NaN]
+  }), /Minimum distance:.*A\/B discrepancy/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'collision', activeDefinition: comparisonPresets.collision, time: 20, difference: NaN,
+    values: [emptySide, { ...emptySide, kinetic_loss_j: 1000, body_count: 1 }], maxPhaseError: [NaN, NaN]
+  }), /Collisions: A 1.*B 1.*kinetic loss 1\.0000e\+3 J/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'dart', activeDefinition: comparisonPresets.dart, time: 172800, difference: 0.035,
+    values: [emptySide, { ...emptySide, phase_error_deg: 0.0005 }], maxPhaseError: [0.002, 0.0005]
+  }), /Minimum Didymos–Dimorphos distance:.*analytical phase error/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'phase', activeDefinition: comparisonPresets.phobos, time: 8640000, difference: 1,
+    values: [{ ...emptySide, contact_sphere_crossed: 1 }, emptySide], maxPhaseError: [NaN, 0.4]
+  }), /Budget not demonstrated.*crossed the contact sphere/);
+});
+
+test('plot crosshair helpers find nearest checkpoints, step cleanly, and format readouts', () => {
+  const checkpoints = [
+    { time: 0, a: { x: 0, y: 10 }, b: { x: 0, y: 12 } },
+    { time: 3600, a: { x: 3600, y: 20 }, b: { x: 3600, y: 24 } },
+    { time: 7200, a: { x: 7200, y: NaN }, b: { x: 7200, y: NaN } },
+    { time: 10800, a: { x: 10800, y: 30 }, b: { x: 10800, y: 36 } }
+  ];
+  const bounds = plotBounds([checkpoints.map(c => c.a), checkpoints.map(c => c.b)], false);
+  assert.ok(bounds);
+  const midSvg = plotPointToSvg(checkpoints[1].a, bounds);
+  assert.equal(nearestPlotIndex(checkpoints, bounds, midSvg.x + 1, 100, false), 1);
+  assert.equal(stepPlotIndex(checkpoints, 1, 1), 3);
+  assert.equal(stepPlotIndex(checkpoints, 3, -1), 1);
+  assert.equal(stepPlotIndex(checkpoints, 1, -Infinity), 0);
+  assert.equal(stepPlotIndex(checkpoints, 0, Infinity), 3);
+
+  const trajPoints = [
+    { time: 0, a: { x: 100, y: 0 }, b: { x: 100, y: 0 } },
+    { time: 10, a: { x: 0, y: 100 }, b: { x: 0, y: 90 } }
+  ];
+  const trajBounds = plotBounds([trajPoints.map(c => c.a), trajPoints.map(c => c.b)], true);
+  assert.ok(trajBounds);
+  const topSvg = plotPointToSvg(trajPoints[1].a, trajBounds);
+  assert.equal(nearestPlotIndex(trajPoints, trajBounds, topSvg.x, topSvg.y, true), 1);
+
+  assert.equal(formatPlotReadout('radius_m', checkpoints[1]), 't = 3600 s · A: 2.0000e+1 m · B: 2.4000e+1 m');
+  assert.equal(formatPlotReadout('energy_change', checkpoints[2]), 't = 7200 s · A: Unavailable · B: Unavailable');
+  assert.equal(formatPlotReadout('difference', { time: 3600, a: { x: 3600, y: 42 }, b: { x: 3600, y: NaN } }),
+    't = 3600 s · A–B: 4.2000e+1 m');
+  assert.equal(formatPlotReadout('trajectory', trajPoints[1], 'au'),
+    't = 10 s · A: (0.0000e+0, 1.0000e+2) AU · B: (0.0000e+0, 9.0000e+1) AU');
 });

@@ -1,6 +1,7 @@
 ---
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import { normalizeBase } from '../../lib/base';
+import { comparisonPresets } from '../../lib/lessonCatalog';
 
 // Each lesson is one question and one thing to watch (DESIGN.md, SPEC A101).
 // Run opens the simulator with the lesson loaded (`/?lesson=name`).
@@ -8,9 +9,11 @@ const base = normalizeBase(import.meta.env.BASE_URL);
 /* Look from Earth (A148): telescope views of the simulated sky. Each link
  * plays to its night, then opens the view from Earth at that field. */
 const lookUps = [
-  ['venus', '2026-10-05T00:00', '0.03', "Venus as a crescent", "5 October 2026, three weeks before it passes between Earth and the Sun: 11% lit, 51 arcseconds wide."],
+  ['moon', '2026-06-19T18:37', '1', "Crescent Moon terminator relief", "19 June 2026 (simulated sky): 64 degrees from the Sun and 28% lit, catching crater relief along the terminator beside earthshine."],
   ['moon', '2026-06-25T00:00', '1', "The waxing gibbous Moon", "25 June 2026: 125 degrees from the Sun and 79% lit."],
+  ['venus', '2026-10-05T00:00', '0.03', "Venus as a crescent", "5 October 2026, three weeks before it passes between Earth and the Sun: 11% lit, 51 arcseconds wide."],
   ['jupiter', '2026-12-01T22:00', '0.15', "Jupiter in the night sky", "1 December 2026, 103 degrees from the Sun: its banded disc is 38 arcseconds across, with the four Galilean moons strung along a line."],
+  ['jupiter', '2027-01-07T14:20', '0.035', "Ganymede's shadow on Jupiter", "7 January 2027 (simulated sky): 141 degrees from the Sun, Jupiter's 42.5-arcsecond disc with Ganymede's umbra crossing its centre."],
   ['saturn', '2027-01-15T00:00', '0.02', "Saturn's rings opening", "15 January 2027, two years after they were edge-on: the rings tilt open again."],
 ] as const;
 const lessons = [
@@ -33,15 +36,21 @@ const lessons = [
     <h1>Learn</h1>
     <p class="lede">Each lesson is a small, isolated setup in the same C physics. Run one, watch, then change one number.</p>
     <ul class="lessons">
-      {lessons.map(([name, question, watch]) => (
-        <li>
-          {/* A frame of the lesson running (tools/lesson_previews.mjs, A129). */}
-          <span class="lesson-preview"><img src={`${base}lessons/${name}.jpg`} width="480" height="300" alt="" loading="lazy" decoding="async" /></span>
-          <strong>{question}</strong>
-          <p>{watch}</p>
-          <a class="button" href={`${base}?lesson=${name}`}>Run</a>
-        </li>
-      ))}
+      {lessons.map(([name, question, watch]) => {
+        const labPreset = comparisonPresets[name];
+        return (
+          <li>
+            {/* A frame of the lesson running (tools/lesson_previews.mjs, A129). */}
+            <span class="lesson-preview"><img src={`${base}lessons/${name}.jpg`} width="480" height="300" alt="" loading="lazy" decoding="async" /></span>
+            <strong>{question}</strong>
+            <p>{watch}</p>
+            <div class="lesson-actions">
+              <a class="button" href={`${base}?lesson=${name}`}>Run</a>
+              {labPreset && <a class="lesson-compare" href={`${base}learn/compare/?lab=${encodeURIComponent(labPreset)}`}>Compare</a>}
+            </div>
+          </li>
+        );
+      })}
     </ul>
     <h2>Look from Earth</h2>
     <p>The same simulation, seen from Earth's centre through a telescope field. Each link plays the sky to its night first.</p>
@@ -53,6 +62,16 @@ const lessons = [
     <h2>Compare two runs</h2>
     <p>Run the same setup twice with different steps, methods or speeds and plot the difference. <a href={`${base}learn/compare/`}>Open the comparison lab</a>.</p>
     <h2>Lessons change the rules</h2>
-    <p>Lessons start from simple invented states (circles, perihelia) and keep planets as point masses so their analytic answers apply. The main scene is different: it starts from the real sky of 2026-06-09 with planetary J2. Each lesson can switch between Verlet and Euler and choose its step; the comparison lab and <code>solar-lab</code> CLI export the same numbers as CSV.</p>
+    <p>Most orbital presets start from simple circular or perihelion states (and <code>collision</code> uses chosen classroom spheres) with point-mass gravity so analytic answers apply. <code>barycentric-core</code> is different: it frees the full 2026-06-09 sky with planetary J2, while <code>dart</code> starts from Dimorphos’s Horizons <code>s547</code> pre-impact orbit (and <code>pluto-charon</code> uses Charon’s catalog orbit). Each lesson can switch between Verlet and Euler and choose its step; the <a href={`${base}learn/compare/`}>comparison lab</a> and <code>solar-lab</code> CLI export the same numbers as CSV.</p>
   </div>
 </BaseLayout>
+<style>
+  .lesson-actions { grid-column: 3; grid-row: 1 / span 2; display: flex; align-items: center; gap: 0.65rem; }
+  .lessons .lesson-actions .button { grid-column: auto; grid-row: auto; }
+  .lesson-compare { display: inline-flex; align-items: center; min-height: 2.25rem; padding: 0.25rem 0.35rem; font: 600 0.8125rem var(--mono); color: var(--ink-2); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+  .lesson-compare:hover { color: var(--amber-ink); }
+  @media (max-width: 760px) {
+    .lesson-actions { grid-column: 2; grid-row: auto; justify-self: start; flex-wrap: wrap; gap: 0.5rem 0.75rem; }
+    .lesson-compare { min-height: 2.75rem; }
+  }
+</style>

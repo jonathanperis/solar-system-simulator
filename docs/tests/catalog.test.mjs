@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
+import { readFileSync } from 'node:fs';
 import { matchesIndex, experimentText, fetchPacked, physicalValues, numericIdentityCandidates, routeShards, ColumnarIndex, columnarRowLimit, integrityUnavailableMessage, catalogAssetUrl, parseWorkerMessage, createProgressAnnouncer } from '../src/lib/catalog.ts';
-import { computeRingLabels } from '../src/lib/catalogExplorer.ts';
+import { computeRingLabels, desktopDetailsBreakpoint, detailsPresentationMode, formatMapStatus, shouldAutoOpenMapOnInspect } from '../src/lib/catalogExplorer.ts';
 
 test('catalog filters retain provisional designations, missing size, and explicit physical supplements', () => {
   const row = [20134340,'134340 Pluto (1930 BM)','134340',29.6,null,true];
@@ -134,4 +135,31 @@ test('density map AU ring labels stagger cleanly so 1 AU and 3 AU never overlap'
       }
     }
   }
+});
+
+test('small-body details use inline presentation beside the map at 900px+ and modal dialog below 900px', () => {
+  assert.equal(desktopDetailsBreakpoint, 900);
+  assert.equal(detailsPresentationMode(320), 'modal');
+  assert.equal(detailsPresentationMode(899), 'modal');
+  assert.equal(detailsPresentationMode(900), 'inline');
+  assert.equal(detailsPresentationMode(1440), 'inline');
+  assert.equal(shouldAutoOpenMapOnInspect(899), false);
+  assert.equal(shouldAutoOpenMapOnInspect(900), true);
+  assert.equal(formatMapStatus(1564244, 30808), '1,564,244 mapped records in 30,808 displayed density cells.');
+  assert.equal(formatMapStatus(1564244, 30808, '4 Vesta (A807 FA)'), '1,564,244 mapped records in 30,808 displayed density cells. 4 Vesta (A807 FA) highlighted.');
+});
+
+test('catalog pages document undated moons and align small-bodies styling with DESIGN.md', () => {
+  const catalogIndex = readFileSync(new URL('../src/pages/catalog/index.astro', import.meta.url), 'utf8');
+  assert.match(catalogIndex, /2026-06-09/);
+  assert.match(catalogIndex, /Daphnis/);
+  assert.match(catalogIndex, /S\/2025 U 1/);
+  assert.match(catalogIndex, /mean-element/i);
+
+  const smallBodies = readFileSync(new URL('../src/pages/catalog/small-bodies.astro', import.meta.url), 'utf8');
+  assert.doesNotMatch(smallBodies, /border-radius\s*:/i);
+  assert.doesNotMatch(smallBodies, /font-family:\s*monospace\b/i);
+  assert.match(smallBodies, /var\(--mono\)/);
+  assert.match(smallBodies, /about\/#data/);
+  assert.match(smallBodies, /about\/#model/);
 });

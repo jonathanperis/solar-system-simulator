@@ -3,6 +3,8 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { createSimulatorModule, loadRuntimeTextures, filterRuntimeBodies, runtimeBodyFilterStatus, moveSelectByKey, routeSimulatorKeyboard, isEditableTarget, toggleHelpPanel, parseSceneLink, resolveStartupPlan, buildDateCopyUrl, parsePreparedExperiment, experimentTextLimitBytes, sceneDate, sceneSecondsAt, sceneSecondsAtDate, dateRunNote, dateRunArrived, sceneSecondsAtLink, linkForSceneSeconds, skyFieldAtLink, linkForSkyField, skyReadout, clockNote, speedLabels, findMatches, formatSpacing, formatDistance, formatSpeed, formatMass, formatRadius, formatPeriod, formatFromEarth } from '../src/lib/simulator.ts';
 import { errorMessage, downloadText } from '../src/lib/browser.ts';
+import { implementedBodies } from '../src/lib/bodies.ts';
+import { findSkyEvent, skyEventHref, skyEvents } from '../src/lib/skyEvents.ts';
 
 test('browser form keys and Tab bypass GLFW; canvas Space pauses without scrolling', () => {
   for (const [key, focused, reachesGlfw, cancelled] of [
@@ -544,4 +546,38 @@ test('?scene= resolves before ?body= and ?at= on startup, and Date Copy link pre
   runtime.reportState(baseState);
   assert.deepEqual(events, [`solar_web_lesson:${saturnIndex},1,0,15`, 'cmd:4:12', 'onState:Titan', 'cmd:8:0']);
   assert.equal(runtime.activeScene(), 'saturn-system');
+});
+
+test('curated 2026-2030 sky event bookmarks carry valid core bodies, TDB timestamps, and telescope fields', () => {
+  assert.ok(skyEvents.length >= 6 && skyEvents.length <= 8);
+  assert.equal(new Set(skyEvents.map(event => event.id)).size, skyEvents.length);
+  const coreSlugs = new Set(implementedBodies.filter(body => body.scene === 'core').map(body => body.slug));
+  for (const event of skyEvents) {
+    assert.ok(coreSlugs.has(event.body), `${event.id} body ${event.body} must belong to core scene`);
+    assert.ok(event.label.length > 0 && event.label.length <= 28, `${event.id} label "${event.label}" fits compact date popover`);
+    assert.ok(Number.isFinite(sceneSecondsAtLink(event.at)), `${event.id} timestamp ${event.at} must parse in TDB range`);
+    assert.ok(event.summary.length > 0);
+    if (event.fov !== undefined) {
+      const arcsec = skyFieldAtLink('earth', event.fov);
+      assert.ok(Number.isFinite(arcsec) && arcsec >= 72 && arcsec <= 70 * 3600, `${event.id} fov ${event.fov}`);
+    }
+    assert.equal(findSkyEvent(event.id), event);
+  }
+  assert.equal(findSkyEvent('nonexistent'), undefined);
+  assert.equal(findSkyEvent(''), undefined);
+
+  const shadow = findSkyEvent('ganymede-shadow');
+  assert.ok(shadow);
+  assert.equal(
+    skyEventHref('/solar-system-simulator/', shadow),
+    '/solar-system-simulator/?body=jupiter&at=2027-01-07T14%3A20&from=earth&fov=0.035'
+  );
+  assert.equal(
+    buildDateCopyUrl('https://site.test/solar-system-simulator/?body=sun&scene=saturn-system', sceneSecondsAtLink(shadow.at), 'core', {
+      checked: true,
+      fov: shadow.fov,
+      body: shadow.body
+    }),
+    'https://site.test/solar-system-simulator/?body=jupiter&at=2027-01-07T14%3A20&from=earth&fov=0.035'
+  );
 });

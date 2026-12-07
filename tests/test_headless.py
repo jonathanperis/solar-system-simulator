@@ -251,6 +251,35 @@ class HeadlessLab(unittest.TestCase):
                 self.assertEqual([p.name for p in Path(directory).iterdir()], ["long.csv"])
                 self.assertEqual(output.read_text(), "previous complete output")
 
+    def test_events_scan_emits_verified_rows_and_validates_days(self):
+        result = self.run_lab("--events", "--days", "45")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("# epoch: 2026-06-09T00:00 TDB", result.stdout)
+        self.assertIn("SPEC A93", result.stdout)
+        lines = [line for line in result.stdout.splitlines() if line and not line.startswith("#")]
+        self.assertGreaterEqual(len(lines), 3)
+        self.assertEqual(lines[0], "at\ttype\tbody\tfov_deg\tsummary")
+        rows = list(csv.DictReader(io.StringIO("\n".join(lines)), delimiter="\t"))
+        self.assertGreaterEqual(len(rows), 2)
+        types = {row["type"] for row in rows}
+        self.assertIn("lunar-quarter", types)
+        for row in rows:
+            self.assertRegex(row["at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+            self.assertTrue(row["body"])
+            fov = float(row["fov_deg"])
+            self.assertGreaterEqual(fov, 0.02)
+            self.assertLessEqual(fov, 70.0)
+            self.assertTrue(row["summary"])
+
+        for bad_args in [("--events", "--days", "0"), ("--events", "--days", "-1"),
+                         ("--events", "--days", "nan"), ("--events", "--days"),
+                         ("--events", "--days", "99999"), ("--events", "--scene", "circular")]:
+            with self.subTest(bad_args=bad_args):
+                bad = self.run_lab(*bad_args)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertEqual(bad.stdout, "")
+                self.assertTrue(bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

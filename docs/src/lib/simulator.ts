@@ -1,6 +1,7 @@
 import { lessonOptions, sceneNames, type LessonName } from './lessonCatalog.ts';
 import { implementedBodies } from './bodies.ts';
 import { downloadText, errorMessage } from './browser.ts';
+import { findSkyEvent } from './skyEvents.ts';
 type Readout = Pick<HTMLElement, 'textContent'>;
 interface RuntimeReadouts {
   status: Readout;
@@ -577,9 +578,10 @@ export function buildDateCopyUrl(
   currentHref: string,
   seconds: number,
   activeScene: string | undefined,
-  sky?: { checked: boolean; fov?: string }
+  sky?: { checked: boolean; fov?: string; body?: string }
 ): string {
   const url = new URL(currentHref);
+  if (sky?.body) url.searchParams.set('body', sky.body);
   url.searchParams.set('at', linkForSceneSeconds(seconds));
   if (activeScene && activeScene !== 'core' && sceneNames.includes(activeScene as LessonName)) {
     url.searchParams.set('scene', activeScene);
@@ -979,28 +981,51 @@ export function mountSimulator(root: HTMLElement): void {
   });
   // Go to date (A134): opens on the present; Go runs to the chosen instant.
   const dateForm = root.querySelector<HTMLFormElement>('[data-date-form]');
+  const eventSelect = root.querySelector<HTMLSelectElement>('[data-date-event]');
   if (dateForm) {
     const dateInput = dateForm.querySelector<HTMLInputElement>('[data-date-input]')!;
     const timeInput = dateForm.querySelector<HTMLInputElement>('[data-time-input]')!;
     const note = dateForm.querySelector<HTMLElement>('[data-date-note]')!;
     const elapsed = (): number => Number(root.querySelector<HTMLElement>('[data-runtime-elapsed]')?.dataset.seconds ?? 0);
     const target = (): number => sceneSecondsAtDate(dateInput.value, timeInput.value);
-    const refresh = (): void => { note.textContent = dateRunNote(target(), elapsed()); };
+    const selectedEvent = () => findSkyEvent(eventSelect?.value);
+    const refresh = (): void => {
+      const chosen = selectedEvent();
+      const runNote = dateRunNote(target(), elapsed());
+      note.textContent = chosen ? `${chosen.summary} ${runNote}` : runNote;
+    };
     root.querySelector<HTMLButtonElement>('[data-date-open]')?.addEventListener('click', () => {
       const [day, minute] = sceneDate(sceneSecondsAt(Date.now())).split(' ');
       dateInput.value = day; timeInput.value = minute;
+      if (eventSelect) eventSelect.value = '';
       refresh();
     });
-    dateInput.addEventListener('input', refresh);
-    timeInput.addEventListener('input', refresh);
+    eventSelect?.addEventListener('change', () => {
+      const chosen = selectedEvent();
+      if (chosen) {
+        const [day, minute] = chosen.at.split('T');
+        dateInput.value = day;
+        timeInput.value = minute ?? '00:00';
+      }
+      refresh();
+    });
+    dateInput.addEventListener('input', () => { if (eventSelect) eventSelect.value = ''; refresh(); });
+    timeInput.addEventListener('input', () => { if (eventSelect) eventSelect.value = ''; refresh(); });
     dateForm.querySelector<HTMLButtonElement>('[data-date-copy]')?.addEventListener('click', async () => {
       const seconds = target();
       if (!Number.isFinite(seconds)) { refresh(); return; }
+      const chosen = selectedEvent();
       const sky = root.querySelector<HTMLElement>('[data-command="sky"]');
-      const href = buildDateCopyUrl(location.href, seconds, runtime.activeScene(), {
-        checked: sky?.getAttribute('aria-checked') === 'true',
-        fov: sky?.dataset.fov
-      });
+      const href = chosen
+        ? buildDateCopyUrl(location.href, seconds, 'core', {
+            checked: true,
+            fov: chosen.fov ?? '40',
+            body: chosen.body
+          })
+        : buildDateCopyUrl(location.href, seconds, runtime.activeScene(), {
+            checked: sky?.getAttribute('aria-checked') === 'true',
+            fov: sky?.dataset.fov
+          });
       try { await navigator.clipboard.writeText(href); note.textContent = 'Link copied: it opens here and plays to this instant.'; }
       catch { note.textContent = href; }
     });
@@ -1008,6 +1033,21 @@ export function mountSimulator(root: HTMLElement): void {
       event.preventDefault();
       const seconds = target();
       if (!Number.isFinite(seconds)) { refresh(); dateInput.focus(); return; }
+      const chosen = selectedEvent();
+      if (chosen) {
+        const bodyEntry = implementedBodies.find(item => item.slug === chosen.body);
+        if (bodyEntry) {
+          if (runtime.bodyIndex(bodyEntry.name) < 0) {
+            runtime.ccall?.('solar_web_lesson', 'number', ['number', 'number', 'number', 'number'], [0, 1, 0, 15]);
+            const url = new URL(location.href);
+            if (url.searchParams.has('scene')) { url.searchParams.delete('scene'); history.replaceState(history.state, '', url); }
+          }
+          const idx = runtime.bodyIndex(bodyEntry.name);
+          if (idx >= 0) send('select', idx);
+        }
+        const arcsec = skyFieldAtLink('earth', chosen.fov ?? null);
+        if (Number.isFinite(arcsec)) send('sky', arcsec);
+      }
       if (!dateRunArrived(seconds, elapsed())) send('runUntil', Math.round(seconds));
       dateForm.closest('dialog')?.close();
     });
@@ -1139,7 +1179,8 @@ export function mountSimulator(root: HTMLElement): void {
     if (performance.now() - sceneKeyAt < 700) sceneLoadTimer = window.setTimeout(loadScene, 700);
     else loadScene();
   });
-  for (const select of [controls.body, controls.group, controls.scene, controls.lesson, controls.method]) {
+  for (const select of [controls.body, controls.group, controls.scene, controls.lesson, controls.method,
+    ...(eventSelect ? [eventSelect] : [])]) {
     select.addEventListener('keydown', event => {
       if (moveSelectByKey(select, event.key)) {
         event.preventDefault();

@@ -81,6 +81,8 @@ test('on a phone every catalog table fits without sideways scrolling (SPEC A140)
   expect(overflow.every(pixels => pixels <= 0), `overflowing tables: ${overflow}`).toBe(true);
   // Group stays: it is the moon's family (Galilean, Norse, Inuit...).
   await expect(page.locator('[data-moon-section] th', { hasText: 'Group' }).first()).toBeVisible();
+  await expect(page.locator('.fine-print').last()).toContainText('Daphnis');
+  await expect(page.locator('.fine-print').last()).toContainText('S/2025 U 1');
 });
 
 test('orbital-density map renders mapped records and AU ring labels without errors', async ({ page }) => {
@@ -91,4 +93,108 @@ test('orbital-density map renders mapped records and AU ring labels without erro
   await expect(page.locator('[data-density]')).toBeVisible();
   await expect(page.locator('[data-map-status]')).toContainText('mapped records', { timeout: 30000 });
   expect(errors).toEqual([]);
+});
+
+test('desktop renders small-body details inline beside the density map and updates the highlighted orbit', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${base}catalog/small-bodies/`);
+  const mapDisclosure = page.locator('[data-map-disclosure]');
+  const dialog = page.locator('[data-object-dialog]');
+  const canvas = page.locator('[data-density]');
+  await expect(mapDisclosure).not.toHaveAttribute('open', '');
+  await expect(dialog).toBeHidden();
+
+  await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill('4');
+  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
+  const vestaButton = page.getByRole('button', { name: '4 Vesta (A807 FA)', exact: true });
+  await expect(vestaButton).toBeVisible();
+  await expect(vestaButton).not.toHaveAttribute('aria-haspopup');
+  await vestaButton.click();
+
+  await expect(mapDisclosure).toHaveAttribute('open', '');
+  await expect(canvas).toBeVisible();
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('[data-object-title]')).toHaveText('4 Vesta (A807 FA)');
+  await expect(page.locator('[data-map-status]')).toContainText('4 Vesta (A807 FA) highlighted.');
+  await expect(canvas).toHaveAttribute('data-highlighted-id', '20000004');
+  await expect.poll(() => dialog.evaluate((el: HTMLDialogElement) => el.matches(':modal'))).toBe(false);
+
+  const mapBox = (await mapDisclosure.boundingBox())!;
+  const detailsBox = (await dialog.boundingBox())!;
+  expect(detailsBox.x).toBeGreaterThanOrEqual(mapBox.x + mapBox.width - 1);
+  expect(Math.abs(detailsBox.y - mapBox.y)).toBeLessThan(40);
+  const vestaCanvas = await canvas.evaluate((el: HTMLCanvasElement) => el.toDataURL());
+
+  // Desktop inline details stay non-blocking: search and pick another body directly.
+  await page.getByRole('button', { name: 'Add to experiment', exact: true }).click();
+  await expect(page.locator('[data-basket-count]')).toHaveText('1 / 16');
+  await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill('433');
+  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
+  const erosButton = page.getByRole('button', { name: '433 Eros (A898 PA)', exact: true });
+  await expect(erosButton).toBeVisible();
+  await erosButton.click();
+
+  await expect(page.locator('[data-object-title]')).toHaveText('433 Eros (A898 PA)');
+  await expect(page.locator('[data-map-status]')).toContainText('433 Eros (A898 PA) highlighted.');
+  await expect(canvas).toHaveAttribute('data-highlighted-id', '20000433');
+  const erosCanvas = await canvas.evaluate((el: HTMLCanvasElement) => el.toDataURL());
+  expect(erosCanvas).not.toBe(vestaCanvas);
+
+  await page.getByRole('button', { name: 'Back to results', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(erosButton).toBeFocused();
+});
+
+test('small-body explorer uses modal dialog on mobile, transitions across 900px, and fits 320px without sub-12px text', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${base}catalog/small-bodies/`);
+  await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill('4');
+  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
+  const vestaButton = page.getByRole('button', { name: '4 Vesta (A807 FA)', exact: true });
+  await expect(vestaButton).toHaveAttribute('aria-haspopup', 'dialog');
+  await vestaButton.click();
+
+  const dialog = page.locator('[data-object-dialog]');
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('[data-object-title]')).toHaveText('4 Vesta (A807 FA)');
+  await expect.poll(() => dialog.evaluate((el: HTMLDialogElement) => el.matches(':modal'))).toBe(true);
+
+  // Resizing wider converts the open modal into the inline desktop workspace.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('[data-map-disclosure]')).toHaveAttribute('open', '');
+  await expect.poll(() => dialog.evaluate((el: HTMLDialogElement) => el.matches(':modal'))).toBe(false);
+  await expect(vestaButton).not.toHaveAttribute('aria-haspopup');
+
+  // Resizing narrower restores modal dialog behavior with Escape focus return.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(dialog).toBeVisible();
+  await expect.poll(() => dialog.evaluate((el: HTMLDialogElement) => el.matches(':modal'))).toBe(true);
+  await expect(vestaButton).toHaveAttribute('aria-haspopup', 'dialog');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(vestaButton).toBeFocused();
+
+  // 320px narrow-phone check across map, search results, and open modal details.
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto(`${base}catalog/small-bodies/`);
+  const checkLayout = async (label: string) => {
+    const smallest = await page.evaluate(() => Math.min(...[...document.querySelectorAll('body *')]
+      .filter(element => element.checkVisibility() && [...element.childNodes].some(node => node.nodeType === 3 && node.textContent!.trim()))
+      .map(element => parseFloat(getComputedStyle(element).fontSize))));
+    expect(smallest, `smallest visible text (${label})`).toBeGreaterThanOrEqual(12);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), `scrollWidth at 320px (${label})`).toBeLessThanOrEqual(320);
+  };
+  await checkLayout('initial');
+  await page.getByText('Explore the orbital-density map', { exact: true }).click();
+  await expect(page.locator('[data-density]')).toBeVisible();
+  await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill('4');
+  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
+  const narrowVesta = page.getByRole('button', { name: '4 Vesta (A807 FA)', exact: true });
+  await expect(narrowVesta).toBeVisible();
+  await checkLayout('map + results');
+  await narrowVesta.click();
+  await expect(page.locator('[data-object-title]')).toHaveText('4 Vesta (A807 FA)');
+  expect(await dialog.evaluate(el => getComputedStyle(el).borderTopLeftRadius)).toBe('0px');
+  await checkLayout('modal details');
 });

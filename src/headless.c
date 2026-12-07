@@ -14,6 +14,7 @@
 #include "app/csv_export.h"
 #include "app/comparison.h"
 #include "app/input_file.h"
+#include "sim/events.h"
 
 #ifndef _WIN32
 /* While a --output run is in progress its rows go to a private temporary
@@ -63,7 +64,7 @@ static int usage(FILE *stream)
     fputs("solar-lab [--scene NAME] (use --lessons for available presets)\n"
         "  [--duration SECONDS | --days DAYS] [--dt SECONDS] [--sample SECONDS]\n"
         "  [--integrator verlet|euler] [--velocity-factor F (lesson minimum..2)] [--collision none|bounce|merge] [--output FILE]\n"
-        "  [--experiment FILE] | --compare FILE | --catalog [SCENE] | --lessons | --version | --help\n"
+        "  [--experiment FILE] | --compare FILE | --catalog [SCENE] | --events [--days DAYS] | --lessons | --version | --help\n"
         "Defaults: circular, 86400 s duration, 15 s step, 3600 s samples, Verlet.\n"
         "Duration and sample spacing must be whole multiples of dt. Core/catalog use 15 s Verlet.\n"
         "At most 1e9 ticks (duration/dt) per run.\n"
@@ -80,6 +81,55 @@ static bool number(const char *text, double *value)
     errno = 0;
     *value = strtod(text, &end);
     return !errno && end != text && !*end && isfinite(*value) && *value > 0;
+}
+
+static bool print_event_row(const SolarEvent *event, void *user_data)
+{
+    bool *ok = (bool *)user_data;
+    const char *type = solar_event_type_name(event->type);
+    if (!type || !event->body_slug) return true;
+    if (printf("%s\t%s\t%s\t%.3g\t%s\n", event->timestamp, type, event->body_slug, event->fov_deg, event->summary) < 0) {
+        *ok = false;
+        return false;
+    }
+    return true;
+}
+
+static int run_events_scan(int argc, char **argv)
+{
+    double days = 365.0;
+    bool seen_events = false, seen_days = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--events")) {
+            if (seen_events) return usage(stderr);
+            seen_events = true;
+        } else if (!strcmp(argv[i], "--days")) {
+            if (seen_days || i + 1 >= argc) return usage(stderr);
+            if (!number(argv[i + 1], &days) || days > SOLAR_EVENT_MAX_DAYS) {
+                fprintf(stderr, "--days requires a finite number in (0, %.0f].\n", SOLAR_EVENT_MAX_DAYS);
+                return 2;
+            }
+            seen_days = true;
+            ++i;
+        } else {
+            return usage(stderr);
+        }
+    }
+    if (!seen_events) return usage(stderr);
+
+    puts("# solar-events-v1");
+    printf("# revision: %s\n", solar_build_revision());
+    puts("# epoch: 2026-06-09T00:00 TDB (JD 2461200.5)");
+    printf("# days: %.6g\n", days);
+    puts("# note: simulated by fixed-Sun Newtonian gravity + planetary J2 (15 s Verlet); event instants drift from ephemerides over time (SPEC A93).");
+    puts("at\ttype\tbody\tfov_deg\tsummary");
+
+    bool write_ok = true;
+    if (!solar_events_scan(days, print_event_row, &write_ok) || !write_ok || fflush(stdout) != 0) {
+        fputs("Could not finish writing astronomical event scan.\n", stderr);
+        return 1;
+    }
+    return 0;
 }
 
 static int compare_file(const char *path)
@@ -137,6 +187,9 @@ int main(int argc, char **argv)
                 kinds[system.bodies[i].kind], parent < 0 ? "None" : system.bodies[parent].name);
         }
         return ferror(stdout) ? 1 : 0;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--events")) return run_events_scan(argc, argv);
     }
     LessonPreset lesson = LESSON_CIRCULAR;
     PhysicsIntegrator method = PHYSICS_VERLET;
