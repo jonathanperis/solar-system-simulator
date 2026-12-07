@@ -452,10 +452,10 @@ test('?scene= loads before ?body= and ?at=, and Copy link preserves non-core sce
   await datePanel.getByRole('button', { name: 'Copy link', exact: true }).click();
   await expect(datePanel.locator('[data-date-note]')).toContainText('scene=saturn-system');
 
-  // Returning to Solar system (32) omits ?scene= from Copy link.
+  // Returning to Solar system (36) omits ?scene= from Copy link.
   await page.getByRole('button', { name: 'Close date' }).click();
   await page.getByRole('combobox', { name: 'Scene', exact: true }).selectOption('0');
-  await expect(page.locator('[data-active-scene]')).toContainText('32 active bodies · Main scene', { timeout: 30000 });
+  await expect(page.locator('[data-active-scene]')).toContainText('36 active bodies · Main scene', { timeout: 30000 });
   await page.getByRole('button', { name: 'Date', exact: true }).click();
   await datePanel.getByRole('button', { name: 'Copy link', exact: true }).click();
   await expect(datePanel.locator('[data-date-note]')).not.toContainText('scene=');

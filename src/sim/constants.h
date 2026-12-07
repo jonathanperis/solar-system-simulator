@@ -231,4 +231,38 @@
 #define SOLAR_PATROCLUS_SEMI_MAJOR_AXIS_M (5.205975173988769 * SOLAR_AU_METERS)
 #define SOLAR_PATROCLUS_ECCENTRICITY 0.1391467916238868
 
+/* Dwarf planets in the main scene (without unpinned outer moons, SPEC R23).
+ * Like Pluto, synthetic perihelion factories place them at planar prograde
+ * perihelion with vis-viva speed, while main-scene runs start from the pinned
+ * JD 2461200.5 Horizons states.
+ * Ceres: Dawn GM (62.6284 km^3/s^2, measured), mean radius (469.73 km,
+ * measured), and JPL SBDB osculating orbital elements (AU -> m). */
+#define SOLAR_CERES_GM_M3PS2 62.6284e9
+#define SOLAR_CERES_MASS_KG (SOLAR_CERES_GM_M3PS2 / SOLAR_G)
+#define SOLAR_CERES_RADIUS_M 469730.0
+#define SOLAR_CERES_SEMI_MAJOR_AXIS_M (2.7675 * SOLAR_AU_METERS)
+#define SOLAR_CERES_ECCENTRICITY 0.0758
+
+/* Eris: JPL planetary physical parameters table (data/small_body_physical.json
+ * 20136199: mass measured kg, radius measured m) and JPL SBDB orbital elements. */
+#define SOLAR_ERIS_MASS_KG 1.66e22
+#define SOLAR_ERIS_RADIUS_M 1200000.0
+#define SOLAR_ERIS_SEMI_MAJOR_AXIS_M (67.864 * SOLAR_AU_METERS)
+#define SOLAR_ERIS_ECCENTRICITY 0.43607
+
+/* Haumea: JPL planetary physical parameters table (data/small_body_physical.json
+ * 20136108: mass measured kg, effective spherical radius estimated m) and JPL
+ * SBDB orbital elements. */
+#define SOLAR_HAUMEA_MASS_KG 4.006e21
+#define SOLAR_HAUMEA_RADIUS_M 715000.0
+#define SOLAR_HAUMEA_SEMI_MAJOR_AXIS_M (43.116 * SOLAR_AU_METERS)
+#define SOLAR_HAUMEA_ECCENTRICITY 0.19642
+
+/* Makemake: JPL planetary physical parameters table (data/small_body_physical.json
+ * 20136472: mass estimated kg, radius measured m) and JPL SBDB orbital elements. */
+#define SOLAR_MAKEMAKE_MASS_KG 3.1e21
+#define SOLAR_MAKEMAKE_RADIUS_M 714000.0
+#define SOLAR_MAKEMAKE_SEMI_MAJOR_AXIS_M (45.430 * SOLAR_AU_METERS)
+#define SOLAR_MAKEMAKE_ECCENTRICITY 0.16126
+
 #endif

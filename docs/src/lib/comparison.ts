@@ -193,7 +193,19 @@ const challengeFeedbackHandlers: Record<string, (ctx: ChallengeFeedbackInput, sc
     : 'Load the collision challenge to compare elastic bounce against inelastic merge.',
   dart: (ctx, scene) => scene === 'dart'
     ? `Minimum Didymos–Dimorphos distance: A ${compact(ctx.values[0].minimum_distance_m)} m; analytical phase error A ${compact(ctx.values[0].phase_error_deg)}°, B ${compact(ctx.values[1].phase_error_deg)}°. Halving the Verlet step cuts error by ~4×; compare factor 0.985 against 1.0.`
-    : 'Load the DART challenge to measure Dimorphos’s inward-shifted orbit and step convergence.'
+    : 'Load the DART challenge to measure Dimorphos’s inward-shifted orbit and step convergence.',
+  j2: (ctx, scene) => scene === 'j2-precession'
+    ? `Departure from point-mass Kepler reference: A ${compact(ctx.values[0].phase_error_deg)}°, B ${compact(ctx.values[1].phase_error_deg)}°; energy change A ${compact(ctx.values[0].energy_change)}, B ${compact(ctx.values[1].energy_change)}; A/B discrepancy ${compact(ctx.difference)} m.`
+    : 'Load the J2 precession challenge to measure oblate orbital departure from the point-mass Kepler reference.',
+  lagrange: (ctx, scene) => scene === 'lagrange'
+    ? `Trojan distance from Sun: A ${compact(ctx.values[0].radius_m)} m, B ${compact(ctx.values[1].radius_m)} m; energy change A ${compact(ctx.values[0].energy_change)}, B ${compact(ctx.values[1].energy_change)}; A/B discrepancy ${compact(ctx.difference)} m.`
+    : 'Load the L4 Trojan challenge to compare Verlet and Yoshida-4 over 10 simulated years.',
+  transfer: (ctx, scene) => scene === 'transfer'
+    ? `Probe heliocentric radius: A ${compact(ctx.values[0].radius_m)} m, B ${compact(ctx.values[1].radius_m)} m; speed A ${compact(ctx.values[0].speed_mps)} m/s; A/B discrepancy ${compact(ctx.difference)} m. Compare factor 1.0 against 0.95.`
+    : 'Load the Hohmann transfer challenge to measure heliocentric transfer radius and departure-speed sensitivity.',
+  gr: (ctx, scene) => scene === 'gr-precession'
+    ? `Departure from Newtonian Kepler reference: A ${compact(ctx.values[0].phase_error_deg)}°, B ${compact(ctx.values[1].phase_error_deg)}°; energy change A ${compact(ctx.values[0].energy_change)}, B ${compact(ctx.values[1].energy_change)}; A/B discrepancy ${compact(ctx.difference)} m.`
+    : 'Load the Mercury GR precession challenge to compare Verlet and Yoshida-4 with the 1PN Schwarzschild term.'
 };
 
 export function challengeFeedbackText(ctx: ChallengeFeedbackInput): string {

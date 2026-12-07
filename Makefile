@@ -136,6 +136,7 @@ test-core: build/catalog-orbits.dylib $(HEADLESS_TEST_BINS)
 	python3 tools/satellite_catalog.py --check
 	python3 tools/planet_epoch.py --check
 	python3 tools/scene_epoch.py --check
+	python3 tools/comets_snapshot.py --check
 	python3 tools/belt_sample.py --check
 	python3 tools/constellations.py --check
 	python3 tools/stars.py --check
@@ -143,6 +144,7 @@ test-core: build/catalog-orbits.dylib $(HEADLESS_TEST_BINS)
 	python3 tests/test_satellite_catalog.py
 	python3 tests/test_planet_epoch.py
 	python3 tests/test_scene_epoch.py
+	python3 tests/test_comets_snapshot.py
 	$(MAKE) test-binaries TEST_BINS="$(HEADLESS_TEST_BINS)"
 
 test-binaries: $(TEST_BINS)

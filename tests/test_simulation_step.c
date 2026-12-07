@@ -175,6 +175,27 @@ static void test_family_scenes_converge_over_20_days(void)
     }
 }
 
+static void test_clock_1pn_flag_and_contact_monitoring_paths(void)
+{
+    SolarSystem newtonian = solar_system_create_sun_mercury();
+    SolarSystem relativistic = newtonian;
+    BodyTrails trails = body_trails_create();
+    SimulationClock clock_n = {.step_seconds = 300.0, .integrator = PHYSICS_YOSHIDA4};
+    SimulationClock clock_gr = {.step_seconds = 300.0, .integrator = PHYSICS_YOSHIDA4, .relativistic_1pn = true};
+    assert(!clock_n.relativistic_1pn);
+
+    physics_compute_accelerations(newtonian.bodies, newtonian.body_count);
+    physics_compute_accelerations(relativistic.bodies, relativistic.body_count);
+    physics_add_1pn_schwarzschild(relativistic.bodies, relativistic.body_count);
+    for (int i = 0; i < 100; ++i) {
+        simulation_clock_tick(&newtonian, NULL, &clock_n);
+        simulation_clock_tick(&relativistic, &trails, &clock_gr);
+    }
+    assert(clock_n.contact_tick == 0 && clock_gr.contact_tick == 0);
+    assert(vec3d_length(vec3d_sub(relativistic.bodies[1].position_m, newtonian.bodies[1].position_m)) > 1.0);
+    body_trails_destroy(&trails);
+}
+
 int main(void)
 {
     test_stalled_frames_are_distinguished_from_slow_frames();
@@ -183,6 +204,7 @@ int main(void)
     test_family_scenes_converge_over_20_days();
     test_trail_sampling_is_independent_of_physics_step_size();
     test_frame_partitioning_preserves_state_and_pending_time();
+    test_clock_1pn_flag_and_contact_monitoring_paths();
     puts("test_simulation_step passed");
     return 0;
 }

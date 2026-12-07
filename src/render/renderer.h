@@ -16,7 +16,7 @@ typedef enum RenderScaleMode {
     RENDER_SCALE_REAL
 } RenderScaleMode;
 
-typedef enum RenderTrailFrame { RENDER_TRAILS_ABSOLUTE, RENDER_TRAILS_PARENT } RenderTrailFrame;
+typedef enum RenderTrailFrame { RENDER_TRAILS_ABSOLUTE, RENDER_TRAILS_PARENT, RENDER_TRAILS_COROTATING } RenderTrailFrame;
 
 typedef struct RenderSystemFrame {
     size_t root_index;
@@ -114,11 +114,13 @@ Vec3d renderer_trail_point_position(const SolarSystem *system, const BodyTrails 
 Vec3d renderer_trail_point_in_frame(const SolarSystem *system, const BodyTrails *trails, size_t body_index,
     size_t point_index, RenderScaleMode mode, RenderTrailFrame frame);
 /* Per-frame lookups the trail drawer would otherwise repeat for every stored
- * sample: each body's parent index (a scan of the body list) and its drawn
- * position. Build once per frame; renderer_trail_point_cached returns exactly
- * what renderer_trail_point_in_frame would. */
+ * sample: each body's parent index (a scan of the body list), its co-rotating
+ * reference body, and its drawn position. Build once per frame;
+ * renderer_trail_point_cached returns exactly what
+ * renderer_trail_point_in_frame would. */
 typedef struct RenderFrameCache {
     int parent[SOLAR_SYSTEM_BODY_CAPACITY];
+    int corot_ref[SOLAR_SYSTEM_BODY_CAPACITY];
     Vec3d position[SOLAR_SYSTEM_BODY_CAPACITY];
 } RenderFrameCache;
 void renderer_frame_cache_build(RenderFrameCache *cache, const SolarSystem *system, RenderScaleMode mode);

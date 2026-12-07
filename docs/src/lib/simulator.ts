@@ -772,7 +772,7 @@ export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: Runti
       const contact = state.contactSeconds ? ` · Contact sphere crossed at ${Number(state.contactSeconds.toPrecision(12))} s: a step's straight-line drift passed within the bodies' radii (may be a coarse-step artifact); lesson errors are withheld` : '';
       setText(readouts.scene, `${activeBodyCount} active bodies · ${lessonNames[state.lesson] ?? 'Catalog epoch JD 2461200.5 TDB'}${contact}`);
       setText(controls.step, `Step +${state.dt} s`);
-      setSegment(controls.trailFrames, button => Number(button.dataset.trailFrame) === (state.trailFrame ? 1 : 0));
+      setSegment(controls.trailFrames, button => Number(button.dataset.trailFrame) === state.trailFrame);
       setSwitch(controls.vectors, Boolean(state.vectors));
       setSwitch(controls.grid, state.grid !== false);
       setSwitch(controls.labels, state.labels !== false);
@@ -795,7 +795,12 @@ export function createSimulatorModule(canvas: HTMLCanvasElement, readouts: Runti
       setText(readouts.energyChange, `${state.energyChange.toExponential(3)} · ΔE / (K₀ + |U₀|)`);
       setText(readouts.momentum, `${state.momentum.toExponential(6)} kg·m/s · ${state.isolated ? 'isolated system' : 'fixed-body constraint; not conserved'}`);
       setText(readouts.angularMomentum, `${state.angularMomentum.toExponential(6)} kg·m²/s`);
-      setText(readouts.integration, `${state.method ? 'Euler (teaching comparison)' : 'Velocity-Verlet'} · ${state.dt} s · ${state.ticks} ticks`);
+      const methodLabel = state.method === 1
+        ? 'Euler (teaching comparison)'
+        : state.method === 2
+          ? 'Yoshida-4 (4th-order symplectic)'
+          : 'Velocity-Verlet';
+      setText(readouts.integration, `${methodLabel} · ${state.dt} s · ${state.ticks} ticks`);
       setText(readouts.magnification, state.magnification > 0 ? `${state.magnification.toPrecision(5)}× physical radius` : 'Unknown radius — marker only');
       setText(readouts.position, `${state.position.map(value => value.toExponential(6)).join(', ')} m`);
       setText(readouts.velocity, `${state.velocity.map(value => value.toExponential(6)).join(', ')} m/s`);
@@ -1228,7 +1233,7 @@ export function mountSimulator(root: HTMLElement): void {
     if (button.getAttribute('aria-pressed') !== 'true') send('view');
   }));
   controls.trailFrames?.forEach(button => button.addEventListener('click', () => {
-    if (button.getAttribute('aria-pressed') !== 'true') send('trails');
+    if (button.getAttribute('aria-pressed') !== 'true') send('trails', Number(button.dataset.trailFrame));
   }));
 
   document.addEventListener('visibilitychange', () => send('background', document.hidden ? 1 : 0));

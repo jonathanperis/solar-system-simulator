@@ -5,7 +5,7 @@
 #include "physics.h"
 #include "scene_epoch.h"
 
-_Static_assert(SOLAR_CORE_SCENE_BODY_COUNT == 32, "V5: the main scene has 32 bodies");
+_Static_assert(SOLAR_CORE_SCENE_BODY_COUNT == 36, "main scene has 36 bodies");
 _Static_assert(SOLAR_CORE_SCENE_BODY_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY, "main scene must fit the body array");
 _Static_assert(SOLAR_FAMILY_SCENE_PLANET_COUNT + SOLAR_JOVIAN_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY &&
     SOLAR_FAMILY_SCENE_PLANET_COUNT + SOLAR_URANIAN_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY &&
@@ -459,8 +459,8 @@ static Body planet_at_epoch(Body (*factory)(void), size_t planet_index)
     return body;
 }
 
-/* Vesta, Pluto, Didymos and Patroclus at their pinned heliocentric (system
- * barycenter) epoch states. */
+/* Vesta, Pluto, Ceres, Eris, Haumea, Makemake, Didymos and Patroclus at their
+ * pinned heliocentric (system barycenter) epoch states. */
 static Body small_body_at_epoch(Body (*factory)(void), int code)
 {
     Body body = factory();
@@ -559,7 +559,46 @@ SolarSystem solar_system_create_current(void)
     (void)solar_system_append(&system, &pluto);
     append_moons(&system, pluto_index, true);
     place_family_barycenter(&system, pluto_index);
+    /* Remaining main-scene dwarf planets (Ceres, Eris, Haumea, Makemake) stay
+     * single bodies without unpinned outer moons (SPEC R23). */
+    Body (*const dwarfs[])(void) = {
+        solar_system_create_ceres_at_perihelion,
+        solar_system_create_eris_at_perihelion,
+        solar_system_create_haumea_at_perihelion,
+        solar_system_create_makemake_at_perihelion,
+    };
+    const BodyId dwarf_ids[] = {BODY_ID_CERES, BODY_ID_ERIS, BODY_ID_HAUMEA, BODY_ID_MAKEMAKE};
+    for (size_t i = 0; i < sizeof(dwarfs) / sizeof(dwarfs[0]); ++i) {
+        Body dwarf = small_body_at_epoch(dwarfs[i], (int)dwarf_ids[i]);
+        (void)solar_system_append(&system, &dwarf);
+    }
     return system;
+}
+
+/* Builds a dwarf planet at a planar prograde perihelion in the ecliptic (X/Z)
+ * plane along unit ecliptic direction (dir_x, dir_y), keeping true SI values
+ * and physical-data provenance separate from epoch overrides. */
+static Body dwarf_planet_at_perihelion(
+    const char *name,
+    BodyId id,
+    double mass_kg,
+    double radius_m,
+    double semi_major_axis_m,
+    double eccentricity,
+    double dir_x,
+    double dir_y,
+    PhysicalQuality mass_quality,
+    PhysicalQuality radius_quality
+)
+{
+    double q = semi_major_axis_m * (1.0 - eccentricity);
+    double v = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * (2.0 / q - 1.0 / semi_major_axis_m));
+    Body body = body_create_identified(name, BODY_KIND_DWARF_PLANET, id, BODY_ID_SUN,
+        mass_kg, radius_m, ecliptic_plane(q * dir_x, q * dir_y), ecliptic_plane(-v * dir_y, v * dir_x), false);
+    body.mass_quality = mass_quality;
+    body.radius_quality = radius_quality;
+    body.group = "Dwarf planets";
+    return body;
 }
 
 Body solar_system_create_pluto_at_perihelion(void)
@@ -567,12 +606,37 @@ Body solar_system_create_pluto_at_perihelion(void)
     /* Pluto's perihelion (29.6 AU) is inside Neptune's orbit. It starts on
      * the ecliptic +Y axis, opposite Neptune's start on -Y, so the synthetic
      * phases begin about 59 AU apart; the real 3:2 resonance is not modeled. */
-    double q = SOLAR_PLUTO_SEMI_MAJOR_AXIS_M * (1 - SOLAR_PLUTO_ECCENTRICITY);
-    double v = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * (2 / q - 1 / SOLAR_PLUTO_SEMI_MAJOR_AXIS_M));
-    Body pluto = body_create_identified("Pluto", BODY_KIND_DWARF_PLANET, BODY_ID_PLUTO, BODY_ID_SUN,
-        SOLAR_PLUTO_MASS_KG, SOLAR_PLUTO_RADIUS_M, ecliptic_plane(0, q), ecliptic_plane(-v, 0), false);
-    pluto.group = "Dwarf planets";
-    return pluto;
+    return dwarf_planet_at_perihelion("Pluto", BODY_ID_PLUTO, SOLAR_PLUTO_MASS_KG, SOLAR_PLUTO_RADIUS_M,
+        SOLAR_PLUTO_SEMI_MAJOR_AXIS_M, SOLAR_PLUTO_ECCENTRICITY, 0.0, 1.0,
+        PHYSICAL_MEASURED, PHYSICAL_MEASURED);
+}
+
+Body solar_system_create_ceres_at_perihelion(void)
+{
+    return dwarf_planet_at_perihelion("Ceres", BODY_ID_CERES, SOLAR_CERES_MASS_KG, SOLAR_CERES_RADIUS_M,
+        SOLAR_CERES_SEMI_MAJOR_AXIS_M, SOLAR_CERES_ECCENTRICITY, -1.0, 0.0,
+        PHYSICAL_MEASURED, PHYSICAL_MEASURED);
+}
+
+Body solar_system_create_eris_at_perihelion(void)
+{
+    return dwarf_planet_at_perihelion("Eris", BODY_ID_ERIS, SOLAR_ERIS_MASS_KG, SOLAR_ERIS_RADIUS_M,
+        SOLAR_ERIS_SEMI_MAJOR_AXIS_M, SOLAR_ERIS_ECCENTRICITY, 1.0, 0.0,
+        PHYSICAL_MEASURED, PHYSICAL_MEASURED);
+}
+
+Body solar_system_create_haumea_at_perihelion(void)
+{
+    return dwarf_planet_at_perihelion("Haumea", BODY_ID_HAUMEA, SOLAR_HAUMEA_MASS_KG, SOLAR_HAUMEA_RADIUS_M,
+        SOLAR_HAUMEA_SEMI_MAJOR_AXIS_M, SOLAR_HAUMEA_ECCENTRICITY, 0.0, -1.0,
+        PHYSICAL_MEASURED, PHYSICAL_ESTIMATED);
+}
+
+Body solar_system_create_makemake_at_perihelion(void)
+{
+    return dwarf_planet_at_perihelion("Makemake", BODY_ID_MAKEMAKE, SOLAR_MAKEMAKE_MASS_KG, SOLAR_MAKEMAKE_RADIUS_M,
+        SOLAR_MAKEMAKE_SEMI_MAJOR_AXIS_M, SOLAR_MAKEMAKE_ECCENTRICITY, 0.0, 1.0,
+        PHYSICAL_ESTIMATED, PHYSICAL_MEASURED);
 }
 
 Body solar_system_create_didymos_at_perihelion(void)

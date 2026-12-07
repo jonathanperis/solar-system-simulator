@@ -29,14 +29,14 @@ test('Pluto, Didymos and Patroclus moons open their small-body system scenes', a
   await expect(page.locator('[data-inspector-parent]')).toHaveText('Patroclus');
   // Pluto and Charon are large bodies: they belong to the main scene.
   await page.goto(`${base}?body=charon`);
-  await expect(page.locator('[data-active-scene]')).toContainText('32 active bodies');
+  await expect(page.locator('[data-active-scene]')).toContainText('36 active bodies');
   await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Charon;');
 });
 
 test('the scene picker switches between the main scene and planet systems', async ({ page }) => {
   await page.goto(base);
   await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
-  await expect(page.locator('[data-active-scene]')).toContainText('32 active bodies');
+  await expect(page.locator('[data-active-scene]')).toContainText('36 active bodies');
   const scene = page.getByRole('combobox', { name: 'Scene', exact: true });
   await expect(scene).toHaveValue('0');
   // A132: choosing a scene loads it.
@@ -48,7 +48,7 @@ test('the scene picker switches between the main scene and planet systems', asyn
   const bodies = page.getByRole('combobox', { name: 'Body', exact: true, includeHidden: true });
   await expect(bodies.locator('option', { hasText: 'Cordelia' })).toHaveCount(1);
   await scene.selectOption('0');
-  await expect(page.locator('[data-active-scene]')).toContainText('32 active bodies · Main scene');
+  await expect(page.locator('[data-active-scene]')).toContainText('36 active bodies · Main scene');
   await expect(bodies.locator('option', { hasText: 'Cordelia' })).toHaveCount(0);
   await expect(bodies.locator('option', { hasText: /^Titan —/ })).toHaveCount(1);
 });

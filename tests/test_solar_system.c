@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "sim/constants.h"
+#include "sim/diagnostics.h"
 #include "sim/solar_system.h"
 #include "sim/scene_epoch.h"
 #include "sim/lessons.h"
@@ -333,11 +334,13 @@ static void test_saturn_constants_and_derived_perihelion_state(void)
 static void test_main_scene_holds_the_large_bodies_in_a_stable_order(void)
 {
     /* The main scene: the Sun, eight planets, Vesta, the Earth and Mars
-     * systems, Pluto and the 18 major moons, including Charon. Small moons
-     * live in family scenes. */
+     * systems, the 18 major moons (including Charon), and the dwarf planets
+     * Pluto, Ceres, Eris, Haumea and Makemake. Small moons live in family
+     * scenes. */
     const char *names[] = {"Sun", "Mercury", "Venus", "Earth", "Moon", "Mars", "Phobos", "Deimos", "Vesta", "Jupiter",
         "Io", "Europa", "Ganymede", "Callisto", "Saturn", "Mimas", "Enceladus", "Tethys", "Dione", "Rhea", "Titan",
-        "Iapetus", "Uranus", "Ariel", "Umbriel", "Titania", "Oberon", "Miranda", "Neptune", "Triton", "Pluto", "Charon"};
+        "Iapetus", "Uranus", "Ariel", "Umbriel", "Titania", "Oberon", "Miranda", "Neptune", "Triton", "Pluto", "Charon",
+        "Ceres", "Eris", "Haumea", "Makemake"};
     SolarSystem system = solar_system_create_current();
     assert(SOLAR_SYSTEM_BODY_CAPACITY == 300);
     assert(system.body_count == sizeof(names) / sizeof(names[0]));
@@ -353,6 +356,14 @@ static void test_main_scene_holds_the_large_bodies_in_a_stable_order(void)
     assert(system.bodies[14].parent_id == BODY_ID_SUN);
     assert(system.bodies[30].id == BODY_ID_PLUTO && system.bodies[30].kind == BODY_KIND_DWARF_PLANET);
     assert(solar_system_parent_index(&system, 31) == 30);
+    assert(system.bodies[32].id == BODY_ID_CERES && system.bodies[32].kind == BODY_KIND_DWARF_PLANET &&
+           system.bodies[32].parent_id == BODY_ID_SUN);
+    assert(system.bodies[33].id == BODY_ID_ERIS && system.bodies[33].kind == BODY_KIND_DWARF_PLANET &&
+           system.bodies[33].parent_id == BODY_ID_SUN);
+    assert(system.bodies[34].id == BODY_ID_HAUMEA && system.bodies[34].kind == BODY_KIND_DWARF_PLANET &&
+           system.bodies[34].parent_id == BODY_ID_SUN);
+    assert(system.bodies[35].id == BODY_ID_MAKEMAKE && system.bodies[35].kind == BODY_KIND_DWARF_PLANET &&
+           system.bodies[35].parent_id == BODY_ID_SUN);
 }
 
 static void test_small_body_primaries_start_at_planar_perihelion(void)
@@ -429,7 +440,7 @@ static void test_family_scenes_hold_a_planet_and_its_complete_catalog(void)
 static void test_scene_capacity_is_named_and_appends_are_bounded(void)
 {
     SolarSystem system = solar_system_create_current();
-    assert(SOLAR_CORE_SCENE_BODY_COUNT == 32);
+    assert(SOLAR_CORE_SCENE_BODY_COUNT == 36);
     assert(system.body_count == SOLAR_CORE_SCENE_BODY_COUNT);
     assert(SOLAR_SYSTEM_BODY_CAPACITY >= SOLAR_CORE_SCENE_BODY_COUNT);
 
@@ -1299,6 +1310,112 @@ static void test_saturn_accelerates_toward_sun_and_moves_tangentially(void)
     assert(system.bodies[1].position_m.z > initial.z);
 }
 
+static void test_dwarf_planet_constants_and_perihelion_factories(void)
+{
+    assert_gm(SOLAR_CERES_MASS_KG, 62.6284);
+    assert_close(SOLAR_CERES_RADIUS_M, 469730.0, 1e-6);
+    assert_close(SOLAR_CERES_SEMI_MAJOR_AXIS_M, 2.7675 * SOLAR_AU_METERS, 1e-3);
+    assert_close(SOLAR_CERES_ECCENTRICITY, 0.0758, 1e-12);
+
+    assert_close(SOLAR_ERIS_MASS_KG, 1.66e22, 1.66e22 * 1e-12);
+    assert_close(SOLAR_ERIS_RADIUS_M, 1200000.0, 1e-6);
+    assert_close(SOLAR_ERIS_SEMI_MAJOR_AXIS_M, 67.864 * SOLAR_AU_METERS, 1e-3);
+    assert_close(SOLAR_ERIS_ECCENTRICITY, 0.43607, 1e-12);
+
+    assert_close(SOLAR_HAUMEA_MASS_KG, 4.006e21, 4.006e21 * 1e-12);
+    assert_close(SOLAR_HAUMEA_RADIUS_M, 715000.0, 1e-6);
+    assert_close(SOLAR_HAUMEA_SEMI_MAJOR_AXIS_M, 43.116 * SOLAR_AU_METERS, 1e-3);
+    assert_close(SOLAR_HAUMEA_ECCENTRICITY, 0.19642, 1e-12);
+
+    assert_close(SOLAR_MAKEMAKE_MASS_KG, 3.1e21, 3.1e21 * 1e-12);
+    assert_close(SOLAR_MAKEMAKE_RADIUS_M, 714000.0, 1e-6);
+    assert_close(SOLAR_MAKEMAKE_SEMI_MAJOR_AXIS_M, 45.430 * SOLAR_AU_METERS, 1e-3);
+    assert_close(SOLAR_MAKEMAKE_ECCENTRICITY, 0.16126, 1e-12);
+
+    const struct {
+        Body body;
+        const char *name;
+        BodyId id;
+        double mass_kg, radius_m, a_m, e;
+        PhysicalQuality mass_q, radius_q;
+    } cases[] = {
+        {solar_system_create_ceres_at_perihelion(), "Ceres", BODY_ID_CERES,
+            SOLAR_CERES_MASS_KG, SOLAR_CERES_RADIUS_M, SOLAR_CERES_SEMI_MAJOR_AXIS_M, SOLAR_CERES_ECCENTRICITY,
+            PHYSICAL_MEASURED, PHYSICAL_MEASURED},
+        {solar_system_create_eris_at_perihelion(), "Eris", BODY_ID_ERIS,
+            SOLAR_ERIS_MASS_KG, SOLAR_ERIS_RADIUS_M, SOLAR_ERIS_SEMI_MAJOR_AXIS_M, SOLAR_ERIS_ECCENTRICITY,
+            PHYSICAL_MEASURED, PHYSICAL_MEASURED},
+        {solar_system_create_haumea_at_perihelion(), "Haumea", BODY_ID_HAUMEA,
+            SOLAR_HAUMEA_MASS_KG, SOLAR_HAUMEA_RADIUS_M, SOLAR_HAUMEA_SEMI_MAJOR_AXIS_M, SOLAR_HAUMEA_ECCENTRICITY,
+            PHYSICAL_MEASURED, PHYSICAL_ESTIMATED},
+        {solar_system_create_makemake_at_perihelion(), "Makemake", BODY_ID_MAKEMAKE,
+            SOLAR_MAKEMAKE_MASS_KG, SOLAR_MAKEMAKE_RADIUS_M, SOLAR_MAKEMAKE_SEMI_MAJOR_AXIS_M, SOLAR_MAKEMAKE_ECCENTRICITY,
+            PHYSICAL_ESTIMATED, PHYSICAL_MEASURED},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        Body b = cases[i].body;
+        assert(strcmp(b.name, cases[i].name) == 0);
+        assert(b.id == cases[i].id && b.kind == BODY_KIND_DWARF_PLANET && b.parent_id == BODY_ID_SUN);
+        assert(b.group != NULL && strcmp(b.group, "Dwarf planets") == 0);
+        assert(!b.fixed && b.j2 == 0.0);
+        assert_close(b.mass_kg, cases[i].mass_kg, cases[i].mass_kg * 1e-14);
+        assert_close(b.radius_m, cases[i].radius_m, 1e-6);
+        assert(b.mass_quality == cases[i].mass_q && b.radius_quality == cases[i].radius_q);
+        double q = cases[i].a_m * (1.0 - cases[i].e);
+        double r = vec3d_length(b.position_m), v = vec3d_length(b.velocity_mps);
+        assert(fabs(r / q - 1.0) < 1e-14 && fabs(b.position_m.y) < 1e-6);
+        assert(fabs(v / sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * (2.0 / q - 1.0 / cases[i].a_m)) - 1.0) < 1e-14);
+        assert(fabs(vec3d_dot(b.position_m, b.velocity_mps)) < 1e-9 * r * v);
+        assert(vec3d_cross(b.position_m, b.velocity_mps).y > 0.0);
+    }
+}
+
+static void test_main_scene_dwarf_planets_at_epoch_and_energy_conservation(void)
+{
+    SolarSystem system = solar_system_create_current();
+    assert(system.body_count == 36);
+    const struct {
+        size_t index;
+        BodyId id;
+        const char *name;
+        PhysicalQuality mass_q, radius_q;
+        double min_au, max_au;
+    } dwarfs[] = {
+        {32, BODY_ID_CERES, "Ceres", PHYSICAL_MEASURED, PHYSICAL_MEASURED, 2.70, 2.82},
+        {33, BODY_ID_ERIS, "Eris", PHYSICAL_MEASURED, PHYSICAL_MEASURED, 94.0, 97.0},
+        {34, BODY_ID_HAUMEA, "Haumea", PHYSICAL_MEASURED, PHYSICAL_ESTIMATED, 48.5, 51.0},
+        {35, BODY_ID_MAKEMAKE, "Makemake", PHYSICAL_ESTIMATED, PHYSICAL_MEASURED, 51.5, 54.0},
+    };
+    Vec3d ceres_initial = system.bodies[32].position_m;
+    for (size_t i = 0; i < sizeof(dwarfs) / sizeof(dwarfs[0]); ++i) {
+        const Body *b = &system.bodies[dwarfs[i].index];
+        assert(b->id == dwarfs[i].id && strcmp(b->name, dwarfs[i].name) == 0);
+        assert(b->kind == BODY_KIND_DWARF_PLANET && b->parent_id == BODY_ID_SUN);
+        assert(b->group != NULL && strcmp(b->group, "Dwarf planets") == 0);
+        assert(b->mass_quality == dwarfs[i].mass_q && b->radius_quality == dwarfs[i].radius_q);
+        assert(isfinite(b->position_m.x) && isfinite(b->position_m.y) && isfinite(b->position_m.z));
+        assert(isfinite(b->velocity_mps.x) && isfinite(b->velocity_mps.y) && isfinite(b->velocity_mps.z));
+        Vec3d r, v;
+        assert(scene_epoch_state((int)dwarfs[i].id, &r, &v));
+        assert(vec3d_length(vec3d_sub(b->position_m, r)) == 0.0);
+        assert(vec3d_length(vec3d_sub(b->velocity_mps, v)) == 0.0);
+        double dist_au = vec3d_length(b->position_m) / SOLAR_AU_METERS;
+        assert(dist_au > dwarfs[i].min_au && dist_au < dwarfs[i].max_au);
+    }
+    PhysicsDiagnostics initial = physics_diagnostics(&system);
+    double energy_scale = initial.kinetic_energy_j + fabs(initial.potential_energy_j);
+    const int steps = 100 * 5760;
+    for (int step = 0; step < steps; ++step) solar_system_step(&system, 15.0);
+    PhysicsDiagnostics after = physics_diagnostics(&system);
+    double rel_energy_err = fabs(after.total_energy_j - initial.total_energy_j) / energy_scale;
+    assert(isfinite(rel_energy_err) && rel_energy_err < 1e-8);
+    assert(vec3d_length(vec3d_sub(system.bodies[32].position_m, ceres_initial)) > 0.5 * SOLAR_AU_METERS);
+    for (size_t i = 32; i < 36; ++i) {
+        const Body *b = &system.bodies[i];
+        assert(isfinite(b->position_m.x) && isfinite(b->position_m.y) && isfinite(b->position_m.z));
+    }
+}
+
 int main(void)
 {
     test_masses_derive_from_cited_gm_values();
@@ -1338,6 +1455,8 @@ int main(void)
     test_jupiter_constants_and_derived_perihelion_state();
     test_saturn_constants_and_derived_perihelion_state();
     test_main_scene_holds_the_large_bodies_in_a_stable_order();
+    test_dwarf_planet_constants_and_perihelion_factories();
+    test_main_scene_dwarf_planets_at_epoch_and_energy_conservation();
     test_family_scenes_hold_a_planet_and_its_complete_catalog();
     test_small_body_primaries_start_at_planar_perihelion();
     test_oblateness_is_set_on_scene_planets_only();

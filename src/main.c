@@ -585,6 +585,7 @@ static bool start_app_lesson(SolarApp *state, LessonPreset lesson, double factor
     state->system_framed = state->body_framed = false;
     state->touring = false;
     state->morph_seconds = SOLAR_FLIGHT_SECONDS;
+    state->trail_frame = (lesson == LESSON_LAGRANGE) ? RENDER_TRAILS_COROTATING : RENDER_TRAILS_PARENT;
     if (lesson == LESSON_COLLISION) {
         state->render_mode = RENDER_SCALE_REAL;
         frame_selected_system(state, true);
@@ -593,9 +594,10 @@ static bool start_app_lesson(SolarApp *state, LessonPreset lesson, double factor
      * hides the body it orbits, and the default camera, placed for AU-scale
      * scenes, left Earth-Moon and Mars-Phobos as specks 0.2 AU away (B60). */
     if (lesson == LESSON_ENCOUNTER || lesson == LESSON_PLUTO_CHARON || lesson == LESSON_DART
-        || lesson == LESSON_EARTH_MOON || lesson == LESSON_PHOBOS)
+        || lesson == LESSON_EARTH_MOON || lesson == LESSON_PHOBOS || lesson == LESSON_J2_PRECESSION)
         frame_selected_system(state, true);
-    if (lesson == LESSON_RESONANCE) {
+    if (lesson == LESSON_RESONANCE || lesson == LESSON_LAGRANGE || lesson == LESSON_TRANSFER
+        || lesson == LESSON_GR_PRECESSION) {
         state->session.selected_body_index = 0;
         frame_selected_system(state, true);
     }
@@ -790,7 +792,15 @@ static void solar_app_command(SolarApp *state, SolarCommand command, int value)
             if (state->sky) state->sky_yaw = state->sky_pitch = 0.0f;
             else frame_selected_body(state, true);
             break;
-        case SOLAR_COMMAND_TRAILS: state->trail_frame = state->trail_frame == RENDER_TRAILS_ABSOLUTE ? RENDER_TRAILS_PARENT : RENDER_TRAILS_ABSOLUTE; break;
+        case SOLAR_COMMAND_TRAILS:
+            if (value < 0) {
+                state->trail_frame = state->trail_frame == RENDER_TRAILS_PARENT ? RENDER_TRAILS_ABSOLUTE
+                    : state->trail_frame == RENDER_TRAILS_ABSOLUTE ? RENDER_TRAILS_COROTATING
+                    : RENDER_TRAILS_PARENT;
+            } else if (value <= (int)RENDER_TRAILS_COROTATING) {
+                state->trail_frame = (RenderTrailFrame)value;
+            }
+            break;
         case SOLAR_COMMAND_VECTORS: state->vectors = !state->vectors; break;
         case SOLAR_COMMAND_GRID: state->grid = !state->grid; break;
         case SOLAR_COMMAND_LABELS: state->labels = !state->labels; break;
@@ -1117,7 +1127,7 @@ static void solar_app_update_draw(void *user_data)
         if (IsKeyPressed(KEY_V)) solar_app_command(state, SOLAR_COMMAND_VIEW, 0);
         if (IsKeyPressed(KEY_LEFT_BRACKET)) solar_app_command(state, SOLAR_COMMAND_SPEED, state->session.speed_preset - 1);
         if (IsKeyPressed(KEY_RIGHT_BRACKET)) solar_app_command(state, SOLAR_COMMAND_SPEED, state->session.speed_preset + 1);
-        if (IsKeyPressed(KEY_T)) solar_app_command(state, SOLAR_COMMAND_TRAILS, 0);
+        if (IsKeyPressed(KEY_T)) solar_app_command(state, SOLAR_COMMAND_TRAILS, -1);
         if (IsKeyPressed(KEY_X)) solar_app_command(state, SOLAR_COMMAND_VECTORS, 0);
         if (IsKeyPressed(KEY_G)) solar_app_command(state, SOLAR_COMMAND_GRID, 0);
         if (IsKeyPressed(KEY_H)) solar_app_command(state, SOLAR_COMMAND_LABELS, 0);
@@ -1177,8 +1187,11 @@ static void solar_app_update_draw(void *user_data)
         }
         if (!state->session.catalog_experiment && !lesson_is_scene(state->session.lesson)) {
             double dt = simulation_clock_step_seconds(&state->session.clock);
-            if (IsKeyPressed(KEY_I)) start_app_lesson(state, state->session.lesson, state->session.velocity_factor,
-                state->session.clock.integrator == PHYSICS_VERLET ? PHYSICS_EULER : PHYSICS_VERLET, dt);
+            if (IsKeyPressed(KEY_I)) {
+                PhysicsIntegrator next_method = state->session.clock.integrator == PHYSICS_VERLET ? PHYSICS_EULER
+                    : state->session.clock.integrator == PHYSICS_EULER ? PHYSICS_YOSHIDA4 : PHYSICS_VERLET;
+                start_app_lesson(state, state->session.lesson, state->session.velocity_factor, next_method, dt);
+            }
             if (IsKeyPressed(KEY_D)) start_app_lesson(state, state->session.lesson, state->session.velocity_factor,
                 state->session.clock.integrator, next_lesson_step(state->session.lesson, dt));
             int dir = (IsKeyPressed(KEY_EQUAL) ? 1 : 0) - (IsKeyPressed(KEY_MINUS) ? 1 : 0);
@@ -1481,7 +1494,8 @@ static void solar_app_update_draw(void *user_data)
         y += 26;
         PhysicsDiagnostics diagnostics = physics_diagnostics(&state->session.system);
         DrawText(TextFormat("%s | %s | dt %.1f s | tick %llu | Accel %.5g m/s^2", lesson_name(state->session.lesson),
-            state->session.clock.integrator == PHYSICS_EULER ? "Euler (teaching)" : "Verlet",
+            state->session.clock.integrator == PHYSICS_YOSHIDA4 ? "Yoshida-4"
+                : state->session.clock.integrator == PHYSICS_EULER ? "Euler (teaching)" : "Verlet",
             simulation_clock_step_seconds(&state->session.clock), (unsigned long long)state->session.clock.ticks, body.acceleration_mps2),
             20, y, 16, RAYWHITE);
         y += 22;
@@ -1495,7 +1509,8 @@ static void solar_app_update_draw(void *user_data)
         DrawText("K: scene | L: lesson | I: integrator | D: dt | - / =: initial speed | M: contact model (changes reset)", 20, y, 16, RAYWHITE);
         y += 22;
         DrawText(TextFormat("T: trails (%s) | O: orbits | X: vectors | G: grid | H: labels | Q: belt | S: constellations",
-            state->trail_frame == RENDER_TRAILS_PARENT ? "parent-relative" : "absolute"), 20, y, 16, RAYWHITE);
+            state->trail_frame == RENDER_TRAILS_COROTATING ? "co-rotating"
+                : state->trail_frame == RENDER_TRAILS_PARENT ? "parent-relative" : "absolute"), 20, y, 16, RAYWHITE);
         y += 22;
         DrawText("W: from Earth | E: export SI | Vectors: green velocity / orange acceleration (illustrative)", 20, y, 16, RAYWHITE);
         y += 22;

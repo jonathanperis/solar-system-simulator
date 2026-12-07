@@ -11,7 +11,8 @@ const char *lesson_name(LessonPreset preset)
         "barycentric-core", "resonance", "encounter", "collision",
         "jupiter-system", "saturn-system", "uranus-system", "neptune-system", "pluto-system", "didymos-system",
         "patroclus-system",
-        "pluto-charon", "dart"};
+        "pluto-charon", "dart",
+        "j2-precession", "lagrange", "transfer", "gr-precession"};
     _Static_assert(sizeof(names) / sizeof(names[0]) == LESSON_COUNT, "every preset needs a name");
     return preset >= 0 && preset < LESSON_COUNT ? names[preset] : "catalog";
 }
@@ -45,7 +46,8 @@ size_t lesson_subject_index(LessonPreset preset)
     /* A family scene opens on its primary. */
     if (lesson_family_planet(preset) != BODY_ID_NONE) return (size_t)solar_system_family_planet_index(lesson_family_planet(preset));
     if (preset == LESSON_CORE || preset == LESSON_BARYCENTRIC_CORE) return 0;
-    return preset == LESSON_RESONANCE || preset == LESSON_ENCOUNTER ? 2 : 1;
+    if (preset == LESSON_TRANSFER) return 3;
+    return preset == LESSON_RESONANCE || preset == LESSON_ENCOUNTER || preset == LESSON_LAGRANGE ? 2 : 1;
 }
 
 double lesson_default_step(LessonPreset preset) { return preset == LESSON_COLLISION ? .1 : 15; }
@@ -172,6 +174,77 @@ static void build_lesson(LessonPreset preset, double velocity_factor, SolarSyste
         system.bodies[0] = parent;
         system.bodies[1] = moon;
         system.body_count = 2;
+    } else if (preset == LESSON_J2_PRECESSION) {
+        Body earth = solar_system_create_earth_at_perihelion();
+        earth.position_m = earth.velocity_mps = vec3d_zero();
+        earth.parent_id = BODY_ID_NONE;
+        earth.fixed = true;
+        earth.j2 = SOLAR_EARTH_J2;
+        earth.j2_radius_m = SOLAR_EARTH_RADIUS_M;
+        earth.pole = (Vec3d){0.0, 1.0, 0.0};
+        const double a = 1.5 * SOLAR_EARTH_RADIUS_M, e = 0.05;
+        const double q = a * (1.0 - e), inc = acos(-1.0) / 4.0;
+        const double speed = sqrt(SOLAR_G * SOLAR_EARTH_MASS_KG * (2.0 / q - 1.0 / a)) * velocity_factor;
+        Body sat = body_create_identified("Inclined satellite", BODY_KIND_ASTEROID, (BodyId)1000001, BODY_ID_EARTH,
+            0.0, 0.0, orbit_ecliptic_to_simulation((Vec3d){q, 0.0, 0.0}),
+            orbit_ecliptic_to_simulation((Vec3d){0.0, speed * cos(inc), speed * sin(inc)}), false);
+        sat.mass_quality = sat.radius_quality = PHYSICAL_UNKNOWN;
+        sat.group = "Controlled test particles";
+        system.bodies[0] = earth;
+        system.bodies[1] = sat;
+        system.body_count = 2;
+    } else if (preset == LESSON_LAGRANGE) {
+        const double a = SOLAR_JUPITER_SEMI_MAJOR_AXIS_M;
+        const double total_mass = SOLAR_SUN_MASS_KG + SOLAR_JUPITER_MASS_KG;
+        const double eta = SOLAR_JUPITER_MASS_KG / total_mass;
+        const double omega = sqrt(SOLAR_G * total_mass / (a * a * a));
+        const double v_rel = omega * a;
+        const double theta = 65.0 * acos(-1.0) / 180.0;
+        Body sun = solar_system_create_sun_only().bodies[0];
+        sun.fixed = false;
+        sun.position_m = orbit_ecliptic_to_simulation((Vec3d){-eta * a, 0.0, 0.0});
+        sun.velocity_mps = orbit_ecliptic_to_simulation((Vec3d){0.0, -eta * v_rel, 0.0});
+        Body jupiter = solar_system_create_jupiter_at_perihelion();
+        jupiter.position_m = orbit_ecliptic_to_simulation((Vec3d){(1.0 - eta) * a, 0.0, 0.0});
+        jupiter.velocity_mps = orbit_ecliptic_to_simulation((Vec3d){0.0, (1.0 - eta) * v_rel, 0.0});
+        const double tx = -eta * a + a * cos(theta), ty = a * sin(theta);
+        Body trojan = body_create_identified("L4 Trojan", BODY_KIND_ASTEROID, (BodyId)1000001, BODY_ID_SUN,
+            0.0, 0.0, orbit_ecliptic_to_simulation((Vec3d){tx, ty, 0.0}),
+            orbit_ecliptic_to_simulation((Vec3d){-omega * ty * velocity_factor, omega * tx * velocity_factor, 0.0}), false);
+        trojan.mass_quality = trojan.radius_quality = PHYSICAL_UNKNOWN;
+        trojan.group = "Controlled test particles";
+        system.bodies[0] = sun;
+        system.bodies[1] = jupiter;
+        system.bodies[2] = trojan;
+        system.body_count = 3;
+    } else if (preset == LESSON_TRANSFER) {
+        system = solar_system_create_sun_only();
+        const double mu = SOLAR_G * SOLAR_SUN_MASS_KG;
+        const double r1 = SOLAR_AU_METERS, r2 = SOLAR_MARS_SEMI_MAJOR_AXIS_M;
+        const double v1 = sqrt(mu / r1), v2 = sqrt(mu / r2);
+        const double a_t = 0.5 * (r1 + r2);
+        const double t_trans = acos(-1.0) * sqrt(a_t * a_t * a_t / mu);
+        const double phi0 = acos(-1.0) - sqrt(mu / (r2 * r2 * r2)) * t_trans;
+        const double vp = sqrt(mu * (2.0 / r1 - 1.0 / a_t)) * velocity_factor;
+        const double r_soi = r1 * pow(SOLAR_EARTH_MASS_KG / SOLAR_SUN_MASS_KG, 0.4);
+        Body earth = solar_system_create_earth_at_perihelion();
+        earth.position_m = orbit_ecliptic_to_simulation((Vec3d){r1, 0.0, 0.0});
+        earth.velocity_mps = orbit_ecliptic_to_simulation((Vec3d){0.0, v1, 0.0});
+        Body mars = solar_system_create_mars_at_perihelion();
+        mars.position_m = orbit_ecliptic_to_simulation((Vec3d){r2 * cos(phi0), r2 * sin(phi0), 0.0});
+        mars.velocity_mps = orbit_ecliptic_to_simulation((Vec3d){-v2 * sin(phi0), v2 * cos(phi0), 0.0});
+        Body probe = body_create_identified("Transfer probe", BODY_KIND_ASTEROID, (BodyId)1000001, BODY_ID_SUN,
+            0.0, 0.0, orbit_ecliptic_to_simulation((Vec3d){r1 + r_soi, 0.0, 0.0}),
+            orbit_ecliptic_to_simulation((Vec3d){0.0, vp, 0.0}), false);
+        probe.mass_quality = probe.radius_quality = PHYSICAL_UNKNOWN;
+        probe.group = "Controlled test particles";
+        system.bodies[1] = earth;
+        system.bodies[2] = mars;
+        system.bodies[3] = probe;
+        system.body_count = 4;
+    } else if (preset == LESSON_GR_PRECESSION) {
+        system = solar_system_create_sun_mercury();
+        system.bodies[1].velocity_mps = vec3d_scale(system.bodies[1].velocity_mps, velocity_factor);
     } else {
         system = solar_system_create_sun_only();
         Body planet = solar_system_create_earth_at_perihelion();
@@ -269,7 +342,7 @@ static double mean_longitude(Vec3d r, Vec3d v, double mu, double *periapsis)
 
 double lesson_resonant_angle_degrees(const SolarSystem *system)
 {
-    if (system->body_count != 3 || system->bodies[1].id != BODY_ID_JUPITER) return NAN;
+    if (system->body_count != 3 || !system->bodies[0].fixed || system->bodies[1].id != BODY_ID_JUPITER) return NAN;
     Vec3d origin = system->bodies[0].position_m, velocity = system->bodies[0].velocity_mps;
     double mu = SOLAR_G * system->bodies[0].mass_kg, periapsis, unused;
     double jupiter = mean_longitude(vec3d_sub(system->bodies[1].position_m, origin), vec3d_sub(system->bodies[1].velocity_mps, velocity), mu, &unused);

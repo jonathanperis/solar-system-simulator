@@ -267,24 +267,131 @@ Vec3d renderer_trail_point_position(const SolarSystem *system, const BodyTrails 
     return trail_point_with_parent(system, trails, body_index, point_index, mode, parent);
 }
 
+/* Heaviest child of `parent_index` (lowest index breaks ties), or if
+ * `parent_index` has no children, heaviest other body; -1 when none exists. */
+static int corotating_reference_index(const SolarSystem *system, int parent_index)
+{
+    if (!system || parent_index < 0 || (size_t)parent_index >= system->body_count) return -1;
+    int best = -1;
+    double best_mass = -1.0;
+    for (size_t j = 0; j < system->body_count && j < SOLAR_SYSTEM_BODY_CAPACITY; ++j) {
+        if ((int)j == parent_index || solar_system_parent_index(system, j) != parent_index) continue;
+        double mass = system->bodies[j].mass_kg;
+        if (best < 0 || mass > best_mass) {
+            best = (int)j;
+            best_mass = mass;
+        }
+    }
+    if (best >= 0) return best;
+    for (size_t j = 0; j < system->body_count && j < SOLAR_SYSTEM_BODY_CAPACITY; ++j) {
+        if ((int)j == parent_index) continue;
+        double mass = system->bodies[j].mass_kg;
+        if (best < 0 || mass > best_mass) {
+            best = (int)j;
+            best_mass = mass;
+        }
+    }
+    return best;
+}
+
+/* Shared parent-relative / co-rotating trail transform so cached and uncached
+ * paths perform identical operations and remain bit-identical. */
+static Vec3d trail_point_transform(const SolarSystem *system, const BodyTrails *trails, Vec3d position,
+    size_t point_index, RenderScaleMode mode, RenderTrailFrame frame, int parent, int parent_parent,
+    Vec3d p_now, int ref, int ref_parent, Vec3d r_now)
+{
+    if (frame == RENDER_TRAILS_ABSOLUTE || parent < 0) return position;
+    bool parent_fixed = system->bodies[parent].fixed;
+    if (frame == RENDER_TRAILS_COROTATING && ref >= 0
+        && point_index < body_trails_point_count(trails, (size_t)ref)
+        && (parent_fixed || point_index < body_trails_point_count(trails, (size_t)parent))) {
+        Vec3d p_then = parent_fixed ? p_now
+            : trail_point_with_parent(system, trails, (size_t)parent, point_index, mode, parent_parent);
+        Vec3d r_then = trail_point_with_parent(system, trails, (size_t)ref, point_index, mode, ref_parent);
+        Vec3d d_then = vec3d_sub(r_then, p_then);
+        Vec3d d_now = vec3d_sub(r_now, p_now);
+        double len_then = hypot(d_then.x, d_then.z);
+        double len_now = hypot(d_now.x, d_now.z);
+        if (len_then > 0.0 && len_now > 0.0) {
+            /* Exact trig-free XZ rotation mapping parent->ref(then) to
+             * parent->ref(now); presentation only, never written to SI state. */
+            double ux0 = d_then.x / len_then, uz0 = d_then.z / len_then;
+            double ux1 = d_now.x / len_now, uz1 = d_now.z / len_now;
+            double cos_a = ux1 * ux0 + uz1 * uz0;
+            double sin_a = uz1 * ux0 - ux1 * uz0;
+            Vec3d rel = vec3d_sub(position, p_then);
+            Vec3d rotated = {cos_a * rel.x - sin_a * rel.z, rel.y, sin_a * rel.x + cos_a * rel.z};
+            return vec3d_add(p_now, rotated);
+        }
+    }
+    if (parent_fixed) return position;
+    /* Historical parent and child samples share times. Translate the old pair
+     * to today's parent location to expose the relative orbit, never its SI state. */
+    Vec3d p_then = trail_point_with_parent(system, trails, (size_t)parent, point_index, mode, parent_parent);
+    return vec3d_add(vec3d_sub(position, p_then), p_now);
+}
+
+/* Resolve parent indices, drawn positions, and co-rotating references in O(N)
+ * instead of calling corotating_reference_index per body (O(N^3) on 300-body
+ * Saturn). Tie-breaking (lowest index wins) and childless-parent fallback match
+ * corotating_reference_index identically. */
 void renderer_frame_cache_build(RenderFrameCache *cache, const SolarSystem *system, RenderScaleMode mode)
 {
-    for (size_t i = 0; i < system->body_count && i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
+    size_t count = system->body_count < SOLAR_SYSTEM_BODY_CAPACITY ? system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    int heaviest_child[SOLAR_SYSTEM_BODY_CAPACITY];
+    double heaviest_child_mass[SOLAR_SYSTEM_BODY_CAPACITY];
+    int heaviest_body = -1, second_heaviest_body = -1;
+    double heaviest_mass = -1.0, second_heaviest_mass = -1.0;
+
+    for (size_t i = 0; i < count; ++i) {
         cache->parent[i] = solar_system_parent_index(system, i);
         cache->position[i] = renderer_body_position(system, i, mode);
+        heaviest_child[i] = -1;
+        heaviest_child_mass[i] = -1.0;
+        double m = system->bodies[i].mass_kg;
+        if (heaviest_body < 0 || m > heaviest_mass) {
+            second_heaviest_body = heaviest_body;
+            second_heaviest_mass = heaviest_mass;
+            heaviest_body = (int)i;
+            heaviest_mass = m;
+        } else if (second_heaviest_body < 0 || m > second_heaviest_mass) {
+            second_heaviest_body = (int)i;
+            second_heaviest_mass = m;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        int p = cache->parent[i];
+        if (p >= 0 && (size_t)p < count && (int)i != p) {
+            double m = system->bodies[i].mass_kg;
+            if (heaviest_child[p] < 0 || m > heaviest_child_mass[p]) {
+                heaviest_child[p] = (int)i;
+                heaviest_child_mass[p] = m;
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        int p = cache->parent[i];
+        if (p < 0 || (size_t)p >= count) {
+            cache->corot_ref[i] = -1;
+        } else if (heaviest_child[p] >= 0) {
+            cache->corot_ref[i] = heaviest_child[p];
+        } else {
+            cache->corot_ref[i] = (p == heaviest_body) ? second_heaviest_body : heaviest_body;
+        }
     }
 }
 
 Vec3d renderer_trail_point_cached(const RenderFrameCache *cache, const SolarSystem *system, const BodyTrails *trails,
     size_t body_index, size_t point_index, RenderScaleMode mode, RenderTrailFrame frame)
 {
-    if (body_index >= system->body_count) return vec3d_zero();
+    if (body_index >= system->body_count || body_index >= SOLAR_SYSTEM_BODY_CAPACITY) return vec3d_zero();
     int parent = cache->parent[body_index];
     Vec3d position = trail_point_with_parent(system, trails, body_index, point_index, mode, parent);
-    if (frame == RENDER_TRAILS_ABSOLUTE || parent < 0 || system->bodies[parent].fixed) return position;
-    /* Same parent-relative translation as renderer_trail_point_in_frame. */
-    Vec3d then = trail_point_with_parent(system, trails, (size_t)parent, point_index, mode, cache->parent[parent]);
-    return vec3d_add(vec3d_sub(position, then), cache->position[parent]);
+    if (frame == RENDER_TRAILS_ABSOLUTE || parent < 0) return position;
+    int ref = frame == RENDER_TRAILS_COROTATING ? cache->corot_ref[body_index] : -1;
+    return trail_point_transform(system, trails, position, point_index, mode, frame,
+        parent, cache->parent[parent], cache->position[parent],
+        ref, ref >= 0 ? cache->parent[ref] : -1, ref >= 0 ? cache->position[ref] : vec3d_zero());
 }
 
 RenderSystemFrame renderer_system_frame(const SolarSystem *system, size_t selected, RenderScaleMode mode)
@@ -307,14 +414,17 @@ RenderSystemFrame renderer_system_frame(const SolarSystem *system, size_t select
 Vec3d renderer_trail_point_in_frame(const SolarSystem *system, const BodyTrails *trails, size_t body_index,
     size_t point_index, RenderScaleMode mode, RenderTrailFrame frame)
 {
-    Vec3d position = renderer_trail_point_position(system, trails, body_index, point_index, mode);
+    if (body_index >= system->body_count || body_index >= SOLAR_SYSTEM_BODY_CAPACITY) return vec3d_zero();
     int parent = solar_system_parent_index(system, body_index);
-    if (frame == RENDER_TRAILS_ABSOLUTE || parent < 0 || system->bodies[parent].fixed) return position;
-    /* Historical parent and child samples share times. Translate the old pair
-     * to today's parent location to expose the relative orbit, never its SI state. */
-    Vec3d then = renderer_trail_point_position(system, trails, (size_t)parent, point_index, mode);
-    Vec3d now = renderer_body_position(system, (size_t)parent, mode);
-    return vec3d_add(vec3d_sub(position, then), now);
+    Vec3d position = trail_point_with_parent(system, trails, body_index, point_index, mode, parent);
+    if (frame == RENDER_TRAILS_ABSOLUTE || parent < 0) return position;
+    int parent_parent = solar_system_parent_index(system, (size_t)parent);
+    Vec3d p_now = renderer_body_position(system, (size_t)parent, mode);
+    int ref = frame == RENDER_TRAILS_COROTATING ? corotating_reference_index(system, parent) : -1;
+    int ref_parent = ref >= 0 ? solar_system_parent_index(system, (size_t)ref) : -1;
+    Vec3d r_now = ref >= 0 ? renderer_body_position(system, (size_t)ref, mode) : vec3d_zero();
+    return trail_point_transform(system, trails, position, point_index, mode, frame,
+        parent, parent_parent, p_now, ref, ref_parent, r_now);
 }
 
 double renderer_radius_magnification(const Body *body, RenderScaleMode mode)
@@ -398,6 +508,12 @@ Color renderer_body_color(const Body *body)
         case BODY_ID_TRITON: return (Color){214, 196, 186, 255};
         case BODY_ID_PLUTO: return (Color){214, 186, 150, 255};
         case BODY_ID_CHARON: return (Color){168, 164, 160, 255};
+        /* Main-scene dwarf planets without global textures keep honest
+         * geometric-albedo-calibrated flat colours (V16). */
+        case BODY_ID_CERES: return (Color){142, 140, 136, 255};
+        case BODY_ID_ERIS: return (Color){232, 234, 238, 255};
+        case BODY_ID_HAUMEA: return (Color){214, 218, 224, 255};
+        case BODY_ID_MAKEMAKE: return (Color){206, 174, 152, 255};
         case BODY_ID_DIDYMOS: return (Color){150, 138, 124, 255};
         case BODY_ID_DIMORPHOS: return (Color){172, 160, 146, 255};
         /* Dark P-type trojans (geometric albedo 0.047): a dim reddish grey. */
@@ -678,6 +794,8 @@ static double trail_path_pixels(const RenderFrameCache *cache, const SolarSystem
 #define TRAIL_EXTENT_REFRESH_FRAMES 8
 static double trail_extent_pixels[SOLAR_SYSTEM_BODY_CAPACITY];
 static size_t trail_extent_points[SOLAR_SYSTEM_BODY_CAPACITY];
+static bool trail_extent_valid[SOLAR_SYSTEM_BODY_CAPACITY];
+static RenderTrailFrame last_trail_frame = RENDER_TRAILS_PARENT;
 static unsigned trail_extent_frame;
 
 /* Two-body period of `body` about `parent` from SI state (s), NAN when
@@ -749,6 +867,10 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         camera->target.z - camera->position.z};
     RenderFrustum view = render_frustum(camera_world, forward, (Vec3d){camera->up.x, camera->up.y, camera->up.z},
         camera->fovy, render_aspect(), 0.05);
+    if (trail_frame != last_trail_frame) {
+        memset(trail_extent_valid, 0, sizeof(trail_extent_valid));
+        last_trail_frame = trail_frame;
+    }
     ++trail_extent_frame;
     rlBegin(RL_LINES);
     for (size_t i = 0; i < system->body_count; ++i) {
@@ -759,10 +881,11 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         /* A trail drawn about its parent keeps its last 1.5 orbits (A152):
          * after months at speed, a hundred loops of Io are a solid band and
          * the orbit guide already shows the current orbit. Sun-relative moon
-         * trails are spirals, so they keep their whole history. */
+         * trails and co-rotating curves keep their whole history. */
         size_t first = 0;
         int parent = cache->parent[i];
-        if (parent >= 0 && (trail_frame == RENDER_TRAILS_PARENT || system->bodies[parent].kind == BODY_KIND_STAR)) {
+        if (trail_frame != RENDER_TRAILS_COROTATING && parent >= 0
+            && (trail_frame == RENDER_TRAILS_PARENT || system->bodies[parent].kind == BODY_KIND_STAR)) {
             double period = two_body_period_s(body, &system->bodies[parent]);
             /* Too coarse to trace the orbit: the guide shows it instead. */
             if (render_trail_too_coarse(trails->sample_interval_seconds, period)) continue;
@@ -773,7 +896,8 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         /* A trail drawn about its parent lies in the orbit plane: dim it
          * edge-on like the guide it overlaps (A159). */
         float edge = 1.0f;
-        if (parent >= 0 && (trail_frame == RENDER_TRAILS_PARENT || system->bodies[parent].kind == BODY_KIND_STAR)) {
+        if (trail_frame != RENDER_TRAILS_COROTATING && parent >= 0
+            && (trail_frame == RENDER_TRAILS_PARENT || system->bodies[parent].kind == BODY_KIND_STAR)) {
             const Body *p = &system->bodies[parent];
             edge = render_edge_on_fade(vec3d_cross(vec3d_sub(body->position_m, p->position_m), vec3d_sub(body->velocity_mps, p->velocity_mps)),
                 vec3d_sub(cache->position[parent], camera_world));
@@ -781,10 +905,11 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         Color color = renderer_body_color(body);
         color.a = 235;
         /* Draw only as finely as the trail's on-screen length can show. */
-        if ((i + trail_extent_frame) % TRAIL_EXTENT_REFRESH_FRAMES == 0 || point_count < trail_extent_points[i]) {
+        if (!trail_extent_valid[i] || (i + trail_extent_frame) % TRAIL_EXTENT_REFRESH_FRAMES == 0 || point_count < trail_extent_points[i]) {
             trail_extent_pixels[i] = trail_path_pixels(cache, system, trails, i, point_count, mode, trail_frame,
                 camera_world, camera, viewport_height);
             trail_extent_points[i] = point_count;
+            trail_extent_valid[i] = true;
         }
         size_t stride = render_trail_stride_for_extent(shown, renderer_trail_sample_stride(shown),
             trail_extent_pixels[i]);

@@ -2,6 +2,8 @@
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import { normalizeBase } from '../../lib/base';
 import { comparisonPresets } from '../../lib/lessonCatalog';
+import { curatedComets, formatCometProvenance } from '../../lib/comets';
+import manifest from '../../../public/catalog/manifest.json' with { type: 'json' };
 
 // Each lesson is one question and one thing to watch (DESIGN.md, SPEC A101).
 // Run opens the simulator with the lesson loaded (`/?lesson=name`).
@@ -28,7 +30,11 @@ const lessons = [
   ['barycentric-core', 'Does the Sun move?', 'The full scene with a free Sun: it wobbles around the solar system’s barycenter.'],
   ['resonance', 'What is a 3:2 resonance?', 'A particle that circles the Sun three times for every two of Jupiter’s.'],
   ['encounter', 'What does a close flyby do?', 'A probe passes Earth at 10 km/s. Its path bends; Earth barely notices.'],
-  ['collision', 'What happens when two bodies touch?', 'Two spheres meet head on. Switch Contact between bounce and merge.']
+  ['collision', 'What happens when two bodies touch?', 'Two spheres meet head on. Switch Contact between bounce and merge.'],
+  ['j2-precession', 'How does Earth’s bulge precess an orbit?', 'An inclined test satellite circles oblate Earth (J2 = 1082.63 × 10⁻⁶). Watch its orbital plane precess westward.'],
+  ['lagrange', 'How does an L4 Trojan stay near Jupiter?', 'Starts +5° ahead of L4 with co-rotating trails active: watch the tadpole libration loop around L4.'],
+  ['transfer', 'How do you fly from Earth to Mars?', 'Departs 1 AU at Hohmann speed (factor 1) to meet Mars; lower Speed × to 0.95 to watch it fall short.'],
+  ['gr-precession', 'How much does relativity shift Mercury?', 'Adds the 1PN Schwarzschild term (lesson model only) yielding ~42.98″/century; compare Verlet against Yoshida-4.']
 ] as const;
 ---
 <BaseLayout title="Learn" description="Short orbital-mechanics lessons that run in the C simulator, and a two-run comparison lab.">
@@ -59,17 +65,67 @@ const lessons = [
         <li><a href={`${base}?body=${body}&at=${at}&from=earth&fov=${fov}`}>{title}</a>: {text}</li>
       ))}
     </ul>
+    <section class="comets" data-comet-launcher data-base={base} data-snapshot={manifest.sourceSha256} aria-labelledby="comets-heading">
+      <h2 id="comets-heading">Comets &amp; interstellar visitors</h2>
+      <p>Six curated comets and hyperbolic visitors pinned at epoch JD 2461200.5 TDB (2026-06-09) from JPL SBDB and Horizons, ready to inject alongside the Sun and eight planetary-system barycenters.</p>
+      <p class="fine-print"><strong>Non-gravitational outgassing caveat:</strong> this simulator integrates pure Newtonian point-mass gravity without cometary outgassing thrust (<code>A1</code>/<code>A2</code>/<code>A3</code>), so perihelion trajectories diverge from JPL ephemerides.</p>
+      <div class="actions">
+        <button type="button" class="button primary" data-comet-launch-all>Launch all {curatedComets.length}</button>
+        <p class="fine-print" data-comet-status role="status"></p>
+      </div>
+      <div class="table-wrap">
+        <table aria-label="Curated comets and interstellar visitors">
+          <thead>
+            <tr>
+              <th>Visitor</th>
+              <th>Kind</th>
+              <th class="num">q (AU)</th>
+              <th class="num">e</th>
+              <th class="num">i (°)</th>
+              <th>Physical provenance</th>
+              <th>Simulator</th>
+            </tr>
+          </thead>
+          <tbody>
+            {curatedComets.map(body => (
+              <tr>
+                <td><strong>{body.name}</strong></td>
+                <td>{body.kind === 'interstellar' ? 'Interstellar' : 'Comet'} ({body.orbit_class})</td>
+                <td class="num">{body.q_au.toFixed(4)}</td>
+                <td class="num">{body.e.toFixed(4)}</td>
+                <td class="num">{body.i_deg.toFixed(2)}</td>
+                <td>{formatCometProvenance(body)}</td>
+                <td><button type="button" class="button" data-comet-launch={String(body.spkid)}>Launch in simulator</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
     <h2>Compare two runs</h2>
     <p>Run the same setup twice with different steps, methods or speeds and plot the difference. <a href={`${base}learn/compare/`}>Open the comparison lab</a>.</p>
     <h2>Lessons change the rules</h2>
-    <p>Most orbital presets start from simple circular or perihelion states (and <code>collision</code> uses chosen classroom spheres) with point-mass gravity so analytic answers apply. <code>barycentric-core</code> is different: it frees the full 2026-06-09 sky with planetary J2, while <code>dart</code> starts from Dimorphos’s Horizons <code>s547</code> pre-impact orbit (and <code>pluto-charon</code> uses Charon’s catalog orbit). Each lesson can switch between Verlet and Euler and choose its step; the <a href={`${base}learn/compare/`}>comparison lab</a> and <code>solar-lab</code> CLI export the same numbers as CSV.</p>
+    <p>Most orbital presets start from simple circular or perihelion states (and <code>collision</code> uses chosen classroom spheres) with point-mass gravity so analytic answers apply. <code>barycentric-core</code> frees the full 2026-06-09 sky with planetary J2, <code>j2-precession</code> enables Earth’s J2 oblateness, <code>gr-precession</code> enables the 1PN Schwarzschild term for Mercury only, and <code>dart</code> starts from Dimorphos’s Horizons <code>s547</code> pre-impact orbit (while <code>pluto-charon</code> uses Charon’s catalog orbit). Each lesson can switch between Velocity-Verlet, 4th-order symplectic Yoshida-4, and Euler and choose its step; the <a href={`${base}learn/compare/`}>comparison lab</a> and <code>solar-lab</code> CLI export the same numbers as CSV.</p>
   </div>
 </BaseLayout>
+<script>
+  import { mountCometLauncher } from '../../lib/comets';
+  const launcher = document.querySelector<HTMLElement>('[data-comet-launcher]');
+  if (launcher) mountCometLauncher(launcher);
+</script>
 <style>
   .lesson-actions { grid-column: 3; grid-row: 1 / span 2; display: flex; align-items: center; gap: 0.65rem; }
   .lessons .lesson-actions .button { grid-column: auto; grid-row: auto; }
   .lesson-compare { display: inline-flex; align-items: center; min-height: 2.25rem; padding: 0.25rem 0.35rem; font: 600 0.8125rem var(--mono); color: var(--ink-2); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
   .lesson-compare:hover { color: var(--amber-ink); }
+  .comets .actions { margin: 0.75rem 0; }
+  .comets .actions p { margin: 0; }
+  .comets .table-wrap { max-width: none; }
+  .comets table { font-size: 0.8125rem; }
+  .comets td .button { white-space: nowrap; }
+  @media (min-width: 900px) {
+    .comets .table-wrap { width: min(68rem, calc(100vw - 2.5rem)); }
+  }
   @media (max-width: 760px) {
     .lesson-actions { grid-column: 2; grid-row: auto; justify-self: start; flex-wrap: wrap; gap: 0.5rem 0.75rem; }
     .lesson-compare { min-height: 2.75rem; }

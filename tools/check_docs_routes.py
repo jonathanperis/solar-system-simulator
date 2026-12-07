@@ -27,7 +27,7 @@ BASE_PATH = "/solar-system-simulator/"
 ROUTES: dict[str, list[str]] = {
     # The simulator is the home page (SPEC A100): instrument markers only.
     "index.html": ["data-simulator", "runtime-control-state", "canvas", "favicon.ico", "data-runtime-panel", "data-runtime-body", "data-runtime-speed", "data-runtime-scene", "data-lesson-strip", "data-inspector-distance", "data-inspector-speed", "data-inspector-period", "data-runtime-search", "data-runtime-group", "data-runtime-achieved", "data-body-filter-status", "data-speed-label", "1 d/s", "Frame system", "Frame body"],
-    "learn/index.html": ["Learn", "?lesson=dart", "?lesson=pluto-charon", "?lesson=circular", "learn/compare/"],
+    "learn/index.html": ["Learn", "?lesson=dart", "?lesson=pluto-charon", "?lesson=circular", "?lesson=j2-precession", "?lesson=lagrange", "?lesson=transfer", "?lesson=gr-precession", "1P/Halley", "learn/compare/"],
     "learn/compare/index.html": ["Compare two runs", "data-comparison", "learning-lab.mjs", "Guided challenges", "Force-contribution inspector", "data-config-error"],
     "catalog/index.html": ["Catalog", "data-body-search", "data-body-family", "data-core-body", "catalog/small-bodies/", "Phobos", "Titan", "Dimorphos", "Menoetius"],
     "catalog/small-bodies/index.html": ["Small bodies", "data-small-atlas", "data-density", "data-catalog-search", "data-results", "data-basket", "data-prepare", "catalog/manifest.json", "1,564,244"],
@@ -39,7 +39,7 @@ NOTEBOOK_ROUTES = [route for route in ROUTES if route != "index.html"]
 FOOTER_MARKERS = ["data-site-footer", "Jonathan Peris", "raylib", "Emscripten", "Astro", "CC BY 4.0"]
 PRIMARY_NAV = {"learn/", "catalog/", "about/"}
 ATLAS_BODY_ANCHORS = ["sun", "mercury", "venus", "earth", "moon", "mars", "phobos", "deimos", "vesta", "jupiter"]
-ATLAS_BODY_ANCHORS += ["saturn", "uranus", "neptune", "pluto", "didymos", "patroclus"]
+ATLAS_BODY_ANCHORS += ["saturn", "uranus", "neptune", "pluto", "ceres", "eris", "haumea", "makemake", "didymos", "patroclus"]
 # Every simulated body has a catalog row anchor (catalog/index.html#slug).
 for catalog in ("jovian", "saturnian", "uranian", "neptunian", "plutonian", "didymos", "patroclus"):
     ATLAS_BODY_ANCHORS += [moon["slug"] for moon in json.loads((Path(__file__).resolve().parents[1] / f"data/{catalog}_moons.json").read_text())["moons"]]

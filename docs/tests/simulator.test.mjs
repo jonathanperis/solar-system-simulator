@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { createSimulatorModule, firstWaveTextures, loadRuntimeBelt, loadRuntimeFaintStars, loadRuntimeTextures, filterRuntimeBodies, runtimeBodyFilterStatus, moveSelectByKey, routeSimulatorKeyboard, isEditableTarget, toggleHelpPanel, parseSceneLink, resolveStartupPlan, buildDateCopyUrl, parsePreparedExperiment, experimentTextLimitBytes, sceneDate, sceneSecondsAt, sceneSecondsAtDate, dateRunNote, dateRunArrived, sceneSecondsAtLink, linkForSceneSeconds, skyFieldAtLink, linkForSkyField, skyReadout, clockNote, speedLabels, findMatches, formatSpacing, formatDistance, formatSpeed, formatMass, formatRadius, formatPeriod, formatFromEarth } from '../src/lib/simulator.ts';
+import { createSimulatorModule, firstWaveTextures, loadRuntimeBelt, loadRuntimeFaintStars, loadRuntimeTextures, filterRuntimeBodies, runtimeBodyFilterStatus, moveSelectByKey, routeSimulatorKeyboard, isEditableTarget, toggleHelpPanel, parseSceneLink, resolveStartupPlan, buildDateCopyUrl, parsePreparedExperiment, experimentTextLimitBytes, sceneDate, sceneSecondsAt, sceneSecondsAtDate, dateRunNote, dateRunArrived, sceneSecondsAtLink, linkForSceneSeconds, skyFieldAtLink, linkForSkyField, skyReadout, clockNote, speedLabels, findMatches, formatSpacing, formatDistance, formatSpeed, formatMass, formatRadius, formatPeriod, formatFromEarth, runtimeCommands } from '../src/lib/simulator.ts';
+import { cometExperimentText, curatedComets, formatCometProvenance, launchCometExperiment } from '../src/lib/comets.ts';
 import { errorMessage, downloadText } from '../src/lib/browser.ts';
 import { implementedBodies } from '../src/lib/bodies.ts';
 import { findSkyEvent, skyEventHref, skyEvents } from '../src/lib/skyEvents.ts';
@@ -120,7 +121,15 @@ test('lesson diagnostics distinguish physical units, normalized energy, and edit
   const keys = ['status', 'scene', 'acceleration', 'specificEnergy', 'energy', 'energyChange', 'momentum', 'angularMomentum',
     'integration', 'magnification', 'position', 'velocity'];
   const readouts = Object.fromEntries(keys.map(key => [key, { textContent: '' }]));
+  const makeSegment = frame => ({
+    dataset: { trailFrame: String(frame) },
+    attrs: {},
+    setAttribute(name, value) { this.attrs[name] = value; },
+    getAttribute(name) { return this.attrs[name] ?? null; }
+  });
+  const trailFrames = [makeSegment(1), makeSegment(0), makeSegment(2)];
   const controls = { lesson: { value: '' }, scene: { value: '' }, method: { value: '' }, dt: { value: '' }, factor: { value: '' },
+    trailFrames,
     step: { textContent: '' }, vectors: { attrs: {}, setAttribute(name, value) { this.attrs[name] = value; }, getAttribute(name) { return this.attrs[name] ?? null; } }, grid: { attrs: {}, setAttribute(name, value) { this.attrs[name] = value; }, getAttribute(name) { return this.attrs[name] ?? null; } }, labels: { attrs: {}, setAttribute(name, value) { this.attrs[name] = value; }, getAttribute(name) { return this.attrs[name] ?? null; } }, orbits: { attrs: {}, setAttribute(name, value) { this.attrs[name] = value; }, getAttribute(name) { return this.attrs[name] ?? null; } }, contact: { textContent: '', hidden: true }, panel: { disabled: false } };
   const runtime = createSimulatorModule({}, readouts, new URL('https://example.test/runtime.js'), controls);
   const state = { lesson: 4, method: 1, dt: 30, ticks: 2, factor: 1.1, acceleration: .002,
@@ -128,6 +137,13 @@ test('lesson diagnostics distinguish physical units, normalized energy, and edit
     magnification: 12, trailFrame: 1, vectors: true, position: [1, 2, 3], velocity: [4, 5, 6], contactMode: 0 };
   runtime.reportLabState(state);
   assert.match(readouts.integration.textContent, /Euler.*30 s.*2/);
+  assert.deepEqual(trailFrames.map(b => b.getAttribute('aria-pressed')), ['true', 'false', 'false']);
+  runtime.reportLabState({ ...state, method: 0, trailFrame: 0 });
+  assert.match(readouts.integration.textContent, /Velocity-Verlet · 30 s · 2/);
+  assert.deepEqual(trailFrames.map(b => b.getAttribute('aria-pressed')), ['false', 'true', 'false']);
+  runtime.reportLabState({ ...state, method: 2, trailFrame: 2 });
+  assert.match(readouts.integration.textContent, /Yoshida-4 \(4th-order symplectic\) · 30 s · 2/);
+  assert.deepEqual(trailFrames.map(b => b.getAttribute('aria-pressed')), ['false', 'false', 'true']);
   assert.match(readouts.energyChange.textContent, /1.000e-3/);
   assert.match(readouts.momentum.textContent, /isolated/);
   assert.equal(controls.lesson.value, '4');
@@ -721,4 +737,57 @@ test('curated 2026-2030 sky event bookmarks carry valid core bodies, TDB timesta
     }),
     'https://site.test/solar-system-simulator/?body=jupiter&at=2027-01-07T14%3A20&from=earth&fov=0.035'
   );
+});
+
+test('curated comets & interstellar visitors format SOLAR_EXPERIMENT_V1 TSV matching C bounds', () => {
+  assert.equal(curatedComets.length, 6);
+  const text = cometExperimentText(curatedComets);
+  const lines = text.trimEnd().split('\n');
+  assert.equal(lines[0], 'SOLAR_EXPERIMENT_V1 2461200.5');
+  assert.equal(lines.length, 7);
+
+  const bySpkid = new Map(lines.slice(1).map(line => {
+    const fields = line.split('\t');
+    assert.equal(fields.length, 12, line);
+    return [Number(fields[0]), fields];
+  }));
+
+  // 1P/Halley: null mass -> 0 & quality 2; estimated radius -> positive & quality 1.
+  const halley = bySpkid.get(1000036);
+  assert.equal(halley[1], '1P/Halley');
+  assert.equal(halley[8], '0');
+  assert.equal(halley[10], '2');
+  assert.ok(Number(halley[9]) > 0 && halley[11] === '1');
+
+  // 67P/Churyumov-Gerasimenko: measured mass and radius -> positive & quality 0.
+  const churyumov = bySpkid.get(1000012);
+  assert.ok(Number(churyumov[8]) > 0 && churyumov[10] === '0');
+  assert.ok(Number(churyumov[9]) > 0 && churyumov[11] === '0');
+
+  // Interstellar visitors: hyperbolic e > 1 and null mass/radius -> 0 & quality 2.
+  for (const spkid of [50788063, 1003639, 1004083]) {
+    const fields = bySpkid.get(spkid);
+    assert.ok(Number(fields[3]) > 1, `${fields[1]} must be hyperbolic (e > 1)`);
+    assert.equal(fields[8], '0');
+    assert.equal(fields[9], '0');
+    assert.equal(fields[10], '2');
+    assert.equal(fields[11], '2');
+  }
+
+  assert.match(formatCometProvenance(curatedComets.find(b => b.spkid === 50788063)), /Mass: unknown.*Radius: unknown/);
+  assert.match(formatCometProvenance(curatedComets.find(b => b.spkid === 1000012)), /Mass: measured.*measured/);
+
+  const stored = new Map();
+  let navigated = '';
+  const snapshotHash = 'd8072f9732df61cb21da525be3380acf2f5c54a094b2a7cc6785d39902bcdcb5';
+  const prepared = launchCometExperiment([curatedComets[3]], snapshotHash, '/solar-system-simulator/', {
+    storage: { setItem: (key, value) => stored.set(key, value) },
+    navigate: url => { navigated = url; }
+  });
+  assert.equal(navigated, '/solar-system-simulator/?experiment=1');
+  assert.deepEqual(parsePreparedExperiment(stored.get('solar-catalog-experiment')), prepared);
+  assert.throws(() => cometExperimentText([]), /1 and 16/);
+  assert.throws(() => cometExperimentText([curatedComets[0], curatedComets[0]]), /Duplicate/);
+  assert.throws(() => launchCometExperiment([curatedComets[0]], 'bad-hash!', '/'), /snapshot/i);
+  assert.equal(runtimeCommands.trails, 10);
 });
