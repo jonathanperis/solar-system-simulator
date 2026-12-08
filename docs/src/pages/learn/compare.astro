@@ -138,25 +138,25 @@ const plots = [
   if (root) void mountComparison(root);
 </script>
 <style>
-  .comparison { margin-bottom: 3rem; }
-  .compare-header { margin: 0 0 0.45rem; }
-  .compare-header h1 { max-width: none; margin: 0 0 0.2rem; font-size: clamp(1.7rem, 3vw, 2.2rem); }
+  .comparison { margin: -0.75rem 0 3rem; }
+  .compare-header { margin: 0 0 0.25rem; }
+  .compare-header h1 { max-width: none; margin: 0 0 0.15rem; font-size: clamp(1.55rem, 2.5vw, 1.95rem); }
   .compare-header .lede { margin: 0; font-size: 0.95rem; }
-  .lab-status { margin: 0.25rem 0 0.45rem; font: 0.875rem/1.4 var(--mono); color: var(--ink-2); }
+  .lab-status { margin: 0.15rem 0 0.3rem; font: 0.875rem/1.35 var(--mono); color: var(--ink-2); }
   .guided-challenge { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 0.35rem 1rem; align-items: start; border-left: 3px solid var(--amber-ink); padding-left: 0.85rem; min-width: 0; max-width: 100%; }
   .guided-challenge h2 { font-size: 1.35rem; margin: 0 0 0.2rem; padding-top: 0; border-top: 0; overflow-wrap: anywhere; }
   .challenge-copy, .challenge-picker { min-width: 0; max-width: 100%; }
-  .challenge-copy p { margin: 0.2rem 0; font-size: 0.9rem; line-height: 1.45; }
+  .challenge-copy p { margin: 0.15rem 0; font-size: 0.875rem; line-height: 1.38; }
   .challenge-picker .controls { margin: 0 0 0.25rem; }
   .challenge-picker label { flex: 1 1 14rem; min-width: 0; }
   .challenge-picker select { width: 100%; }
   [data-config-error] { border-left: 3px solid #9a3b17; padding: .6rem; }
   [aria-invalid="true"] { border: 2px solid #9a3b17; }
-  fieldset, .summary, figure, .measurements { min-width: 0; min-inline-size: 0; max-width: 100%; border: 1px solid var(--rule); padding: 0.65rem 0.85rem; background: var(--paper-2); margin: 0.5rem 0; }
+  fieldset, .summary, figure, .measurements { min-width: 0; min-inline-size: 0; max-width: 100%; border: 1px solid var(--rule); padding: 0.5rem 0.75rem; background: var(--paper-2); margin: 0.35rem 0; }
   legend, summary { font-weight: 700; }
-  summary { cursor: pointer; min-height: 2.25rem; padding: 0.4rem 0; font-size: 0.9rem; }
-  .controls { display: flex; gap: .55rem; flex-wrap: wrap; align-items: end; margin: .45rem 0; min-width: 0; max-width: 100%; }
-  .run-bar { margin: 0.45rem 0 0.25rem; }
+  summary { cursor: pointer; min-height: 2rem; padding: 0.25rem 0; font-size: 0.875rem; }
+  .controls { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; margin: .3rem 0; min-width: 0; max-width: 100%; }
+  .run-bar { margin: 0.3rem 0 0.15rem; }
   .units-control { margin-left: auto; }
   .tool-disclosures { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1rem; margin-top: 0.15rem; }
   .tool-disclosures details[open] { grid-column: 1 / -1; }
@@ -173,7 +173,7 @@ const plots = [
   .summary-meta, .summary-legend { margin: 0.2rem 0; font-size: 0.875rem; max-width: none; }
   .summary-bottom { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.25rem 1rem; }
   .runs, .plots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.85rem; }
-  .runs h2, figure h2 { font-size: 1.25rem; margin: 0 0 .3rem; padding-top: 0; border-top: 0; }
+  .runs h2, figure h2 { font-size: 1.15rem; margin: 0 0 .2rem; padding-top: 0; border-top: 0; }
   figure { margin: 0; }
   svg { display: block; width: 100%; height: auto; cursor: crosshair; }
   svg :global(text) { font: 12px var(--mono); fill: var(--ink); }
