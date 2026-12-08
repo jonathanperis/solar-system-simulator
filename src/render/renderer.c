@@ -1169,7 +1169,7 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
     const RenderLabelObstacles obstacles = {
         (const double (*)[4])label_rects, label_rect_count, discs, body_count, 3.0f * s
     };
-    render_declutter_labels_with_obstacles(boxes, candidates, candidate_counts, owner_disc, count, &obstacles);
+    render_declutter_labels_with_obstacles(boxes, (const RenderLabelBox (*)[4])candidates, candidate_counts, owner_disc, count, &obstacles);
     placed_label_count = 0;
     for (size_t k = 0; k < count; ++k) {
         if (!boxes[k].visible) continue;
@@ -1632,7 +1632,8 @@ static void draw_orbit_guides(const FrameContext *ctx)
         if (vec3d_dot(to, (Vec3d){ctx->forward.x, ctx->forward.y, ctx->forward.z}) <= 0.0) continue;
         if (render_projected_radius_pixels(ctx->radius[j], dist, ctx->camera.fovy, ctx->viewport_height) < 8.0) continue;
         double sin_lim = 1.6 * ctx->radius[j] / dist;
-        double r2 = ctx->radius[j] * ctx->radius[j];
+        double r = (double)ctx->radius[j];
+        double r2 = r * r;
         if (r2 < min_disc_r2) min_disc_r2 = r2;
         discs[disc_count++] = (GuideDisc){j, pos, vec3d_scale(to, 1.0 / dist), ctx->radius[j], dist, sin_lim * sin_lim};
     }
