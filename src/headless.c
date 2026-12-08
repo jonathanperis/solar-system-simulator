@@ -99,10 +99,12 @@ static int run_events_scan(int argc, char **argv)
 {
     double days = 365.0;
     bool seen_events = false, seen_days = false;
-    for (int i = 1; i < argc; ++i) {
+    int i = 1;
+    while (i < argc) {
         if (!strcmp(argv[i], "--events")) {
             if (seen_events) return usage(stderr);
             seen_events = true;
+            ++i;
         } else if (!strcmp(argv[i], "--days")) {
             if (seen_days || i + 1 >= argc) return usage(stderr);
             if (!number(argv[i + 1], &days) || days > SOLAR_EVENT_MAX_DAYS) {
@@ -110,7 +112,7 @@ static int run_events_scan(int argc, char **argv)
                 return 2;
             }
             seen_days = true;
-            ++i;
+            i += 2;
         } else {
             return usage(stderr);
         }

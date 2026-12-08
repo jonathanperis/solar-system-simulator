@@ -272,7 +272,7 @@ static void test_declutter_avoids_panels_and_other_discs(void)
         {380, 190, 50, 16, 700, false}, /* overlaps disc 0 (another body) -> flips clear */
         {950, 120, 50, 16, 600, false}, /* trapped inside inspector -> hidden */
     };
-    RenderLabelBox cands[3][4] = {
+    const RenderLabelBox cands[3][4] = {
         {{100, 40, 60, 16, 800, false}, {100, 90, 60, 16, 800, false}},
         {{380, 190, 50, 16, 700, false}, {580, 230, 50, 16, 700, false}},
         {{950, 120, 50, 16, 600, false}, {950, 150, 50, 16, 600, false}},
