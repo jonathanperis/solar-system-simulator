@@ -153,13 +153,18 @@ test('edge markers navigate between planets and Escape steps back out', async ({
   const box = (await canvas.boundingBox())!;
   const hovering = () => canvas.evaluate(element => 'hover' in (element as HTMLElement).dataset);
   let hit: [number, number] | null = null;
-  // Walk the left and right edges, where markers for off-screen planets sit.
-  // Each step waits a real frame: CI software WebGL renders slowly, so fixed delays miss.
-  for (const x of [box.x + 38, box.x + box.width - 38]) {
-    for (let y = box.y + 20; y < box.y + box.height - 20 && !hit; y += 20) {
+  // Walk the left and right edges starting near the ecliptic midline, where
+  // markers for off-screen planets cluster, so CI finds one in a few frames.
+  const midY = box.y + box.height / 2;
+  const ys: number[] = [midY];
+  for (let delta = 24; delta < box.height / 2 - 20; delta += 24) {
+    ys.push(midY - delta, midY + delta);
+  }
+  for (const y of ys) {
+    for (const x of [box.x + 38, box.x + box.width - 38]) {
       await page.mouse.move(x, y);
       await waitFrames(page, 1);
-      if (await hovering()) hit = [x, y];
+      if (await hovering()) { hit = [x, y]; break; }
     }
     if (hit) break;
   }

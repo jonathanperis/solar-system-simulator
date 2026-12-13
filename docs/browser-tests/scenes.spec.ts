@@ -78,6 +78,8 @@ test('every catalog row links into the simulator, small moons through their scen
 test('keyboard browsing of the scene list loads only the scene it stops on', async ({ page }) => {
   await page.goto(base);
   await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Paused');
   await page.evaluate(() => {
     const target = document.querySelector('[data-active-scene]')!;
     const seen: string[] = [];
