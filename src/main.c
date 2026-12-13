@@ -10,12 +10,30 @@
 #if defined(PLATFORM_WEB)
 #include <emscripten/emscripten.h>
 
+/* Cache canvas CSS size via ResizeObserver instead of calling
+ * getBoundingClientRect() at 120 Hz inside the animation loop. */
 EM_JS(int, solar_web_initial_canvas_width, (void), {
-    const wrap = document.querySelector('.canvas-wrap');
-    const canvas = Module.canvas;
-    const rect = (wrap || canvas).getBoundingClientRect();
-    const value = Math.round(rect.width || canvas.clientWidth || canvas.width || 1280);
-    return Math.max(1, value);
+    const wrap = document.querySelector('.canvas-wrap') || Module.canvas;
+    if (!wrap) return 1280;
+    if (Module._solarCanvasWrap !== wrap) {
+        Module._solarCanvasWrap = wrap;
+        const update = () => {
+            const rect = wrap.getBoundingClientRect();
+            const canvas = Module.canvas;
+            Module._solarCanvasW = Math.max(1, Math.round(rect.width || (canvas && (canvas.clientWidth || canvas.width)) || 1280));
+            Module._solarCanvasH = Math.max(1, Math.round(rect.height || (canvas && (canvas.clientHeight || canvas.height)) || 720));
+        };
+        update();
+        if (Module._solarResizeObserver) Module._solarResizeObserver.disconnect();
+        if (typeof ResizeObserver === 'function') {
+            Module._solarResizeObserver = new ResizeObserver(update);
+            Module._solarResizeObserver.observe(wrap);
+        } else if (!Module._solarResizeBound) {
+            Module._solarResizeBound = true;
+            window.addEventListener('resize', update);
+        }
+    }
+    return Module._solarCanvasW || 1280;
 })
 
 /* Backing pixels per CSS pixel (A114): sharp on HiDPI screens, capped at 2 so
@@ -60,10 +78,10 @@ EM_JS(int, solar_web_overlay_rects, (float *out, int max), {
         const left = Math.max(r.left, c.left), top = Math.max(r.top, c.top);
         const right = Math.min(r.right, c.right), bottom = Math.min(r.bottom, c.bottom);
         if (right <= left || bottom <= top) continue;
-        HEAPF32[(out >> 2) + n * 4] = (left - c.left) * sx;
-        HEAPF32[(out >> 2) + n * 4 + 1] = (top - c.top) * sy;
-        HEAPF32[(out >> 2) + n * 4 + 2] = (right - left) * sx;
-        HEAPF32[(out >> 2) + n * 4 + 3] = (bottom - top) * sy;
+        HEAPF32[(out >>> 2) + n * 4] = (left - c.left) * sx;
+        HEAPF32[(out >>> 2) + n * 4 + 1] = (top - c.top) * sy;
+        HEAPF32[(out >>> 2) + n * 4 + 2] = (right - left) * sx;
+        HEAPF32[(out >>> 2) + n * 4 + 3] = (bottom - top) * sy;
         n++;
     }
     return n;
@@ -74,10 +92,12 @@ EM_JS(int, solar_web_prefers_reduced_motion, (void), {
 })
 
 EM_JS(int, solar_web_initial_canvas_height, (void), {
-    const wrap = document.querySelector('.canvas-wrap');
+    if (Module._solarCanvasH) return Module._solarCanvasH;
+    const wrap = document.querySelector('.canvas-wrap') || Module.canvas;
+    if (!wrap) return 720;
+    const rect = wrap.getBoundingClientRect();
     const canvas = Module.canvas;
-    const rect = (wrap || canvas).getBoundingClientRect();
-    const value = Math.round(rect.height || canvas.clientHeight || canvas.height || 720);
+    const value = Math.round(rect.height || (canvas && (canvas.clientHeight || canvas.height)) || 720);
     return Math.max(1, value);
 })
 
@@ -145,6 +165,7 @@ EM_JS(int, solar_web_canvas_has_focus, (void), {
 })
 #endif
 
+#include "app/app_state.h"
 #include "app/body_trails.h"
 #include "app/orbit_camera.h"
 #include "app/simulation_step.h"
@@ -159,52 +180,44 @@ EM_JS(int, solar_web_canvas_has_focus, (void), {
 #include "sim/scene_epoch.h"
 #include <time.h>
 
+_Static_assert((int)APP_SCALE_ILLUSTRATIVE == (int)RENDER_SCALE_ILLUSTRATIVE
+    && (int)APP_SCALE_REAL == (int)RENDER_SCALE_REAL,
+    "AppScaleMode must match RenderScaleMode");
+_Static_assert((int)APP_TRAILS_ABSOLUTE == (int)RENDER_TRAILS_ABSOLUTE
+    && (int)APP_TRAILS_PARENT == (int)RENDER_TRAILS_PARENT
+    && (int)APP_TRAILS_COROTATING == (int)RENDER_TRAILS_COROTATING,
+    "AppTrailFrame must match RenderTrailFrame");
+
+/* Cache O(N^2) diagnostics and top-6 force breakdown while paused with an
+ * unchanged simulation state and selection. */
+typedef struct SolarDiagCache {
+    bool valid;
+    uint64_t generation;
+    uint64_t ticks;
+    double elapsed_seconds;
+    size_t body_count;
+    size_t selected_body_index;
+    PhysicsDiagnostics diagnostics;
+    size_t force_count;
+    ForceContribution forces[6];
+} SolarDiagCache;
+
 typedef struct SolarApp {
     Camera3D camera;
-    OrbitCameraState orbit_camera;
+    AppViewState view;
     SimulationSession session;
-    RenderScaleMode render_mode;
-    bool auto_rotate;
-    bool system_framed;
-    bool body_framed;
-    RenderTrailFrame trail_frame;
     bool vectors;
     bool grid; /* reference grid visibility (presentation only) */
     bool labels; /* in-canvas body names (presentation only) */
     bool orbits; /* osculating orbit guides (presentation only, A107) */
     bool belt;   /* small-body cloud (presentation only, A121) */
     bool constellations; /* IAU stick figures on the sky (A124) */
-    /* View from Earth (A143): the camera sits at Earth's centre in real scale
-     * and aims at the selected body (the Sun when Earth is selected); the
-     * field of view zooms like a telescope. Leaving restores the scale and
-     * rotation the view had. Presentation only. */
-    bool sky;
-    float sky_fov;
-    /* Looking around (A144): drag turns the aim away from the target; a new
-     * selection re-centres it. */
-    float sky_yaw, sky_pitch;
-    size_t sky_selected; /* the selection the offsets belong to */
-    RenderScaleMode sky_return_mode;
-    bool sky_return_rotate;
-    bool sky_return_system_framed;
-    bool sky_return_body_framed;
-    /* Camera presentation (A112): the view actually shown (eased toward the
-     * framing in orbit_camera during a fly-to), pointer state for drag, pinch
-     * and click-to-select, and a pause of auto-rotation after interaction. */
-    OrbitCameraFlight flight;
-    Vec3d shown_origin;
-    OrbitCameraState shown_camera;
-    bool reduced_motion;
     bool pointer_down;
     Vector2 pointer_last;
     float pointer_travel;
     float pinch_spread;
     float interaction_hold_seconds;
-    float shown_seconds; /* wall time the view has been on screen (startup cuts, A112) */
-    RenderScaleMode morph_from; /* scale morph (A125): mode being left */
-    float morph_seconds;        /* time into the morph; >= SOLAR_FLIGHT_SECONDS when none */
     float pixel_scale; /* backing pixels per CSS pixel (A114) */
-    int hovered;       /* body under a mouse pointer, -1 for none (A118) */
     bool gesture;      /* a two-finger gesture is in progress (never a tap) */
     Vector2 hover_at;  /* where the last hover pick looked */
     unsigned hover_frame;
@@ -214,13 +227,9 @@ typedef struct SolarApp {
     float twist_angle;
     float press_seconds;
     bool long_pressed;
-    bool follow;
-    float follow_offset;
-    bool steered;
-    bool touring;
-    int tour_step;
-    float tour_seconds;
     bool touch_seen;   /* touch devices have no hover */
+    uint64_t diag_generation;
+    SolarDiagCache diag_cache;
 #if defined(PLATFORM_WEB)
     RenderResolutionGovernor governor; /* steps HiDPI down on slow GPUs (A116) */
 #endif
@@ -260,9 +269,45 @@ static OrbitCameraVec3 raylib_vec3_to_orbit_camera(Vector3 vector)
     return (OrbitCameraVec3){vector.x, vector.y, vector.z};
 }
 
-static RenderScaleMode next_render_scale_mode(RenderScaleMode mode)
+static float viewport_aspect(void)
 {
-    return mode == RENDER_SCALE_ILLUSTRATIVE ? RENDER_SCALE_REAL : RENDER_SCALE_ILLUSTRATIVE;
+    return app_viewport_aspect(GetScreenWidth(), GetScreenHeight());
+}
+
+static RenderScaleMode current_render_mode(const SolarApp *state)
+{
+    return (RenderScaleMode)state->view.render_mode;
+}
+
+static void sync_renderer_morph(const SolarApp *state)
+{
+    if (state->view.morph_seconds < SOLAR_APP_FLIGHT_SECONDS) {
+        float t = fminf(state->view.morph_seconds / SOLAR_APP_FLIGHT_SECONDS, 1.0f);
+        renderer_set_scale_morph((RenderScaleMode)state->view.morph_from, t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f));
+    } else {
+        renderer_set_scale_morph(current_render_mode(state), 1.0f);
+    }
+}
+
+static const SolarDiagCache *cached_diag_forces(SolarApp *state)
+{
+    const SimulationSession *session = &state->session;
+    SolarDiagCache *cache = &state->diag_cache;
+    if (!cache->valid || cache->generation != state->diag_generation
+        || cache->ticks != session->clock.ticks
+        || cache->elapsed_seconds != session->system.elapsed_seconds
+        || cache->body_count != session->system.body_count
+        || cache->selected_body_index != session->selected_body_index) {
+        cache->diagnostics = physics_diagnostics(&session->system);
+        cache->force_count = physics_force_breakdown(&session->system, session->selected_body_index, cache->forces, 6);
+        cache->generation = state->diag_generation;
+        cache->ticks = session->clock.ticks;
+        cache->elapsed_seconds = session->system.elapsed_seconds;
+        cache->body_count = session->system.body_count;
+        cache->selected_body_index = session->selected_body_index;
+        cache->valid = true;
+    }
+    return cache;
 }
 
 static void apply_orbit_camera(Camera3D *camera, const OrbitCameraState *state, Vector3 target)
@@ -275,9 +320,7 @@ static void apply_orbit_camera(Camera3D *camera, const OrbitCameraState *state, 
 
 static size_t camera_target_index(const SolarApp *state)
 {
-    return state->system_framed
-        ? renderer_system_frame(&state->session.system, state->session.selected_body_index, state->render_mode).root_index
-        : state->session.selected_body_index;
+    return app_camera_target_index(&state->session.system, state->session.selected_body_index, state->view.system_framed);
 }
 
 /* Pointer input on the canvas (A112): one finger or the left mouse button
@@ -289,10 +332,15 @@ static void solar_app_command(SolarApp *state, SolarCommand command, int value);
 static void frame_selected_system(SolarApp *state, bool face_sun);
 static void step_out(SolarApp *state);
 static void sky_leave(SolarApp *state);
-static void handle_pointer(SolarApp *state)
+static void handle_pointer(SolarApp *state, float dt)
 {
     int touches = GetTouchPointCount();
-    if (touches > 0) state->touch_seen = true;
+    if (touches > 0) {
+        state->touch_seen = true;
+    } else if (state->touch_seen) {
+        Vector2 delta = GetMouseDelta();
+        if (delta.x != 0.0f || delta.y != 0.0f) state->touch_seen = false;
+    }
     /* A two-finger gesture stays a gesture until every finger is up: lifting
      * them one at a time must not end in a tap (review fix). */
     if (touches >= 2) state->gesture = true;
@@ -308,21 +356,21 @@ static void handle_pointer(SolarApp *state)
         Vector2 a = GetTouchPosition(0), b = GetTouchPosition(1);
         float spread = hypotf(a.x - b.x, a.y - b.y);
         if (state->pinch_spread > 0.0f && spread > 0.0f) {
-            if (state->sky) state->sky_fov = orbit_camera_sky_zoom(state->sky_fov, state->pinch_spread / spread);
-            else orbit_camera_pinch(&state->orbit_camera, spread / state->pinch_spread);
+            if (state->view.sky) state->view.sky_fov = orbit_camera_sky_zoom(state->view.sky_fov, state->pinch_spread / spread);
+            else orbit_camera_pinch(&state->view.orbit_camera, spread / state->pinch_spread);
         }
         /* Two fingers turning about each other turn the view (A120). */
         float angle = atan2f(b.y - a.y, b.x - a.x);
-        if (state->pinch_spread > 0.0f && !state->sky) {
+        if (state->pinch_spread > 0.0f && !state->view.sky) {
             float turn = angle - state->twist_angle;
             if (turn > PI) turn -= 2 * PI;
             if (turn < -PI) turn += 2 * PI;
-            orbit_camera_drag(&state->orbit_camera, -turn * (float)GetScreenHeight() / PI, 0.0f, (float)GetScreenHeight());
+            orbit_camera_drag(&state->view.orbit_camera, -turn * (float)GetScreenHeight() / PI, 0.0f, (float)GetScreenHeight());
         }
         state->twist_angle = angle;
         state->pinch_spread = spread;
-        state->steered = true;
-        state->touring = false;
+        state->view.steered = true;
+        state->view.touring = false;
         /* A pinch is never a click, and lifting one finger must not jump. */
         state->pointer_down = false;
         state->pointer_travel = 1e9f;
@@ -333,31 +381,31 @@ static void handle_pointer(SolarApp *state)
     bool down = touches == 1 || IsMouseButtonDown(MOUSE_BUTTON_LEFT);
     Vector2 at = touches == 1 ? GetTouchPosition(0) : GetMousePosition();
     if (down) {
-        state->touring = false; /* any press ends the tour */
+        state->view.touring = false; /* any press ends the tour */
         if (state->pointer_down) {
             float dx = at.x - state->pointer_last.x, dy = at.y - state->pointer_last.y;
             state->pointer_travel += (fabsf(dx) + fabsf(dy)) / state->pixel_scale;
             if (state->pointer_travel > SOLAR_CLICK_SLOP_PIXELS && (dx != 0.0f || dy != 0.0f)) {
                 /* From Earth, dragging looks around the sky (A144): the stars
                  * follow the pointer at the field's own scale. */
-                if (state->sky) {
+                if (state->view.sky) {
                     float h = (float)GetScreenHeight();
-                    state->sky_yaw += orbit_camera_sky_drag_radians(dx, state->camera.fovy, h);
-                    state->sky_pitch += orbit_camera_sky_drag_radians(dy, state->camera.fovy, h);
-                } else orbit_camera_drag(&state->orbit_camera, dx, dy, (float)GetScreenHeight());
+                    state->view.sky_yaw += orbit_camera_sky_drag_radians(dx, state->camera.fovy, h);
+                    state->view.sky_pitch += orbit_camera_sky_drag_radians(dy, state->camera.fovy, h);
+                } else orbit_camera_drag(&state->view.orbit_camera, dx, dy, (float)GetScreenHeight());
                 state->interaction_hold_seconds = SOLAR_INTERACTION_HOLD_SECONDS;
-                state->steered = true;
+                state->view.steered = true;
             }
             /* A finger held still on a body for half a second shows its
-             * name and numbers, like a mouse hover (A120). */
-            state->press_seconds += GetFrameTime();
+             * name and numbers, like a mouse hover (A120). Uses stall-filtered dt. */
+            state->press_seconds += dt;
             if (touches == 1 && !state->long_pressed && state->pointer_travel <= SOLAR_CLICK_SLOP_PIXELS
                 && state->press_seconds >= 0.5f) {
                 int under = renderer_pick_target(at);
-                if (under < 0) under = renderer_pick_body(&state->session.system, state->render_mode, state->shown_origin,
-                    state->camera, at);
+                if (under < 0) under = renderer_pick_body(&state->session.system, current_render_mode(state),
+                    state->view.shown_origin, state->camera, at);
                 if (under >= 0) {
-                    state->hovered = under;
+                    state->view.hovered = under;
                     state->long_pressed = true;
                 }
             }
@@ -365,7 +413,7 @@ static void handle_pointer(SolarApp *state)
             state->pointer_travel = 0.0f;
             state->press_seconds = 0.0f;
             state->long_pressed = false;
-            if (touches == 1) state->hovered = -1; /* a new touch clears a long-press tag */
+            if (touches == 1) state->view.hovered = -1; /* a new touch clears a long-press tag */
         }
         state->pointer_last = at;
         state->pointer_down = true;
@@ -373,7 +421,7 @@ static void handle_pointer(SolarApp *state)
     }
     /* Hover (A118): a mouse resting on a body names and rings it. Touch
      * screens keep a long-press tag until the next touch. */
-    int hovered = state->touch_seen ? state->hovered : -1;
+    int hovered = state->touch_seen ? state->view.hovered : -1;
     if (!state->touch_seen && IsCursorOnScreen()) {
         /* Picking projects every body: redo it when the mouse moves, and
          * otherwise every fourth frame (bodies and the camera drift only a
@@ -382,15 +430,15 @@ static void handle_pointer(SolarApp *state)
         bool moved = mouse.x != state->hover_at.x || mouse.y != state->hover_at.y || (++state->hover_frame & 3) == 0;
         if (moved) {
             hovered = renderer_pick_target(mouse);
-            if (hovered < 0) hovered = renderer_pick_body(&state->session.system, state->render_mode, state->shown_origin,
-                state->camera, mouse);
+            if (hovered < 0) hovered = renderer_pick_body(&state->session.system, current_render_mode(state),
+                state->view.shown_origin, state->camera, mouse);
             state->hover_at = mouse;
         } else {
-            hovered = state->hovered;
+            hovered = state->view.hovered;
         }
     }
-    if (hovered != state->hovered) {
-        state->hovered = hovered;
+    if (hovered != state->view.hovered) {
+        state->view.hovered = hovered;
 #if defined(PLATFORM_WEB)
         solar_web_set_hover(hovered >= 0);
 #endif
@@ -398,8 +446,8 @@ static void handle_pointer(SolarApp *state)
     if (state->pointer_down && state->pointer_travel <= SOLAR_CLICK_SLOP_PIXELS && !state->long_pressed) {
         /* Labels and off-screen markers first (A119), then the bodies. */
         int picked = renderer_pick_target(state->pointer_last);
-        if (picked < 0) picked = renderer_pick_body(&state->session.system, state->render_mode, state->shown_origin,
-            state->camera, state->pointer_last);
+        if (picked < 0) picked = renderer_pick_body(&state->session.system, current_render_mode(state),
+            state->view.shown_origin, state->camera, state->pointer_last);
         double now = GetTime();
         bool double_click = now - state->last_click_time < 0.35
             && hypotf(state->pointer_last.x - state->last_click_at.x, state->pointer_last.y - state->last_click_at.y)
@@ -407,11 +455,11 @@ static void handle_pointer(SolarApp *state)
         state->last_click_time = double_click ? -1.0 : now;
         state->last_click_at = state->pointer_last;
         if (double_click) {
-            /* Double-click (A120): on a body, show its whole family; on empty
-             * space, step back out like Esc. */
-            if (picked >= 0) frame_selected_system(state, true);
+            /* Double-click (A120): on a body, show its whole family (leaving
+             * sky mode cleanly via SOLAR_COMMAND_FRAME); on empty space, step out. */
+            if (picked >= 0) solar_app_command(state, SOLAR_COMMAND_FRAME, 0);
             else step_out(state);
-        } else if (picked >= 0 && (size_t)picked == state->session.selected_body_index && !state->body_framed
+        } else if (picked >= 0 && (size_t)picked == state->session.selected_body_index && !state->view.body_framed
             && state->session.system.bodies[picked].radius_quality != PHYSICAL_UNKNOWN) {
             /* Clicking the selection again zooms in to it. */
             solar_app_command(state, SOLAR_COMMAND_FRAME_BODY, 0);
@@ -427,31 +475,18 @@ static void handle_pointer(SolarApp *state)
     state->pointer_down = false;
 }
 
-/* Start easing from the view on screen to whatever framing the caller sets
- * next (A112). With reduced motion the flight has zero length: a cut. */
-#define SOLAR_FLIGHT_SECONDS 1.6f
-#define SOLAR_FLIGHT_STARTUP_SECONDS 1.0f
-static void begin_camera_flight(SolarApp *state)
-{
-    double from[3] = {state->shown_origin.x, state->shown_origin.y, state->shown_origin.z};
-    /* A deep link (?body=, ?lesson=) frames its body while the page starts:
-     * open there directly instead of flying in from the default view. */
-    bool starting = state->shown_seconds < SOLAR_FLIGHT_STARTUP_SECONDS;
-    orbit_camera_flight_begin(&state->flight, from, &state->shown_camera,
-        state->reduced_motion || starting ? 0.0f : SOLAR_FLIGHT_SECONDS);
-}
-
 /* Framing turns the camera to the framed body's sunlit side (about 40 degrees
  * off the Sun line) so a newly selected planet is seen by day, not as a dark
  * night-side disc. Auto-rotation continues from there; physics is untouched. */
 static void face_sunlit_side(SolarApp *state, size_t body_index)
 {
     const SolarSystem *system = &state->session.system;
+    RenderScaleMode mode = current_render_mode(state);
     for (size_t i = 0; i < system->body_count; ++i) {
         if (system->bodies[i].kind != BODY_KIND_STAR || i == body_index) continue;
-        Vec3d to_sun = vec3d_sub(renderer_body_position(system, i, state->render_mode),
-            renderer_body_position(system, body_index, state->render_mode));
-        state->orbit_camera.yaw_radians = orbit_camera_sunlit_yaw(to_sun.x, to_sun.z, 40.0f * (float)(acos(-1.0) / 180.0));
+        Vec3d to_sun = vec3d_sub(renderer_body_position(system, i, mode),
+            renderer_body_position(system, body_index, mode));
+        state->view.orbit_camera.yaw_radians = orbit_camera_sunlit_yaw(to_sun.x, to_sun.z, 40.0f * (float)(acos(-1.0) / 180.0));
         return;
     }
 }
@@ -459,27 +494,37 @@ static void face_sunlit_side(SolarApp *state, size_t body_index)
 /* `face_sun` turns the camera to the sunlit side: true for deliberate framing
  * (F/B, lessons, experiments), false when an existing framing is only re-fitted
  * after a reset, a scale change or a canvas resize, so the user's chosen
- * viewing angle is kept. */
+ * viewing angle is kept. Measures unmorphed destination geometry even mid-morph. */
 static void frame_selected_system(SolarApp *state, bool face_sun)
 {
-    if (face_sun) begin_camera_flight(state);
-    RenderSystemFrame frame = renderer_system_frame(&state->session.system, state->session.selected_body_index, state->render_mode);
-    if (face_sun) face_sunlit_side(state, frame.root_index);
-    orbit_camera_frame_sphere(&state->orbit_camera, (float)frame.radius, state->camera.fovy,
-        (float)GetScreenWidth() / (float)GetScreenHeight());
-    state->system_framed = true;
-    state->body_framed = false;
+    if (face_sun) app_view_begin_flight(&state->view);
+    RenderScaleMode mode = current_render_mode(state);
+    renderer_set_scale_morph(mode, 1.0f);
+    RenderSystemFrame frame = renderer_system_frame(&state->session.system, state->session.selected_body_index, mode);
+    if (face_sun) {
+        face_sunlit_side(state, frame.root_index);
+        state->view.steered = true;
+    }
+    sync_renderer_morph(state);
+    orbit_camera_frame_sphere(&state->view.orbit_camera, (float)frame.radius, state->camera.fovy, viewport_aspect());
+    state->view.system_framed = true;
+    state->view.body_framed = false;
 }
 
 static void frame_selected_body(SolarApp *state, bool face_sun)
 {
-    if (face_sun) begin_camera_flight(state);
-    RenderSystemFrame frame = renderer_body_frame(&state->session.system, state->session.selected_body_index, state->render_mode);
-    if (face_sun) face_sunlit_side(state, frame.root_index);
-    orbit_camera_frame_sphere(&state->orbit_camera, (float)frame.radius, state->camera.fovy,
-        (float)GetScreenWidth() / (float)GetScreenHeight());
-    state->system_framed = false;
-    state->body_framed = true;
+    if (face_sun) app_view_begin_flight(&state->view);
+    RenderScaleMode mode = current_render_mode(state);
+    renderer_set_scale_morph(mode, 1.0f);
+    RenderSystemFrame frame = renderer_body_frame(&state->session.system, state->session.selected_body_index, mode);
+    if (face_sun) {
+        face_sunlit_side(state, frame.root_index);
+        state->view.steered = true;
+    }
+    sync_renderer_morph(state);
+    orbit_camera_frame_sphere(&state->view.orbit_camera, (float)frame.radius, state->camera.fovy, viewport_aspect());
+    state->view.system_framed = false;
+    state->view.body_framed = true;
 }
 
 /* Hover tooltip (A120): the pointed-at (or long-pressed) body's distance
@@ -503,9 +548,9 @@ static void format_reading(char *out, size_t size, const BodyInspection *body)
 
 static void draw_hover_tooltip(const SolarApp *state)
 {
-    if (state->hovered < 0 || (size_t)state->hovered >= state->session.system.body_count) return;
-    if ((size_t)state->hovered == state->session.selected_body_index) return; /* the inspector shows it */
-    BodyInspection body = simulation_session_inspect_body(&state->session, (size_t)state->hovered);
+    if (state->view.hovered < 0 || (size_t)state->view.hovered >= state->session.system.body_count) return;
+    if ((size_t)state->view.hovered == state->session.selected_body_index) return; /* the inspector shows it */
+    BodyInspection body = simulation_session_inspect_body(&state->session, (size_t)state->view.hovered);
     char line[160];
     format_reading(line, sizeof(line), &body);
     const float s = state->pixel_scale, size = 13.0f * s, spacing = 0.4f * s;
@@ -513,8 +558,8 @@ static void draw_hover_tooltip(const SolarApp *state)
     Vector2 text = MeasureTextEx(font, line, size, spacing);
     Vector2 at = state->touch_seen ? state->pointer_last : GetMousePosition();
     float x = at.x + 16 * s, y = at.y + 18 * s;
-    if (x + text.x + 12 * s > GetScreenWidth()) x = at.x - text.x - 20 * s;
-    if (y + text.y + 8 * s > GetScreenHeight()) y = at.y - text.y - 22 * s;
+    if (x + text.x + 12 * s > (float)GetScreenWidth()) x = at.x - text.x - 20 * s;
+    if (y + text.y + 8 * s > (float)GetScreenHeight()) y = at.y - text.y - 22 * s;
     DrawRectangleRec((Rectangle){x, y, text.x + 12 * s, text.y + 8 * s}, (Color){14, 17, 24, 225});
     DrawRectangleLinesEx((Rectangle){x, y, text.x + 12 * s, text.y + 8 * s}, s, (Color){60, 66, 80, 255});
     DrawTextEx(font, line, (Vector2){x + 6 * s, y + 4 * s}, size, spacing, (Color){228, 222, 206, 255});
@@ -525,34 +570,24 @@ static void draw_hover_tooltip(const SolarApp *state)
  * direction around its parent; steering resets the offset. The tour flies
  * through the Sun, the planets and the dwarf planets, 7 s each, until any
  * press or key ends it. Presentation only. */
-#define SOLAR_TOUR_SECONDS 7.0f
 static void update_follow_and_tour(SolarApp *state, float dt)
 {
     const SolarSystem *system = &state->session.system;
     size_t selected = state->session.selected_body_index;
     int parent = solar_system_parent_index(system, selected);
-    if (state->follow && parent >= 0) {
+    if (state->view.follow && !state->view.sky && parent >= 0) {
         Vec3d rel = vec3d_sub(system->bodies[selected].position_m, system->bodies[parent].position_m);
         float angle = (float)atan2(rel.x, rel.z);
-        if (state->steered) state->follow_offset = state->orbit_camera.yaw_radians - angle;
-        else state->orbit_camera.yaw_radians = fmodf(state->follow_offset + angle + 4.0f * PI, 2.0f * PI);
+        if (state->view.steered) state->view.follow_offset = state->view.orbit_camera.yaw_radians - angle;
+        else state->view.orbit_camera.yaw_radians = fmodf(state->view.follow_offset + angle + 4.0f * PI, 2.0f * PI);
     }
-    state->steered = false;
-    if (!state->touring) return;
-    state->tour_seconds += dt;
-    if (state->tour_seconds < SOLAR_TOUR_SECONDS) return;
-    state->tour_seconds = 0.0f;
-    /* Next stop: the Sun, then each planet and dwarf planet in catalog order. */
-    for (size_t k = 1; k <= system->body_count; ++k) {
-        size_t i = (size_t)(state->tour_step + (int)k) % system->body_count;
-        BodyKind kind = system->bodies[i].kind;
-        if (kind != BODY_KIND_STAR && kind != BODY_KIND_PLANET && kind != BODY_KIND_DWARF_PLANET) continue;
-        state->tour_step = (int)i;
-        bool touring = state->touring;
-        solar_app_command(state, SOLAR_COMMAND_SELECT, (int)i);
+    state->view.steered = false;
+    int next = app_view_next_tour_stop(&state->view, system, dt);
+    if (next >= 0) {
+        bool touring = state->view.touring;
+        solar_app_command(state, SOLAR_COMMAND_SELECT, next);
         solar_app_command(state, SOLAR_COMMAND_FRAME_BODY, 0);
-        state->touring = touring;
-        return;
+        state->view.touring = touring;
     }
 }
 
@@ -561,14 +596,14 @@ static void update_follow_and_tour(SolarApp *state, float dt)
  * the whole scene. */
 static void step_out(SolarApp *state)
 {
-    if (state->sky) { sky_leave(state); return; }
+    if (state->view.sky) { sky_leave(state); return; }
     const SolarSystem *system = &state->session.system;
     size_t selected = state->session.selected_body_index;
     int parent = solar_system_parent_index(system, selected);
     bool has_family = parent >= 0 && system->bodies[parent].kind != BODY_KIND_STAR;
     for (size_t i = 0; i < system->body_count && !has_family; ++i)
         has_family = solar_system_parent_index(system, i) == (int)selected;
-    if (state->body_framed && has_family) {
+    if (state->view.body_framed && has_family) {
         frame_selected_system(state, true);
         return;
     }
@@ -576,20 +611,26 @@ static void step_out(SolarApp *state)
     frame_selected_system(state, true);
 }
 
-static bool start_app_lesson(SolarApp *state, LessonPreset lesson, double factor, PhysicsIntegrator method, double dt)
+static void reset_view_after_scene_switch(SolarApp *state, LessonPreset lesson)
 {
-    /* A new scene or lesson starts from the orbit view (Bugbot). */
-    sky_leave(state);
-    if (!simulation_session_start_lesson(&state->session, lesson, factor, method, dt)) return false;
-    state->orbit_camera = orbit_camera_default_state();
-    state->system_framed = state->body_framed = false;
-    state->touring = false;
-    state->morph_seconds = SOLAR_FLIGHT_SECONDS;
-    state->trail_frame = (lesson == LESSON_LAGRANGE) ? RENDER_TRAILS_COROTATING : RENDER_TRAILS_PARENT;
-    if (lesson == LESSON_COLLISION) {
-        state->render_mode = RENDER_SCALE_REAL;
-        frame_selected_system(state, true);
-    }
+    app_view_reset_after_scene_switch(&state->view, lesson);
+    renderer_set_observer(-1);
+    state->camera.fovy = state->view.camera_fovy;
+    ++state->diag_generation;
+#if defined(PLATFORM_WEB)
+    solar_web_set_hover(0);
+#endif
+}
+
+static bool start_app_lesson(SolarApp *state, LessonPreset lesson, double factor, PhysicsIntegrator method, double dt,
+    CollisionMode collision)
+{
+    /* Validate and commit the new session first; a rejected request must not
+     * disturb View from Earth or the current scene's camera state. */
+    if (!simulation_session_start_configured_lesson(&state->session, lesson, factor, method, dt, collision))
+        return false;
+    reset_view_after_scene_switch(state, lesson);
+    if (lesson == LESSON_COLLISION) frame_selected_system(state, true);
     /* Two-body lessons open on the whole pair: framing the small partner alone
      * hides the body it orbits, and the default camera, placed for AU-scale
      * scenes, left Earth-Moon and Mars-Phobos as specks 0.2 AU away (B60). */
@@ -605,7 +646,7 @@ static bool start_app_lesson(SolarApp *state, LessonPreset lesson, double factor
     if (lesson_family_planet(lesson) != BODY_ID_NONE) frame_selected_system(state, true);
     /* Switching scenes or lessons replaces the view's system, so snap straight
      * to the new framing instead of flying 1.6 s across empty space. */
-    state->flight.active = false;
+    state->view.flight.active = false;
     if (lesson_is_scene(lesson))
         snprintf(state->feedback, sizeof(state->feedback), "Scene: %s | %zu bodies", lesson_name(lesson), state->session.system.body_count);
     else if (fabs(factor * 100.0 - round(factor * 100.0)) > 1e-6)
@@ -657,59 +698,20 @@ static int export_snapshot(const SolarApp *state, char *name, size_t size)
     return error;
 }
 
-static int earth_index(const SolarSystem *system)
-{
-    for (size_t i = 0; i < system->body_count; ++i)
-        if (system->bodies[i].id == BODY_ID_EARTH) return (int)i;
-    return -1;
-}
-
-/* What the view from Earth aims at: the selection, or with Earth selected
- * the star (any other body in a starless lesson), never index 0 blindly:
- * in the Earth-Moon lesson index 0 is Earth itself (Bugbot). */
-static size_t sky_target_index(const SolarSystem *system, int earth, size_t selected)
-{
-    if (selected != (size_t)earth) return selected;
-    for (size_t i = 0; i < system->body_count; ++i)
-        if (system->bodies[i].kind == BODY_KIND_STAR) return i;
-    for (size_t i = 0; i < system->body_count; ++i)
-        if (i != (size_t)earth) return i;
-    return selected;
-}
-
 static void sky_leave(SolarApp *state)
 {
-    if (!state->sky) return;
-    state->sky = false;
-    state->render_mode = state->sky_return_mode;
-    state->auto_rotate = state->sky_return_rotate;
-    state->system_framed = state->sky_return_system_framed;
-    state->body_framed = state->sky_return_body_framed;
+    if (!app_view_sky_leave(&state->view)) return;
     renderer_set_observer(-1);
     /* Framing reads camera.fovy: restore the orbit view's field first, or a
-     * telescope field (down to 72 arcseconds) frames the body from far away
-     * (Bugbot). */
-    state->camera.fovy = 45.0f;
-    if (state->system_framed) frame_selected_system(state, false);
-    else if (state->body_framed) frame_selected_body(state, false);
+     * telescope field (down to 72 arcseconds) frames the body from far away. */
+    state->camera.fovy = state->view.camera_fovy;
+    if (state->view.system_framed) frame_selected_system(state, false);
+    else if (state->view.body_framed) frame_selected_body(state, false);
 }
 
 static void sky_enter(SolarApp *state)
 {
-    if (state->sky || earth_index(&state->session.system) < 0) return;
-    state->sky = true;
-    state->sky_fov = ORBIT_CAMERA_SKY_FOV_DEFAULT;
-    state->sky_yaw = state->sky_pitch = 0.0f;
-    state->sky_selected = state->session.selected_body_index;
-    state->sky_return_mode = state->render_mode;
-    state->sky_return_rotate = state->auto_rotate;
-    state->sky_return_system_framed = state->system_framed;
-    state->sky_return_body_framed = state->body_framed;
-    /* Directions from Earth are only true in real scale. */
-    state->render_mode = RENDER_SCALE_REAL;
-    state->morph_seconds = SOLAR_FLIGHT_SECONDS;
-    state->auto_rotate = state->follow = state->touring = false;
-    state->flight.active = false;
+    app_view_sky_enter(&state->view, &state->session);
 }
 
 static void solar_app_command(SolarApp *state, SolarCommand command, int value)
@@ -722,7 +724,7 @@ static void solar_app_command(SolarApp *state, SolarCommand command, int value)
                     "Paused: numerical state became non-finite; press R to reset or reduce dt.");
                 break;
             }
-            session->paused = !session->paused;
+            simulation_session_set_paused(session, !session->paused);
             break;
         case SOLAR_COMMAND_STEP:
             if (simulation_session_state_is_finite(session)) simulation_session_single_step(session);
@@ -730,118 +732,113 @@ static void solar_app_command(SolarApp *state, SolarCommand command, int value)
         case SOLAR_COMMAND_RESET: {
             bool was_finite = simulation_session_state_is_finite(session);
             simulation_session_reset(session);
+            ++state->diag_generation;
             if (!was_finite) state->feedback[0] = '\0';
-            if (state->system_framed) frame_selected_system(state, false);
-            else if (state->body_framed) frame_selected_body(state, false);
+            if (!state->view.sky) {
+                if (state->view.system_framed) frame_selected_system(state, false);
+                else if (state->view.body_framed) frame_selected_body(state, false);
+            }
             break;
         }
         case SOLAR_COMMAND_SPEED: simulation_session_set_speed(session, value); break;
         case SOLAR_COMMAND_SELECT:
-            if (value < 0 || (size_t)value >= session->system.body_count) break;
-            begin_camera_flight(state);
-            simulation_session_select_body(session, value);
-            state->system_framed = false;
-            state->body_framed = false;
-            state->orbit_camera = orbit_camera_default_state();
-            state->steered = true;  /* follow: recapture the angle for the new body */
-            state->touring = false; /* a choice of body ends the tour (it restores its own) */
+            app_view_select_body(&state->view, session, value);
             break;
         case SOLAR_COMMAND_SKY:
             /* 0 toggles; a positive value opens the view from Earth with
              * that field in arcseconds (a shared telescope link, A147). */
             if (value > 0) {
                 sky_enter(state);
-                if (state->sky) state->sky_fov = orbit_camera_sky_zoom((float)value / 3600.0f, 1.0f);
-            } else if (state->sky) sky_leave(state);
+                if (state->view.sky) state->view.sky_fov = orbit_camera_sky_zoom((float)value / 3600.0f, 1.0f);
+            } else if (state->view.sky) sky_leave(state);
             else sky_enter(state);
             break;
-        case SOLAR_COMMAND_VIEW:
-            /* The view from Earth shows real scale, so V (or choosing
-             * Illustrative) leaves it for illustrative scale: restore what
-             * it left, and toggle on if that was real scale too. */
-            if (state->sky) {
-                sky_leave(state);
-                if (state->render_mode != RENDER_SCALE_REAL) break;
+        case SOLAR_COMMAND_VIEW: {
+            bool was_sky = state->view.sky;
+            bool toggled = app_view_toggle_scale_mode(&state->view);
+            if (was_sky) {
+                renderer_set_observer(-1);
+                state->camera.fovy = state->view.camera_fovy;
             }
-            begin_camera_flight(state);
-            /* The target body glides with the morph itself: the camera looks
-             * straight at it rather than easing toward an eased point. */
-            state->flight.track_origin = true;
-            /* Morph from the old scale's sizes and places (A125). Pressed
-             * again mid-morph, it reverses from where things are: the eased
-             * blend is symmetric, so restarting at 1 - t continues smoothly. */
-            if (state->morph_seconds < SOLAR_FLIGHT_SECONDS && !state->reduced_motion) {
-                state->morph_from = state->render_mode;
-                state->morph_seconds = SOLAR_FLIGHT_SECONDS - state->morph_seconds;
-            } else {
-                state->morph_from = state->render_mode;
-                state->morph_seconds = state->reduced_motion ? SOLAR_FLIGHT_SECONDS : 0.0f;
+            if (toggled || was_sky) {
+                if (state->view.system_framed) frame_selected_system(state, false);
+                else if (state->view.body_framed) frame_selected_body(state, false);
             }
-            state->render_mode = next_render_scale_mode(state->render_mode);
-            if (state->system_framed) frame_selected_system(state, false);
-            else if (state->body_framed) frame_selected_body(state, false);
             break;
+        }
         case SOLAR_COMMAND_ZOOM:
-            if (state->sky) state->sky_fov = orbit_camera_sky_zoom(state->sky_fov, value > 0 ? 0.7f : 1.0f / 0.7f);
-            else orbit_camera_apply_zoom(&state->orbit_camera, (float)value);
+            app_view_apply_zoom(&state->view, value);
             break;
-        case SOLAR_COMMAND_ROTATE: state->auto_rotate = !state->auto_rotate; break;
+        case SOLAR_COMMAND_ROTATE:
+            app_view_toggle_rotate(&state->view);
+            break;
         case SOLAR_COMMAND_FRAME: sky_leave(state); frame_selected_system(state, true); break;
         /* From Earth, Frame body re-centres a view looked away (A144). */
         case SOLAR_COMMAND_FRAME_BODY:
-            if (state->sky) state->sky_yaw = state->sky_pitch = 0.0f;
+            if (state->view.sky) state->view.sky_yaw = state->view.sky_pitch = 0.0f;
             else frame_selected_body(state, true);
             break;
         case SOLAR_COMMAND_TRAILS:
             if (value < 0) {
-                state->trail_frame = state->trail_frame == RENDER_TRAILS_PARENT ? RENDER_TRAILS_ABSOLUTE
-                    : state->trail_frame == RENDER_TRAILS_ABSOLUTE ? RENDER_TRAILS_COROTATING
-                    : RENDER_TRAILS_PARENT;
-            } else if (value <= (int)RENDER_TRAILS_COROTATING) {
-                state->trail_frame = (RenderTrailFrame)value;
+                state->view.trail_frame = state->view.trail_frame == APP_TRAILS_PARENT ? APP_TRAILS_ABSOLUTE
+                    : state->view.trail_frame == APP_TRAILS_ABSOLUTE ? APP_TRAILS_COROTATING
+                    : APP_TRAILS_PARENT;
+            } else if (value <= (int)APP_TRAILS_COROTATING) {
+                state->view.trail_frame = (AppTrailFrame)value;
             }
             break;
         case SOLAR_COMMAND_VECTORS: state->vectors = !state->vectors; break;
         case SOLAR_COMMAND_GRID: state->grid = !state->grid; break;
         case SOLAR_COMMAND_LABELS: state->labels = !state->labels; break;
         case SOLAR_COMMAND_ORBITS: state->orbits = !state->orbits; break;
-        case SOLAR_COMMAND_FOLLOW: {
+        case SOLAR_COMMAND_FOLLOW:
             /* Follow (A120): keep the camera's angle to the selection's orbit
              * fixed, so a moon holds its place beside its planet on screen. */
-            state->follow = !state->follow;
-            state->steered = true; /* capture the current angle as the offset */
+            app_view_toggle_follow(&state->view);
             break;
-        }
         case SOLAR_COMMAND_BELT: state->belt = !state->belt; break;
         case SOLAR_COMMAND_CONSTELLATIONS: state->constellations = !state->constellations; break;
         case SOLAR_COMMAND_TOUR:
-            state->touring = !state->touring;
-            state->tour_step = -1;
-            state->tour_seconds = 1e9f; /* start at once */
+            app_view_toggle_tour(&state->view, &session->system);
             break;
         case SOLAR_COMMAND_BACKGROUND: simulation_session_set_background(session, value != 0); break;
         case SOLAR_COMMAND_RUN_UNTIL:
             /* "Today" (A133): play forward to `value` seconds after the scene
-             * epoch. Only dated scenes have a calendar to run to; a target
-             * behind the clock restarts the scene first, since physics only
-             * runs forward. */
+             * epoch. Only dated scenes have a calendar to run to; clamp negative
+             * inputs to 0 so t = 0 never triggers a needless reset. */
             if (!simulation_session_is_dated(session)) break;
-            if (value < session->system.elapsed_seconds) solar_app_command(state, SOLAR_COMMAND_RESET, 0);
-            simulation_session_run_until(session, value);
+            if (value < 0) value = 0;
+            if ((double)value < session->system.elapsed_seconds) solar_app_command(state, SOLAR_COMMAND_RESET, 0);
+            simulation_session_run_until(session, (double)value);
             break;
         case SOLAR_COMMAND_CONTACT:
             if (session->lesson == LESSON_COLLISION) {
                 CollisionMode mode = session->clock.collision_mode == COLLISION_BOUNCE ? COLLISION_MERGE : COLLISION_BOUNCE;
                 /* On rejection the session is unchanged, so keep the current framing. */
                 if (simulation_session_start_configured_lesson(session, session->lesson, session->velocity_factor,
-                    session->clock.integrator, simulation_clock_step_seconds(&session->clock), mode))
+                    session->clock.integrator, simulation_clock_step_seconds(&session->clock), mode)) {
+                    ++state->diag_generation;
                     frame_selected_system(state, true);
+                }
             }
             break;
     }
 }
 
 #if defined(PLATFORM_WEB)
+EMSCRIPTEN_KEEPALIVE int solar_web_lesson(int lesson, double factor, int method, double dt);
+EMSCRIPTEN_KEEPALIVE double solar_web_minimum_factor(int lesson);
+EMSCRIPTEN_KEEPALIVE int solar_web_export(void);
+EMSCRIPTEN_KEEPALIVE void solar_web_command(int command, int value);
+EMSCRIPTEN_KEEPALIVE int solar_web_experiment(const char *text);
+EMSCRIPTEN_KEEPALIVE void solar_web_demo(void);
+EMSCRIPTEN_KEEPALIVE void solar_web_stop(void);
+EMSCRIPTEN_KEEPALIVE int solar_web_texture_count(void);
+EMSCRIPTEN_KEEPALIVE const char *solar_web_texture_file(int slot);
+EMSCRIPTEN_KEEPALIVE int solar_web_load_belt(const unsigned char *bytes, int length);
+EMSCRIPTEN_KEEPALIVE int solar_web_load_faint_stars(const unsigned char *bytes, int length);
+EMSCRIPTEN_KEEPALIVE int solar_web_load_texture(int slot, const unsigned char *bytes, int length);
+
 static void populate_web_bodies(void)
 {
     app.web_body_count = app.session.system.body_count;
@@ -857,44 +854,44 @@ static void populate_web_bodies(void)
 /* The animation loop reports state to the page on every fourth frame. */
 #define SOLAR_WEB_REPORT_FRAMES 4
 
-static void report_web_state(const SolarApp *state)
+static void report_web_state(SolarApp *state)
 {
     const SimulationSession *session = &state->session;
+    RenderScaleMode mode = current_render_mode(state);
     BodyInspection body = simulation_session_inspect(session);
-    solar_web_report_state(body.name, body.parent_name, renderer_scale_mode_label(state->render_mode),
+    solar_web_report_state(body.name, body.parent_name, renderer_scale_mode_label(mode),
         session->system.bodies[camera_target_index(state)].name, (int)session->selected_body_index,
-        session->paused, session->speed_preset, state->auto_rotate,
+        session->paused, session->speed_preset, state->view.auto_rotate,
         session->system.elapsed_seconds, session->trails.sample_interval_seconds,
         body_trails_recording_failed(&session->trails), body.has_parent,
-        body.distance_m, body.speed_mps, body.mass_kg, body.radius_m, state->orbit_camera.distance,
-        body.mass_quality, body.radius_quality, session->achieved_time_scale, session->clock.pending_seconds,
+        body.distance_m, body.speed_mps, body.mass_kg, body.radius_m, state->view.orbit_camera.distance,
+        (int)body.mass_quality, (int)body.radius_quality, session->achieved_time_scale, session->clock.pending_seconds,
         session->lesson == LESSON_COLLISION, body.orbital_period_s,
         simulation_session_is_dated(session), session->run_until_seconds, body.earth_distance_m);
-    PhysicsDiagnostics diagnostics = physics_diagnostics(&session->system);
+    const SolarDiagCache *cached = cached_diag_forces(state);
+    const PhysicsDiagnostics *diagnostics = &cached->diagnostics;
     const Body *selected = &session->system.bodies[session->selected_body_index];
     /* The view from Earth's caption facts for the page's screen-reader text
      * (A154); NaN and no name when the view is off. */
     BodyInspection sky_seen = {.name = NULL, .angular_diameter_arcsec = NAN, .elongation_deg = NAN,
         .illuminated_fraction = NAN};
-    int observer = state->sky ? earth_index(&session->system) : -1;
+    int observer = state->view.sky ? app_find_earth_index(&session->system) : -1;
     if (observer >= 0)
-        sky_seen = simulation_session_inspect_body(session, sky_target_index(&session->system, observer, session->selected_body_index));
-    solar_web_report_lab(session->lesson, session->clock.integrator, simulation_clock_step_seconds(&session->clock),
+        sky_seen = simulation_session_inspect_body(session, app_sky_target_index(&session->system, observer, session->selected_body_index));
+    solar_web_report_lab((int)session->lesson, (int)session->clock.integrator, simulation_clock_step_seconds(&session->clock),
         (double)session->clock.ticks, session->velocity_factor, body.acceleration_mps2, body.specific_energy_jpkg,
-        diagnostics.total_energy_j, simulation_session_energy_change(session, &diagnostics), diagnostics.isolated,
-        vec3d_length(diagnostics.momentum_kg_mps), vec3d_length(diagnostics.angular_momentum_kg_m2ps),
-        renderer_radius_magnification(selected, state->render_mode), state->trail_frame, state->vectors,
+        diagnostics->total_energy_j, simulation_session_energy_change(session, diagnostics), diagnostics->isolated,
+        vec3d_length(diagnostics->momentum_kg_mps), vec3d_length(diagnostics->angular_momentum_kg_m2ps),
+        renderer_radius_magnification(selected, mode), (int)state->view.trail_frame, state->vectors,
         selected->position_m.x, selected->position_m.y, selected->position_m.z,
-        selected->velocity_mps.x, selected->velocity_mps.y, selected->velocity_mps.z, session->clock.collision_mode,
+        selected->velocity_mps.x, selected->velocity_mps.y, selected->velocity_mps.z, (int)session->clock.collision_mode,
         lesson_minimum_velocity_factor(session->lesson),
         (double)session->clock.contact_tick * simulation_clock_step_seconds(&session->clock), state->grid, state->labels,
-        state->orbits, state->follow, state->touring, state->belt, state->constellations, state->sky, state->sky_fov,
+        state->orbits, state->view.follow, state->view.touring, state->belt, state->constellations, state->view.sky, state->view.sky_fov,
         sky_seen.name ? sky_seen.name : "", sky_seen.angular_diameter_arcsec, sky_seen.elongation_deg, sky_seen.illuminated_fraction);
-    ForceContribution forces[SOLAR_SYSTEM_BODY_CAPACITY];
-    size_t count = physics_force_breakdown(&session->system, session->selected_body_index, forces, SOLAR_SYSTEM_BODY_CAPACITY);
     solar_web_begin_forces(session->system.elapsed_seconds);
-    for (size_t i = 0; i < count && i < 6; ++i) {
-        ForceContribution f = forces[i];
+    for (size_t i = 0; i < cached->force_count && i < 6; ++i) {
+        ForceContribution f = cached->forces[i];
         solar_web_force_row(session->system.bodies[f.source_index].name, f.magnitude_mps2, f.magnitude_fraction,
             f.acceleration_mps2.x, f.acceleration_mps2.y, f.acceleration_mps2.z);
     }
@@ -903,7 +900,9 @@ static void report_web_state(const SolarApp *state)
 
 EMSCRIPTEN_KEEPALIVE int solar_web_lesson(int lesson, double factor, int method, double dt)
 {
-    if (!start_app_lesson(&app, (LessonPreset)lesson, factor, (PhysicsIntegrator)method, dt)) return 0;
+    LessonPreset preset = (LessonPreset)lesson;
+    CollisionMode collision = preset == LESSON_COLLISION ? COLLISION_BOUNCE : COLLISION_NONE;
+    if (!start_app_lesson(&app, preset, factor, (PhysicsIntegrator)method, dt, collision)) return 0;
     populate_web_bodies();
     report_web_state(&app);
     return 1;
@@ -930,24 +929,25 @@ EMSCRIPTEN_KEEPALIVE void solar_web_command(int command, int value)
 
 EMSCRIPTEN_KEEPALIVE int solar_web_experiment(const char *text)
 {
-    if (!simulation_session_start_experiment(&app.session, text)) return 0;
-    sky_leave(&app);
-    app.orbit_camera = orbit_camera_default_state();
-    app.system_framed = app.body_framed = false;
+    if (!text || !simulation_session_start_experiment(&app.session, text)) return 0;
+    reset_view_after_scene_switch(&app, LESSON_CATALOG);
     populate_web_bodies();
     frame_selected_body(&app, true);
+    app.view.flight.active = false;
     report_web_state(&app);
     return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE void solar_web_demo(void)
 {
-    simulation_session_demo(&app.session);
-    sky_leave(&app);
-    app.orbit_camera = orbit_camera_default_state();
-    app.system_framed = app.body_framed = false;
+    start_app_lesson(&app, LESSON_CORE, 1.0, PHYSICS_VERLET, SOLAR_APP_MAX_PHYSICS_STEP_SECONDS, COLLISION_NONE);
     populate_web_bodies();
     report_web_state(&app);
+}
+
+EMSCRIPTEN_KEEPALIVE void solar_web_stop(void)
+{
+    emscripten_cancel_main_loop();
 }
 
 /* The browser fetches the same texture files the native build reads from
@@ -963,18 +963,18 @@ EMSCRIPTEN_KEEPALIVE const char *solar_web_texture_file(int slot)
 /* The small-body sample (A121), fetched by the page after the textures. */
 EMSCRIPTEN_KEEPALIVE int solar_web_load_belt(const unsigned char *bytes, int length)
 {
-    if (!app.render.ready || length <= 0) return 0;
+    if (!app.render.ready || !bytes || length <= 0) return 0;
     return renderer_load_belt_memory(&app.render, bytes, (size_t)length);
 }
 /* Telescopic faint stars (6.0 < V <= 8.0), fetched after Wave 2 textures. */
 EMSCRIPTEN_KEEPALIVE int solar_web_load_faint_stars(const unsigned char *bytes, int length)
 {
-    if (!app.render.ready || length <= 0) return 0;
+    if (!app.render.ready || !bytes || length <= 0) return 0;
     return renderer_load_faint_stars_memory(&app.render, bytes, (size_t)length);
 }
 EMSCRIPTEN_KEEPALIVE int solar_web_load_texture(int slot, const unsigned char *bytes, int length)
 {
-    if (!app.render.ready || length <= 0) return 0;
+    if (!app.render.ready || !bytes || length <= 0) return 0;
     return renderer_load_texture_memory(&app.render, (RenderTextureSlot)slot, bytes, (size_t)length);
 }
 #endif
@@ -1024,11 +1024,11 @@ static void format_from_earth(char *out, size_t size, double meters)
     if (s < 59.995) {
         snprintf(light, sizeof(light), "%.2f s", s);
     } else if (s < 3599.5) {
-        long whole_s = lround(s);
-        snprintf(light, sizeof(light), "%ld min %ld s", whole_s / 60, whole_s % 60);
+        long long whole_s = llround(s);
+        snprintf(light, sizeof(light), "%lld min %lld s", whole_s / 60, whole_s % 60);
     } else if (s / 3600.0 < 1e9) {
-        long whole_min = lround(s / 60.0);
-        snprintf(light, sizeof(light), "%ld h %ld min", whole_min / 60, whole_min % 60);
+        long long whole_min = llround(s / 60.0);
+        snprintf(light, sizeof(light), "%lld h %lld min", whole_min / 60, whole_min % 60);
     } else {
         snprintf(light, sizeof(light), "%.3g h", s / 3600.0);
     }
@@ -1085,19 +1085,23 @@ static void solar_app_update_draw(void *user_data)
     float ratio = fminf((float)solar_web_pixel_ratio(), governed);
     int width = (int)lroundf((float)solar_web_initial_canvas_width() * ratio);
     int height = (int)lroundf((float)solar_web_initial_canvas_height() * ratio);
+    if (width < 1) width = 1;
+    if (height < 1) height = 1;
     if (ratio != state->pixel_scale) {
         state->pixel_scale = ratio;
         renderer_set_pixel_scale(ratio);
     }
     if (width != GetScreenWidth() || height != GetScreenHeight()) {
         SetWindowSize(width, height);
-        if (state->system_framed) frame_selected_system(state, false);
-        else if (state->body_framed) frame_selected_body(state, false);
+        if (!state->view.sky) {
+            if (state->view.system_framed) frame_selected_system(state, false);
+            else if (state->view.body_framed) frame_selected_body(state, false);
+        }
     }
 #else
-    if (IsWindowResized()) {
-        if (state->system_framed) frame_selected_system(state, false);
-        else if (state->body_framed) frame_selected_body(state, false);
+    if (IsWindowResized() && !state->view.sky) {
+        if (state->view.system_framed) frame_selected_system(state, false);
+        else if (state->view.body_framed) frame_selected_body(state, false);
     }
 #endif
 
@@ -1107,7 +1111,7 @@ static void solar_app_update_draw(void *user_data)
     bool controls_active = !update_body_search(state);
 #endif
     if (controls_active) {
-        bool was_touring = state->touring;
+        bool was_touring = state->view.touring;
         bool cycle_selection = IsKeyPressed(KEY_C);
 #if !defined(PLATFORM_WEB)
         cycle_selection = cycle_selection || IsKeyPressed(KEY_TAB);
@@ -1159,7 +1163,7 @@ static void solar_app_update_draw(void *user_data)
             int next = renderer_navigation_neighbor(&state->session.system, state->session.selected_body_index, hops[k]);
             if (next < 0) continue;
             solar_app_command(state, SOLAR_COMMAND_SELECT, next);
-            if (hops[k] == RENDER_NAV_UP) frame_selected_system(state, true);
+            if (hops[k] == RENDER_NAV_UP) solar_app_command(state, SOLAR_COMMAND_FRAME, 0);
             else solar_app_command(state, SOLAR_COMMAND_FRAME_BODY, 0);
         }
         if (IsKeyPressed(KEY_M)) solar_app_command(state, SOLAR_COMMAND_CONTACT, 0);
@@ -1178,22 +1182,24 @@ static void solar_app_update_draw(void *user_data)
             /* L walks the guided lessons; K walks the astronomy scenes. */
             LessonPreset next = state->session.lesson;
             do next = (LessonPreset)((next + 1) % LESSON_COUNT); while (lesson_family_planet(next) != BODY_ID_NONE);
-            start_app_lesson(state, next, 1, PHYSICS_VERLET, lesson_default_step(next));
+            start_app_lesson(state, next, 1, PHYSICS_VERLET, lesson_default_step(next),
+                next == LESSON_COLLISION ? COLLISION_BOUNCE : COLLISION_NONE);
         }
         if (IsKeyPressed(KEY_K)) {
             LessonPreset next = state->session.lesson;
             do next = (LessonPreset)((next + 1) % LESSON_COUNT); while (!lesson_is_scene(next));
-            start_app_lesson(state, next, 1, PHYSICS_VERLET, lesson_default_step(next));
+            start_app_lesson(state, next, 1, PHYSICS_VERLET, lesson_default_step(next), COLLISION_NONE);
         }
         if (!state->session.catalog_experiment && !lesson_is_scene(state->session.lesson)) {
             double dt = simulation_clock_step_seconds(&state->session.clock);
+            CollisionMode collision = state->session.clock.collision_mode;
             if (IsKeyPressed(KEY_I)) {
                 PhysicsIntegrator next_method = state->session.clock.integrator == PHYSICS_VERLET ? PHYSICS_EULER
                     : state->session.clock.integrator == PHYSICS_EULER ? PHYSICS_YOSHIDA4 : PHYSICS_VERLET;
-                start_app_lesson(state, state->session.lesson, state->session.velocity_factor, next_method, dt);
+                start_app_lesson(state, state->session.lesson, state->session.velocity_factor, next_method, dt, collision);
             }
             if (IsKeyPressed(KEY_D)) start_app_lesson(state, state->session.lesson, state->session.velocity_factor,
-                state->session.clock.integrator, next_lesson_step(state->session.lesson, dt));
+                state->session.clock.integrator, next_lesson_step(state->session.lesson, dt), collision);
             int dir = (IsKeyPressed(KEY_EQUAL) ? 1 : 0) - (IsKeyPressed(KEY_MINUS) ? 1 : 0);
             if (dir != 0) {
                 if (state->session.lesson == LESSON_BARYCENTRIC_CORE) {
@@ -1206,7 +1212,7 @@ static void solar_app_update_draw(void *user_data)
                             "Initial speed factor is already at %.2f (%s).", state->session.velocity_factor,
                             lesson_name(state->session.lesson));
                     } else {
-                        start_app_lesson(state, state->session.lesson, next, state->session.clock.integrator, dt);
+                        start_app_lesson(state, state->session.lesson, next, state->session.clock.integrator, dt, collision);
                     }
                 }
             }
@@ -1215,97 +1221,100 @@ static void solar_app_update_draw(void *user_data)
         /* Any key other than U (or another shortcut that ends it itself)
          * cancels an active tour; checked last so U neither cancels a newly
          * started tour nor restarts one just stopped. */
-        if (was_touring && state->touring && GetKeyPressed() != 0) state->touring = false;
+        if (was_touring && state->view.touring && GetKeyPressed() != 0) state->view.touring = false;
     }
 
     float frame_time = GetFrameTime();
 #if !defined(PLATFORM_WEB)
     simulation_session_set_background(&state->session, IsWindowMinimized());
 #endif
+    bool stalled = simulation_frame_is_stall(frame_time);
+    float safe_dt = stalled ? 0.0f : frame_time;
     float wheel = GetMouseWheelMove();
     if (wheel != 0.0f) state->interaction_hold_seconds = SOLAR_INTERACTION_HOLD_SECONDS;
-    if (state->sky) state->sky_fov = orbit_camera_sky_zoom(state->sky_fov, expf(-0.15f * wheel));
-    else orbit_camera_apply_zoom(&state->orbit_camera, wheel);
-    handle_pointer(state);
-    bool stalled = simulation_frame_is_stall(frame_time);
+    if (state->view.sky) state->view.sky_fov = orbit_camera_sky_zoom(state->view.sky_fov, expf(-0.15f * wheel));
+    else orbit_camera_apply_zoom(&state->view.orbit_camera, wheel);
+    handle_pointer(state, safe_dt);
     if (state->interaction_hold_seconds > 0.0f && !stalled) state->interaction_hold_seconds -= frame_time;
     /* A stalled frame (sleep, debugger) is discarded by the simulation clock;
      * the camera skips it too instead of jumping to an arbitrary angle. Auto-
      * rotation also waits while someone is steering the view. */
-    if (state->auto_rotate && !stalled && state->interaction_hold_seconds <= 0.0f && !state->follow)
-        orbit_camera_advance(&state->orbit_camera, frame_time);
-    update_follow_and_tour(state, stalled ? 0.0f : frame_time);
+    if (state->view.auto_rotate && !state->view.sky && !stalled && state->interaction_hold_seconds <= 0.0f && !state->view.follow)
+        orbit_camera_advance(&state->view.orbit_camera, frame_time);
+    update_follow_and_tour(state, safe_dt);
     simulation_session_update(&state->session, frame_time);
     if (!simulation_session_state_is_finite(&state->session)) {
-        state->session.paused = true;
+        simulation_session_set_paused(&state->session, true);
         snprintf(state->feedback, sizeof(state->feedback),
             "Paused: numerical state became non-finite; press R to reset or reduce dt.");
     }
+#if !defined(PLATFORM_WEB)
+    if (state->search_match >= (int)state->session.system.body_count) state->search_match = -1;
+#endif
 #if defined(PLATFORM_WEB)
     if (state->web_body_count != state->session.system.body_count) populate_web_bodies();
 #endif
+    /* Scale morph (A125) updates strictly before reading origin so the camera
+     * target and drawn scene always use the same morph progress on every frame. */
+    AppScaleMode morph_from;
+    float morph_progress;
+    app_view_advance_morph(&state->view, safe_dt, &morph_from, &morph_progress);
+    renderer_set_scale_morph((RenderScaleMode)morph_from, morph_progress);
+    RenderScaleMode render_mode = current_render_mode(state);
     /* The framing lives in orbit_camera and the target body; a fly-to eases
      * the shown view toward it (A112). The target keeps moving during the
      * flight, so the blend reads its current position every frame. */
-    Vec3d origin = renderer_body_position(&state->session.system, camera_target_index(state), state->render_mode);
-    /* Scale morph (A125), timed and eased like the camera flight, set before
-     * any position is read this frame. */
-    if (state->morph_seconds < SOLAR_FLIGHT_SECONDS) {
-        state->morph_seconds += stalled ? 0.0f : frame_time;
-        float t = fminf(state->morph_seconds / SOLAR_FLIGHT_SECONDS, 1.0f);
-        renderer_set_scale_morph(state->morph_from, t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f));
-        origin = renderer_body_position(&state->session.system, camera_target_index(state), state->render_mode);
-    } else {
-        renderer_set_scale_morph(state->render_mode, 1.0f);
-    }
-    OrbitCameraState shown = state->orbit_camera;
-    if (state->flight.active) {
-        float progress = orbit_camera_flight_advance(&state->flight, stalled ? 0.0f : frame_time);
+    size_t target_index = camera_target_index(state);
+    Vec3d origin = renderer_body_position(&state->session.system, target_index, render_mode);
+    OrbitCameraState shown = state->view.orbit_camera;
+    if (state->view.flight.active) {
+        float progress = orbit_camera_flight_advance(&state->view.flight, safe_dt);
         double to[3] = {origin.x, origin.y, origin.z}, at[3];
-        orbit_camera_flight_blend(&state->flight, progress, to, &state->orbit_camera, at, &shown);
+        orbit_camera_flight_blend(&state->view.flight, progress, to, &state->view.orbit_camera, at, &shown);
         origin = (Vec3d){at[0], at[1], at[2]};
     }
-    int earth = state->sky ? earth_index(&state->session.system) : -1;
-    if (state->sky && earth < 0) sky_leave(state); /* a scene without Earth */
-    if (state->sky) {
+    int earth = state->view.sky ? app_find_earth_index(&state->session.system) : -1;
+    if (state->view.sky && earth < 0) sky_leave(state); /* a scene without Earth */
+    render_mode = current_render_mode(state);
+    if (state->view.sky) {
         /* View from Earth (A143): the origin is Earth's centre, so the camera
          * sits at (0,0,0) and looks along the true direction to the target;
          * ecliptic north (+y) is up. Real scale, so every direction is the
          * SI geometry. */
-        size_t target = sky_target_index(&state->session.system, earth, state->session.selected_body_index);
+        size_t target = app_sky_target_index(&state->session.system, earth, state->session.selected_body_index);
         /* A new selection re-centres, even when it aims at the same body
          * (Earth and the Sun both aim at the Sun; Bugbot). */
-        if (state->session.selected_body_index != state->sky_selected) {
-            state->sky_selected = state->session.selected_body_index;
-            state->sky_yaw = state->sky_pitch = 0.0f;
+        if (state->session.selected_body_index != state->view.sky_selected) {
+            state->view.sky_selected = state->session.selected_body_index;
+            state->view.sky_yaw = state->view.sky_pitch = 0.0f;
         }
-        origin = renderer_body_position(&state->session.system, (size_t)earth, state->render_mode);
-        Vec3d toward = vec3d_sub(renderer_body_position(&state->session.system, target, state->render_mode), origin);
+        origin = renderer_body_position(&state->session.system, (size_t)earth, render_mode);
+        Vec3d toward = vec3d_sub(renderer_body_position(&state->session.system, target, render_mode), origin);
         double raw[3] = {toward.x, toward.y, toward.z}, turned[3];
-        state->sky_pitch = orbit_camera_sky_clamp_pitch(raw, state->sky_pitch);
-        orbit_camera_sky_aim(raw, state->sky_yaw, state->sky_pitch, turned);
+        state->view.sky_pitch = orbit_camera_sky_clamp_pitch(raw, state->view.sky_pitch);
+        orbit_camera_sky_aim(raw, state->view.sky_yaw, state->view.sky_pitch, turned);
         Vec3d aim = {turned[0], turned[1], turned[2]};
         renderer_set_observer(earth);
         state->camera.position = (Vector3){0, 0, 0};
         state->camera.target = (Vector3){(float)aim.x, (float)aim.y, (float)aim.z};
         state->camera.up = (Vector3){0, 1, 0};
-        float view_aspect = GetScreenHeight() > 0 ? (float)GetScreenWidth() / (float)GetScreenHeight() : 1.0f;
-        state->camera.fovy = orbit_camera_sky_vertical_fov(state->sky_fov, view_aspect);
-        state->shown_origin = origin;
-        state->shown_camera = shown;
+        state->camera.fovy = orbit_camera_sky_vertical_fov(state->view.sky_fov, viewport_aspect());
+        state->view.camera_fovy = state->camera.fovy;
+        state->view.shown_origin = origin;
+        state->view.shown_camera = shown;
     } else {
-        state->camera.fovy = 45.0f;
-        state->shown_origin = origin;
-        state->shown_camera = shown;
+        state->camera.fovy = SOLAR_APP_DEFAULT_FOVY;
+        state->view.camera_fovy = SOLAR_APP_DEFAULT_FOVY;
+        state->view.shown_origin = origin;
+        state->view.shown_camera = shown;
         apply_orbit_camera(&state->camera, &shown, (Vector3){0,0,0});
     }
-    if (!stalled && state->shown_seconds < SOLAR_FLIGHT_STARTUP_SECONDS) state->shown_seconds += frame_time;
+    if (!stalled && state->view.shown_seconds < SOLAR_APP_FLIGHT_STARTUP_SECONDS) state->view.shown_seconds += frame_time;
 
 #if defined(PLATFORM_WEB)
     /* Readouts for people: 15 updates a second read as live, and each report
-     * crosses into JavaScript with strings and objects (garbage every frame)
-     * and recomputes the Data sheet's diagnostics and force breakdown. Web
-     * commands still report at once, so controls answer immediately. */
+     * crosses into JavaScript with strings and objects (garbage every frame).
+     * Web commands still report at once, so controls answer immediately. */
     if (state->web_report_frame++ % SOLAR_WEB_REPORT_FRAMES == 0) report_web_state(state);
     if (state->web_report_frame % 15 == 1) {
         float rects[RENDER_MAX_BLOCKERS * 4];
@@ -1318,24 +1327,32 @@ static void solar_app_update_draw(void *user_data)
     ClearBackground((Color){3, 5, 10, 255});
 
     /* Real-scale moon systems need a near plane smaller than raylib's default.
-     * Clip distances follow the camera only; SI positions and radii stay intact. */
-    double far_plane = fmax(1000.0, state->shown_camera.distance * 4.0);
-    double near_plane = fmax(1e-9, state->shown_camera.distance * 0.001);
-    if (state->sky) {
+     * Tighten near_plane 10x when framing a body well outside its visual radius
+     * so 16-bit mobile WebGL depth buffers keep sharp planet/ring separation. */
+    double far_plane = fmax(1000.0, state->view.shown_camera.distance * 4.0);
+    double target_visual_radius = renderer_body_visual_radius(
+        &state->session.system.bodies[state->session.selected_body_index], render_mode);
+    double near_plane = app_orbit_near_plane(state->view.shown_camera.distance, target_visual_radius,
+        state->view.body_framed);
+    if (state->view.sky) {
         /* From Earth's centre: the near plane sits at half the nearest body
-         * surface in the field (A148), never inside Earth; Neptune lies
-         * within about 31 AU. */
+         * surface inside the rectangular viewport (A148), never inside Earth;
+         * off-screen foreground bodies (e.g. Moon above/below a wide screen)
+         * are excluded so distant outer planets keep depth precision. */
         static double offsets[SOLAR_SYSTEM_BODY_CAPACITY][3], radii[SOLAR_SYSTEM_BODY_CAPACITY];
         size_t n = 0;
-        int observer = earth_index(&state->session.system);
+        int observer = app_find_earth_index(&state->session.system);
+        const double forward[3] = {state->camera.target.x, state->camera.target.y, state->camera.target.z};
+        float aspect = viewport_aspect();
         for (size_t i = 0; i < state->session.system.body_count && i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
             if ((int)i == observer) continue;
-            Vec3d p = vec3d_sub(renderer_body_position(&state->session.system, i, state->render_mode), origin);
-            offsets[n][0] = p.x; offsets[n][1] = p.y; offsets[n][2] = p.z;
-            radii[n++] = renderer_body_visual_radius(&state->session.system.bodies[i], state->render_mode);
+            Vec3d p = vec3d_sub(renderer_body_position(&state->session.system, i, render_mode), origin);
+            double offset[3] = {p.x, p.y, p.z};
+            double radius = renderer_body_visual_radius(&state->session.system.bodies[i], render_mode);
+            if (!app_sky_body_in_frustum(offset, radius, forward, state->camera.fovy, aspect)) continue;
+            offsets[n][0] = offset[0]; offsets[n][1] = offset[1]; offsets[n][2] = offset[2];
+            radii[n++] = radius;
         }
-        const double forward[3] = {state->camera.target.x, state->camera.target.y, state->camera.target.z};
-        float aspect = GetScreenHeight() > 0 ? (float)GetScreenWidth() / (float)GetScreenHeight() : 1.0f;
         near_plane = orbit_camera_sky_near((const double (*)[3])offsets, radii, n, forward, state->camera.fovy, aspect,
             meters_to_render_units(2.0 * SOLAR_EARTH_RADIUS_M));
         far_plane = meters_to_render_units(200.0 * SOLAR_AU_METERS);
@@ -1347,30 +1364,30 @@ static void solar_app_update_draw(void *user_data)
     double epoch_days = dated ? SOLAR_SCENE_EPOCH_JD - RENDER_J2000_JD : 0.0;
     RenderView view = {.camera = state->camera,
         .orientation_days = epoch_days + state->session.system.elapsed_seconds / SOLAR_DAY_SECONDS,
-        .far_plane = (float)far_plane, .show_grid = state->grid && !state->sky, .show_orbits = state->orbits,
+        .far_plane = (float)far_plane, .show_grid = state->grid && !state->view.sky, .show_orbits = state->orbits,
         .selected = state->session.selected_body_index,
         /* The cloud is the real sky's small bodies: dated scenes outside From Earth. */
-        .show_belt = state->belt && dated && !state->sky,
+        .show_belt = state->belt && dated && !state->view.sky,
         .days_since_epoch = state->session.system.elapsed_seconds / SOLAR_DAY_SECONDS,
-        .show_constellations = state->constellations, .hide_trails = state->sky};
+        .show_constellations = state->constellations, .hide_trails = state->view.sky};
     BeginMode3D(state->camera);
-    renderer_draw_solar_system(&state->session.system, &state->session.trails, state->render_mode, state->trail_frame,
-        origin, &state->render, &view);
-    if (state->vectors) renderer_draw_vectors(&state->session.system, state->session.selected_body_index, state->render_mode, origin);
+    renderer_draw_solar_system(&state->session.system, &state->session.trails, render_mode,
+        (RenderTrailFrame)state->view.trail_frame, origin, &state->render, &view);
+    if (state->vectors) renderer_draw_vectors(&state->session.system, state->session.selected_body_index, render_mode, origin);
     EndMode3D();
-    renderer_draw_markers(&state->session.system, state->render_mode, origin, &state->render, state->camera,
-        state->session.selected_body_index, state->hovered);
+    renderer_draw_markers(&state->session.system, render_mode, origin, &state->render, state->camera,
+        state->session.selected_body_index, state->view.hovered);
     draw_hover_tooltip(state);
-    if (state->sky) {
+    if (state->view.sky) {
         /* Captions above the scale bar (A143, A145): the field of view, and
          * what an observer asks about the target, how big its disc looks and
          * how far it stands from the Sun (near the Sun it is lost in daylight
          * or twilight). They rise above any page panel they would cross. */
         char field[32], lines[3][96] = {{0}};
-        orbit_camera_sky_fov_label(state->sky_fov, field, sizeof(field));
-        int count = 0, observer = earth_index(&state->session.system);
+        orbit_camera_sky_fov_label(state->view.sky_fov, field, sizeof(field));
+        int count = 0, observer = app_find_earth_index(&state->session.system);
         if (observer >= 0) {
-            size_t target = sky_target_index(&state->session.system, observer, state->session.selected_body_index);
+            size_t target = app_sky_target_index(&state->session.system, observer, state->session.selected_body_index);
             BodyInspection seen = simulation_session_inspect_body(&state->session, target);
             if (isfinite(seen.angular_diameter_arcsec)) {
                 if (seen.angular_diameter_arcsec >= 120.0)
@@ -1396,8 +1413,8 @@ static void solar_app_update_draw(void *user_data)
         renderer_set_caption_box(0, 0, 0, 0);
     }
 
-    if (state->labels || state->hovered >= 0) renderer_draw_labels(&state->session.system, state->render_mode, origin,
-        &state->render, state->camera, state->session.selected_body_index, state->hovered, state->labels);
+    if (state->labels || state->view.hovered >= 0) renderer_draw_labels(&state->session.system, render_mode, origin,
+        &state->render, state->camera, state->session.selected_body_index, state->view.hovered, state->labels);
 
 #if !defined(PLATFORM_WEB)
     /* Astro presents these readouts outside the web canvas for accessibility
@@ -1410,8 +1427,10 @@ static void solar_app_update_draw(void *user_data)
     if (isfinite(body.earth_distance_m))
         format_from_earth(earth_line, sizeof(earth_line), body.earth_distance_m);
     const char *today_label = state->session.run_until_seconds >= 0 && !state->session.paused ? "stop today" : "today";
+    const char *match_name = (state->search_match >= 0 && (size_t)state->search_match < state->session.system.body_count)
+        ? state->session.system.bodies[state->search_match].name : "No match";
     int y = 20;
-    if (state->sky) {
+    if (state->view.sky) {
         /* Keep the From Earth HUD concise so the night sky stays legible. */
         DrawText("Solar System Simulator | From Earth", 20, y, 20, RAYWHITE);
         y += 28;
@@ -1431,8 +1450,7 @@ static void solar_app_update_draw(void *user_data)
         DrawText(TextFormat("Space: pause | [ / ]: speed | P: %s | /: find | E: export SI", today_label), 20, y, 16, RAYWHITE);
         y += 22;
         if (state->searching) {
-            DrawText(TextFormat("Find: %s | %s | Down: next | Enter: frame | Esc: close", state->search,
-                state->search_match >= 0 ? state->session.system.bodies[state->search_match].name : "No match"),
+            DrawText(TextFormat("Find: %s | %s | Down: next | Enter: frame | Esc: close", state->search, match_name),
                 20, y, 18, RAYWHITE);
             y += 24;
         }
@@ -1449,7 +1467,7 @@ static void solar_app_update_draw(void *user_data)
             20, y, 18, RAYWHITE);
         y += 24;
         DrawText(TextFormat("Selected: %s | Parent: %s | View: %s", body.name, body.parent_name,
-            renderer_scale_mode_label(state->render_mode)), 20, y, 18, RAYWHITE);
+            renderer_scale_mode_label(render_mode)), 20, y, 18, RAYWHITE);
         y += 24;
         char mass[64], radius[64];
         if (body.mass_quality == PHYSICAL_UNKNOWN) snprintf(mass, sizeof(mass), "Unknown (test particle)");
@@ -1471,29 +1489,35 @@ static void solar_app_update_draw(void *user_data)
             y += 24;
         }
         y += 4;
-        DrawText(TextFormat("Space: pause | N: +%.1f s (paused) | R: reset | [ / ]: speed | P: %s",
+        DrawText(TextFormat("Space: pause | N: +%.3g s (paused) | R: reset | [ / ]: speed | P: %s",
             simulation_clock_step_seconds(&state->session.clock), today_label), 20, y, 18, RAYWHITE);
         y += 24;
         DrawText("1-9/0/Tab/C/Arrows: select | F: family | B: body | Esc: step out | Wheel: zoom", 20, y, 18, RAYWHITE);
         y += 24;
         DrawText(TextFormat("A: rotate (%s) | Y: follow (%s) | U: tour (%s) | V: scale | Target: %s",
-            state->auto_rotate ? "on" : "off", state->follow ? "on" : "off", state->touring ? "on" : "off",
+            state->view.auto_rotate ? "on" : "off", state->view.follow ? "on" : "off", state->view.touring ? "on" : "off",
             state->session.system.bodies[camera_target_index(state)].name), 20, y, 18, RAYWHITE);
         y += 24;
-        DrawText(TextFormat("Achieved: %.2f days/second | Pending: %.3f days",
-            state->session.paused ? 0 : state->session.achieved_time_scale / SOLAR_DAY_SECONDS,
-            state->session.clock.pending_seconds / SOLAR_DAY_SECONDS), 20, y, 18, RAYWHITE);
+        if (state->session.lesson == LESSON_COLLISION) {
+            DrawText(TextFormat("Achieved: %.2f seconds/second | Pending: %.3f s",
+                state->session.paused ? 0.0 : state->session.achieved_time_scale,
+                state->session.clock.pending_seconds), 20, y, 18, RAYWHITE);
+        } else {
+            DrawText(TextFormat("Achieved: %.2f days/second | Pending: %.3f days",
+                state->session.paused ? 0.0 : state->session.achieved_time_scale / SOLAR_DAY_SECONDS,
+                state->session.clock.pending_seconds / SOLAR_DAY_SECONDS), 20, y, 18, RAYWHITE);
+        }
         y += 24;
         if (body_trails_recording_failed(&state->session.trails)) {
             DrawText("Trail recording paused: memory unavailable.", 20, y, 18, RED);
             y += 24;
         }
-        DrawText(state->searching ? TextFormat("Find: %s | %s | Down: next | Enter: frame | Esc: close", state->search,
-            state->search_match >= 0 ? state->session.system.bodies[state->search_match].name : "No match")
+        DrawText(state->searching ? TextFormat("Find: %s | %s | Down: next | Enter: frame | Esc: close", state->search, match_name)
             : "/: find body by name, designation, or moon group", 20, y, 18, RAYWHITE);
         y += 26;
-        PhysicsDiagnostics diagnostics = physics_diagnostics(&state->session.system);
-        DrawText(TextFormat("%s | %s | dt %.1f s | tick %llu | Accel %.5g m/s^2", lesson_name(state->session.lesson),
+        const SolarDiagCache *cached = cached_diag_forces(state);
+        const PhysicsDiagnostics *diagnostics = &cached->diagnostics;
+        DrawText(TextFormat("%s | %s | dt %.3g s | tick %llu | Accel %.5g m/s^2", lesson_name(state->session.lesson),
             state->session.clock.integrator == PHYSICS_YOSHIDA4 ? "Yoshida-4"
                 : state->session.clock.integrator == PHYSICS_EULER ? "Euler (teaching)" : "Verlet",
             simulation_clock_step_seconds(&state->session.clock), (unsigned long long)state->session.clock.ticks, body.acceleration_mps2),
@@ -1502,15 +1526,15 @@ static void solar_app_update_draw(void *user_data)
         char magnification[64];
         if (body.radius_quality == PHYSICAL_UNKNOWN) snprintf(magnification, sizeof(magnification), "Unknown radius (marker only)");
         else snprintf(magnification, sizeof(magnification), "%.3gx",
-            renderer_radius_magnification(&state->session.system.bodies[state->session.selected_body_index], state->render_mode));
-        DrawText(TextFormat("Energy %.6g J | dE/(K0+|U0|) %.3g | Radius magnification %s", diagnostics.total_energy_j,
-            simulation_session_energy_change(&state->session, &diagnostics), magnification), 20, y, 16, RAYWHITE);
+            renderer_radius_magnification(&state->session.system.bodies[state->session.selected_body_index], render_mode));
+        DrawText(TextFormat("Energy %.6g J | dE/(K0+|U0|) %.3g | Radius magnification %s", diagnostics->total_energy_j,
+            simulation_session_energy_change(&state->session, diagnostics), magnification), 20, y, 16, RAYWHITE);
         y += 22;
         DrawText("K: scene | L: lesson | I: integrator | D: dt | - / =: initial speed | M: contact model (changes reset)", 20, y, 16, RAYWHITE);
         y += 22;
         DrawText(TextFormat("T: trails (%s) | O: orbits | X: vectors | G: grid | H: labels | Q: belt | S: constellations",
-            state->trail_frame == RENDER_TRAILS_COROTATING ? "co-rotating"
-                : state->trail_frame == RENDER_TRAILS_PARENT ? "parent-relative" : "absolute"), 20, y, 16, RAYWHITE);
+            state->view.trail_frame == APP_TRAILS_COROTATING ? "co-rotating"
+                : state->view.trail_frame == APP_TRAILS_PARENT ? "parent-relative" : "absolute"), 20, y, 16, RAYWHITE);
         y += 22;
         DrawText("W: from Earth | E: export SI | Vectors: green velocity / orange acceleration (illustrative)", 20, y, 16, RAYWHITE);
         y += 22;
@@ -1518,10 +1542,8 @@ static void solar_app_update_draw(void *user_data)
             DrawText(state->feedback, 20, y, 16, RAYWHITE);
             y += 22;
         }
-        ForceContribution forces[3];
-        size_t force_count = physics_force_breakdown(&state->session.system, state->session.selected_body_index, forces, 3);
-        for (size_t i = 0; i < force_count; ++i) {
-            ForceContribution f = forces[i];
+        for (size_t i = 0; i < cached->force_count && i < 3; ++i) {
+            ForceContribution f = cached->forces[i];
             DrawText(TextFormat("Gravity from %s: %.4g m/s^2 (%.2f%% of source magnitudes), [%.3g, %.3g, %.3g]",
                 state->session.system.bodies[f.source_index].name, f.magnitude_mps2, f.magnitude_fraction * 100,
                 f.acceleration_mps2.x, f.acceleration_mps2.y, f.acceleration_mps2.z), 20, y, 15, RAYWHITE);
@@ -1539,18 +1561,36 @@ static void solar_app_update_draw(void *user_data)
 }
 
 #if !defined(PLATFORM_WEB)
+static bool format_sibling_asset(char *out, size_t size, const char *texture_dir, const char *relative_path)
+{
+    if (!texture_dir || !texture_dir[0]) return false;
+    size_t len = strlen(texture_dir);
+    while (len > 1 && texture_dir[len - 1] == '/') --len;
+    int written = snprintf(out, size, "%.*s/../%s", (int)len, texture_dir, relative_path);
+    if (written < 0 || (size_t)written >= size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool format_app_asset(char *out, size_t size, const char *relative_path)
+{
+    int written = snprintf(out, size, "%s../assets/%s", GetApplicationDirectory(), relative_path);
+    if (written < 0 || (size_t)written >= size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 static void load_native_sky_assets(RenderResources *render)
 {
     char sibling[1024] = "";
-    const char *override = getenv("SOLAR_TEXTURE_DIR");
-    if (override && override[0]) {
-        size_t len = strlen(override);
-        while (len > 1 && override[len - 1] == '/') --len;
-        snprintf(sibling, sizeof(sibling), "%.*s/../sky/stars_faint.bin", (int)len, override);
-    }
+    format_sibling_asset(sibling, sizeof(sibling), getenv("SOLAR_TEXTURE_DIR"), "sky/stars_faint.bin");
     char app_path[1024] = "";
-    snprintf(app_path, sizeof(app_path), "%s../assets/sky/stars_faint.bin", GetApplicationDirectory());
-    const char *candidates[3] = {sibling[0] ? sibling : NULL, "assets/sky/stars_faint.bin", app_path};
+    format_app_asset(app_path, sizeof(app_path), "sky/stars_faint.bin");
+    const char *candidates[3] = {sibling[0] ? sibling : NULL, "assets/sky/stars_faint.bin", app_path[0] ? app_path : NULL};
     for (int i = 0; i < 3; ++i) {
         if (!candidates[i] || !render->ready || !FileExists(candidates[i])) continue;
         int size = 0;
@@ -1568,7 +1608,9 @@ static void load_native_sky_assets(RenderResources *render)
 static void load_native_textures(RenderResources *render)
 {
     const char *override = getenv("SOLAR_TEXTURE_DIR");
-    const char *candidates[3] = {override, "assets/textures", TextFormat("%s../assets/textures", GetApplicationDirectory())};
+    char app_textures[1024] = "";
+    format_app_asset(app_textures, sizeof(app_textures), "textures");
+    const char *candidates[3] = {override, "assets/textures", app_textures[0] ? app_textures : NULL};
     for (int i = 0; i < 3; ++i) {
         if (!candidates[i] || !render->ready || !DirectoryExists(candidates[i])) continue;
         int loaded = renderer_load_textures_from_directory(render, candidates[i]);
@@ -1576,9 +1618,14 @@ static void load_native_textures(RenderResources *render)
         if (loaded > 0) break;
     }
     /* The small-body sample (A121) sits beside the textures. */
-    const char *belts[2] = {"assets/belt/small_bodies.bin", TextFormat("%s../assets/belt/small_bodies.bin", GetApplicationDirectory())};
-    for (int i = 0; i < 2; ++i) {
-        if (!render->ready || !FileExists(belts[i])) continue;
+    char belt_sibling[1024] = "";
+    format_sibling_asset(belt_sibling, sizeof(belt_sibling), override, "belt/small_bodies.bin");
+    char app_belt[1024] = "";
+    format_app_asset(app_belt, sizeof(app_belt), "belt/small_bodies.bin");
+    const char *belts[3] = {belt_sibling[0] ? belt_sibling : NULL, "assets/belt/small_bodies.bin",
+        app_belt[0] ? app_belt : NULL};
+    for (int i = 0; i < 3; ++i) {
+        if (!belts[i] || !render->ready || !FileExists(belts[i])) continue;
         int size = 0;
         unsigned char *bytes = LoadFileData(belts[i], &size);
         bool loaded = bytes && size > 0 && renderer_load_belt_memory(render, bytes, (size_t)size);
@@ -1595,7 +1642,42 @@ int main(int argc, char **argv)
     int screen_width = 1280;
     int screen_height = 720;
 
-#if defined(PLATFORM_WEB)
+#if !defined(PLATFORM_WEB)
+    /* Validate native CLI arguments and experiment inputs before opening a
+     * window or allocating GPU resources so bad flags exit cleanly. */
+    LessonPreset cli_lesson = LESSON_COUNT;
+    bool cli_has_lesson = false;
+    bool cli_has_experiment = false;
+    char cli_experiment_text[SOLAR_EXPERIMENT_TEXT_BYTES];
+    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+        puts("solar-system-simulator [--lesson NAME | --experiment FILE | --help]");
+        return 0;
+    } else if (argc == 3 && strcmp(argv[1], "--lesson") == 0) {
+        for (int i = 0; i < LESSON_COUNT; ++i) {
+            if (!strcmp(argv[2], lesson_name((LessonPreset)i))) cli_lesson = (LessonPreset)i;
+        }
+        if (cli_lesson == LESSON_COUNT || !lesson_configuration_valid(cli_lesson, 1.0, PHYSICS_VERLET,
+                lesson_default_step(cli_lesson), cli_lesson == LESSON_COLLISION ? COLLISION_BOUNCE : COLLISION_NONE)) {
+            fprintf(stderr, "Unknown lesson: %s\n", argv[2]);
+            return 1;
+        }
+        cli_has_lesson = true;
+    } else if (argc == 3 && strcmp(argv[1], "--experiment") == 0) {
+        SimulationSession check = simulation_session_create();
+        bool valid = solar_read_text_file(argv[2], cli_experiment_text, sizeof(cli_experiment_text))
+            && simulation_session_start_experiment(&check, cli_experiment_text);
+        simulation_session_destroy(&check);
+        if (!valid) {
+            fprintf(stderr, "Invalid or unreadable catalog experiment: %s\n", argv[2]);
+            return 1;
+        }
+        cli_has_experiment = true;
+    } else if (argc > 1) {
+        fputs("Usage: solar-system-simulator [--lesson NAME | --experiment FILE | --help]\n", stderr);
+        return 2;
+    }
+#else
+    (void)argc; (void)argv;
     screen_width = solar_web_initial_canvas_width();
     screen_height = solar_web_initial_canvas_height();
 #endif
@@ -1631,61 +1713,53 @@ int main(int argc, char **argv)
     load_native_textures(&app.render);
 #endif
 
+    app.view = app_view_state_create();
     app.camera.position = (Vector3){0.0f, 8.0f, 18.0f};
     app.camera.target = (Vector3){0.0f, 0.0f, 0.0f};
     app.camera.up = (Vector3){0.0f, 1.0f, 0.0f};
-    app.camera.fovy = 45.0f;
+    app.camera.fovy = SOLAR_APP_DEFAULT_FOVY;
     app.camera.projection = CAMERA_PERSPECTIVE;
-    app.orbit_camera = orbit_camera_default_state();
     /* Open on the inner planets out to Mars, with room around them (A120). */
-    orbit_camera_frame_sphere(&app.orbit_camera, meters_to_render_units(1.9 * SOLAR_AU_METERS), app.camera.fovy,
-        (float)GetScreenWidth() / (float)GetScreenHeight());
-    app.shown_camera = app.orbit_camera;
+    orbit_camera_frame_sphere(&app.view.orbit_camera, meters_to_render_units(1.9 * SOLAR_AU_METERS), app.camera.fovy,
+        viewport_aspect());
+    app.view.shown_camera = app.view.orbit_camera;
     app.session = simulation_session_create();
-    app.auto_rotate = true;
     app.pixel_scale = 1.0f;
-    app.hovered = -1;
-    app.morph_seconds = SOLAR_FLIGHT_SECONDS; /* no morph at start */
 #if defined(PLATFORM_WEB)
     render_resolution_governor_init(&app.governor, 2.0f);
-#endif
-#if defined(PLATFORM_WEB)
     /* prefers-reduced-motion (DESIGN.md): no auto-rotation, and framing cuts
      * instead of flying. The page unticks its Rotate box to match. */
-    app.reduced_motion = solar_web_prefers_reduced_motion() != 0;
-    if (app.reduced_motion) app.auto_rotate = false;
+    app.view.reduced_motion = solar_web_prefers_reduced_motion() != 0;
+    if (app.view.reduced_motion) app.view.auto_rotate = false;
 #endif
     app.grid = true;
     app.labels = true;
     app.orbits = true;
     app.belt = true;
     app.constellations = false; /* off by default: the sky stays quiet until asked */
-    /* Moon trails relative to their planet trace the same ellipse as the
-     * orbit guides; absolute (heliocentric) spirals stay one key away (T). */
-    app.trail_frame = RENDER_TRAILS_PARENT;
-    app.render_mode = RENDER_SCALE_ILLUSTRATIVE;
 
 #if !defined(PLATFORM_WEB)
-    if (argc == 3 && strcmp(argv[1], "--lesson") == 0) {
-        LessonPreset lesson = LESSON_COUNT;
-        for (int i = 0; i < LESSON_COUNT; ++i) if (!strcmp(argv[2], lesson_name((LessonPreset)i))) lesson = (LessonPreset)i;
-        if (!start_app_lesson(&app, lesson, 1, PHYSICS_VERLET, lesson_default_step(lesson))) {
+    if (cli_has_lesson) {
+        if (!start_app_lesson(&app, cli_lesson, 1.0, PHYSICS_VERLET, lesson_default_step(cli_lesson),
+                cli_lesson == LESSON_COLLISION ? COLLISION_BOUNCE : COLLISION_NONE)) {
             fprintf(stderr, "Unknown lesson: %s\n", argv[2]);
-            simulation_session_destroy(&app.session); CloseWindow(); return 1;
+            simulation_session_destroy(&app.session);
+            renderer_resources_unload(&app.render);
+            CloseWindow();
+            return 1;
         }
-    }
-    if (argc == 3 && strcmp(argv[1], "--experiment") == 0) {
-        /* Same bounded reader as solar-lab: rejects oversized input and
-         * embedded NUL bytes that would silently cut the experiment short. */
-        char input[SOLAR_EXPERIMENT_TEXT_BYTES];
-        if (!solar_read_text_file(argv[2], input, sizeof(input)) || !simulation_session_start_experiment(&app.session, input)) {
-            fprintf(stderr,"Invalid or unreadable catalog experiment: %s\n",argv[2]);
-            simulation_session_destroy(&app.session); CloseWindow(); return 1;
+    } else if (cli_has_experiment) {
+        if (!simulation_session_start_experiment(&app.session, cli_experiment_text)) {
+            fprintf(stderr, "Invalid or unreadable catalog experiment: %s\n", argv[2]);
+            simulation_session_destroy(&app.session);
+            renderer_resources_unload(&app.render);
+            CloseWindow();
+            return 1;
         }
+        reset_view_after_scene_switch(&app, LESSON_CATALOG);
         frame_selected_body(&app, true);
+        app.view.flight.active = false;
     }
-#else
-    (void)argc; (void)argv;
 #endif
 
 #if defined(PLATFORM_WEB)

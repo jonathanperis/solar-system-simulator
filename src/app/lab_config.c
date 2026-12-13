@@ -1,5 +1,6 @@
 #include "lab_config.h"
 #include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,19 +8,22 @@
 
 bool lab_ticks_for(double seconds, double step, uint64_t *ticks)
 {
-    if (!isfinite(seconds) || !isfinite(step) || seconds <= 0 || step <= 0) return false;
+    if (!ticks || !isfinite(seconds) || !isfinite(step) || seconds <= 0 || step <= 0) return false;
     double value = seconds / step;
-    if (!isfinite(value) || value < 1 || fabs(value - round(value)) > 1e-8) return false;
-    /* Compare the rounded count, so a ratio a few ULPs above the cap that
-     * still means exactly SOLAR_LAB_MAX_TICKS steps is accepted. */
+    if (!isfinite(value)) return false;
+    /* Round first and scale the alignment tolerance with magnitude: near
+     * SOLAR_LAB_MAX_TICKS (1e9), one binary64 ULP is ~1.19e-7, larger than a
+     * fixed 1e-8 threshold even for exact decimal ratios like 7e7 / 0.07. */
     double whole = round(value);
-    if (whole > (double)SOLAR_LAB_MAX_TICKS) return false;
+    double tolerance = fmax(1e-8, 8.0 * DBL_EPSILON * whole);
+    if (whole < 1.0 || whole > (double)SOLAR_LAB_MAX_TICKS || fabs(value - whole) > tolerance) return false;
     *ticks = (uint64_t)whole;
     return true;
 }
 
 bool lab_configuration_valid(const LabConfiguration *config)
 {
+    if (!config) return false;
     uint64_t samples;
     if (!lab_ticks_for(config->duration_seconds, config->sample_seconds, &samples)) return false;
     for (size_t side = 0; side < 2; ++side) {
@@ -58,7 +62,7 @@ static bool parse_decimal(LabToken token, double *value)
 
 bool lab_configuration_parse(const char *text, LabConfiguration *config)
 {
-    if (!text || strlen(text) >= SOLAR_LAB_CONFIG_BYTES) return false;
+    if (!text || !config || strlen(text) >= SOLAR_LAB_CONFIG_BYTES) return false;
     static const char header[] = "SOLAR_LAB_V1 ";
     const size_t header_length = sizeof(header) - 1;
     if (strncmp(text, header, header_length) != 0) return false;
@@ -123,7 +127,7 @@ bool lab_configuration_parse(const char *text, LabConfiguration *config)
 
 bool lab_configuration_format(const LabConfiguration *config, char *out, size_t size)
 {
-    if (!lab_configuration_valid(config)) return false;
+    if (!out || size == 0 || !lab_configuration_valid(config)) return false;
     int count = snprintf(out, size, "SOLAR_LAB_V1 %s %.17g %s %.17g %s %s %.17g %s %.17g %.17g\n",
         lesson_name(config->lesson), config->velocity_factor,
         physics_integrator_name(config->integrator[0]), config->step_seconds[0], collision_mode_name(config->collision[0]),

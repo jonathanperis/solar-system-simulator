@@ -166,6 +166,39 @@ static void test_long_curved_history_keeps_temporal_coverage_and_live_endpoint(v
     body_trails_destroy(&trails);
 }
 
+static void test_moving_star_compaction_interval_oob_and_destroy(void)
+{
+    SolarSystem system = solar_system_create_sun_mercury();
+    system.bodies[0].fixed = false; /* moving star, as in barycentric-core */
+    BodyTrails trails = body_trails_create();
+
+    assert(trails.sample_interval_seconds == SOLAR_TRAIL_INITIAL_INTERVAL_SECONDS);
+    for (size_t i = 0; i < SOLAR_TRAIL_MAX_POINTS; ++i) {
+        system.elapsed_seconds = (double)i * SOLAR_TRAIL_INITIAL_INTERVAL_SECONDS;
+        system.bodies[0].position_m = (Vec3d){(double)i * 10.0, 0.0, 0.0};
+        system.bodies[1].position_m = (Vec3d){(double)i * 100.0, 0.0, 0.0};
+        body_trails_record_system(&trails, &system);
+    }
+    /* A moving star records synchronized points alongside planets, and hitting
+     * SOLAR_TRAIL_MAX_POINTS compacts and doubles sample_interval_seconds. */
+    assert(body_trails_point_count(&trails, 0) == body_trails_point_count(&trails, 1));
+    assert(body_trails_point_count(&trails, 0) == (SOLAR_TRAIL_MAX_POINTS + 1) / 2);
+    assert(trails.sample_interval_seconds == 2.0 * SOLAR_TRAIL_INITIAL_INTERVAL_SECONDS);
+    assert_vec3d_equal(body_trails_point_at(&trails, 0, 0), (Vec3d){0.0, 0.0, 0.0});
+
+    /* Out-of-bounds body and point indices return 0 / zero vector safely. */
+    assert(body_trails_point_count(&trails, SOLAR_SYSTEM_BODY_CAPACITY) == 0);
+    assert(body_trails_point_count(&trails, SOLAR_SYSTEM_BODY_CAPACITY + 99) == 0);
+    assert_vec3d_equal(body_trails_point_at(&trails, SOLAR_SYSTEM_BODY_CAPACITY, 0), vec3d_zero());
+    assert_vec3d_equal(body_trails_point_at(&trails, 0, SOLAR_TRAIL_MAX_POINTS + 5), vec3d_zero());
+
+    /* Destroy is idempotent and resets interval to initial cadence. */
+    body_trails_destroy(&trails);
+    body_trails_destroy(&trails);
+    assert(body_trails_point_count(&trails, 0) == 0);
+    assert(trails.sample_interval_seconds == SOLAR_TRAIL_INITIAL_INTERVAL_SECONDS);
+}
+
 int main(void)
 {
     test_trails_start_empty_for_all_body_slots();
@@ -174,6 +207,7 @@ int main(void)
     test_trails_keep_every_recorded_point_beyond_initial_capacity();
     test_trails_keep_full_run_endpoints_with_bounded_storage();
     test_long_curved_history_keeps_temporal_coverage_and_live_endpoint();
+    test_moving_star_compaction_interval_oob_and_destroy();
     puts("test_body_trails passed");
     return 0;
 }

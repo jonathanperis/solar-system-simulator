@@ -125,22 +125,33 @@ static void test_frame_fits_bounding_sphere_at_solar_and_moon_scales(void)
 
 static void test_auto_rotation_yaw_stays_bounded_and_keeps_moving(void)
 {
-    /* Eight days of 60 fps auto-rotation. An unbounded float yaw reaches
-     * ~1.7e5 radians, where one frame's 0.004-radian step is below half a
-     * float ULP: rotation first stutters, then freezes. */
+    /* Verify repeated advancement stays wrapped in [0, 2*pi) and keeps moving
+     * cleanly across wrap boundaries without spending millions of iterations. */
     OrbitCameraState state = orbit_camera_default_state();
     const float dt = 1.0f / 60.0f;
     const float two_pi = 2.0f * acosf(-1.0f);
-    for (long frame = 0; frame < 8L * 86400L * 60L; ++frame) orbit_camera_advance(&state, dt);
+    for (int frame = 0; frame < 10000; ++frame) orbit_camera_advance(&state, dt);
     assert(state.yaw_radians >= 0.0f && state.yaw_radians < two_pi);
     float before = state.yaw_radians;
     orbit_camera_advance(&state, dt);
     float step = state.yaw_radians - before;
     if (step < 0.0f) step += two_pi; /* The step may cross the wrap point. */
     assert_close_float(step, state.auto_orbit_speed_radians_per_second * dt, 1e-5f);
+    /* Explicit wrap boundaries: near 2*pi, tiny negative remainder, huge dt, NaN. */
+    state.yaw_radians = two_pi - 1e-6f;
+    orbit_camera_advance(&state, dt);
+    assert(state.yaw_radians >= 0.0f && state.yaw_radians < two_pi);
+    state.yaw_radians = 0.0f;
+    orbit_camera_advance(&state, -1e-9f);
+    assert(state.yaw_radians >= 0.0f && state.yaw_radians < two_pi);
+    orbit_camera_advance(&state, 8.0f * 86400.0f);
+    assert(state.yaw_radians >= 0.0f && state.yaw_radians < two_pi);
     /* Reverse motion wraps into the same interval. */
     orbit_camera_advance(&state, -100.0f);
     assert(state.yaw_radians >= 0.0f && state.yaw_radians < two_pi);
+    float saved_yaw = state.yaw_radians;
+    orbit_camera_advance(&state, NAN);
+    assert(state.yaw_radians == saved_yaw);
 }
 
 static void test_sunlit_yaw_places_camera_on_the_day_side(void)
@@ -239,13 +250,20 @@ static void test_flight_eases_between_framings(void)
     assert(p0 > 0 && p0 < 0.1f && p1 > 0.4f && p1 < 0.6f && flight.active);
     assert(orbit_camera_flight_advance(&flight, 10.0f) == 1.0f && !flight.active);
     /* A flight that tracks its origin (a scale change, where the target body
-     * itself glides) looks straight at the destination origin at every step,
-     * so the eased body is not eased a second time (review fix). */
+     * itself glides) looks straight at the destination origin at every step and
+     * suppresses the mid-flight hop pullback (only log-easing distance). */
     orbit_camera_flight_begin(&flight, origin_a, &from, 1.5f);
     flight.track_origin = true;
     orbit_camera_flight_blend(&flight, 0.3f, origin_b, &to, origin, &view);
     assert(origin[0] == 300 && origin[1] == 0 && origin[2] == 0);
     assert(view.distance != to.distance); /* distance and angles still ease */
+    {
+        OrbitCameraState same = from;
+        OrbitCameraState tracked;
+        double here[3];
+        orbit_camera_flight_blend(&flight, 0.5f, origin_b, &same, here, &tracked);
+        assert_close_float(tracked.distance, from.distance, 1e-3f);
+    }
     /* A zero-length flight (reduced motion) lands at once. */
     orbit_camera_flight_begin(&flight, origin_a, &from, 0.0f);
     assert(orbit_camera_flight_advance(&flight, 0.016f) == 1.0f && !flight.active);
@@ -338,8 +356,55 @@ static void test_sky_aim_turns_about_north_and_stops_short_of_the_poles(void)
     assert(orbit_camera_sky_drag_radians(10.0f, 40.0f, 0.0f) == 0.0f);
 }
 
+static void test_invalid_viewport_and_non_finite_inputs_do_not_poison_camera(void)
+{
+    OrbitCameraState state = orbit_camera_default_state();
+    OrbitCameraState saved = state;
+
+    /* Zero/negative/non-finite radius, aspect, or FOV leave framing intact. */
+    orbit_camera_frame_sphere(&state, 0.0f, 45.0f, 1.5f);
+    orbit_camera_frame_sphere(&state, -5.0f, 45.0f, 1.5f);
+    orbit_camera_frame_sphere(&state, NAN, 45.0f, 1.5f);
+    orbit_camera_frame_sphere(&state, 10.0f, 45.0f, 0.0f);
+    orbit_camera_frame_sphere(&state, 10.0f, 45.0f, -1.0f);
+    orbit_camera_frame_sphere(&state, 10.0f, 45.0f, NAN);
+    orbit_camera_frame_sphere(&state, 10.0f, 45.0f, INFINITY);
+    orbit_camera_frame_sphere(&state, 10.0f, 0.0f, 1.5f);
+    orbit_camera_frame_sphere(&state, 10.0f, 180.0f, 1.5f);
+    orbit_camera_frame_sphere(&state, 10.0f, NAN, 1.5f);
+    assert(state.distance == saved.distance && state.min_distance == saved.min_distance
+        && state.max_distance == saved.max_distance && state.zoom_speed == saved.zoom_speed);
+
+    /* Non-finite zoom, drag, and pinch inputs do not introduce NaN. */
+    orbit_camera_apply_zoom(&state, NAN);
+    orbit_camera_apply_zoom(&state, INFINITY);
+    orbit_camera_drag(&state, NAN, 0.0f, 800.0f);
+    orbit_camera_drag(&state, 0.0f, NAN, 800.0f);
+    orbit_camera_drag(&state, 10.0f, 10.0f, NAN);
+    orbit_camera_drag(&state, 10.0f, 10.0f, 0.0f);
+    orbit_camera_pinch(&state, NAN);
+    orbit_camera_pinch(&state, INFINITY);
+    assert(isfinite(state.distance) && isfinite(state.yaw_radians) && isfinite(state.pitch_radians));
+    assert(state.distance == saved.distance && state.yaw_radians == saved.yaw_radians && state.pitch_radians == saved.pitch_radians);
+
+    /* Non-finite sky inputs stay finite. */
+    const double east[3] = {2.0, 0.0, 0.0};
+    double out[3] = {0};
+    orbit_camera_sky_aim(east, NAN, 0.0f, out);
+    assert(out[0] == 2.0 && out[1] == 0.0 && out[2] == 0.0);
+    orbit_camera_sky_aim(east, 0.0f, INFINITY, out);
+    assert(out[0] == 2.0 && out[1] == 0.0 && out[2] == 0.0);
+    assert(orbit_camera_sky_clamp_pitch(east, NAN) == 0.0f);
+    assert(orbit_camera_sky_clamp_pitch(east, INFINITY) == 0.0f);
+    assert(orbit_camera_sky_drag_radians(NAN, 40.0f, 800.0f) == 0.0f);
+    assert(orbit_camera_sky_zoom(NAN, 0.5f) == ORBIT_CAMERA_SKY_FOV_DEFAULT);
+    assert(orbit_camera_sky_vertical_fov(40.0f, NAN) == 40.0f);
+    assert(orbit_camera_sky_vertical_fov(40.0f, 0.0f) == 40.0f);
+}
+
 int main(void)
 {
+    test_invalid_viewport_and_non_finite_inputs_do_not_poison_camera();
     test_sky_aim_turns_about_north_and_stops_short_of_the_poles();
     test_sky_zoom_narrows_and_widens_within_bounds();
     test_sunlit_yaw_places_camera_on_the_day_side();

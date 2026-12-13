@@ -14,6 +14,15 @@ static float clamp_float(float value, float min_value, float max_value)
     return value;
 }
 
+static float wrap_turn(float angle)
+{
+    const float full_turn = 2.0f * acosf(-1.0f);
+    float wrapped = fmodf(angle, full_turn);
+    if (wrapped < 0.0f) wrapped += full_turn; /* fmodf keeps the dividend's sign. */
+    /* A tiny negative remainder plus 2*pi can round up to exactly 2*pi. */
+    return wrapped < full_turn ? wrapped : 0.0f;
+}
+
 OrbitCameraState orbit_camera_default_state(void)
 {
     const float initial_height = 8.0f;
@@ -43,6 +52,7 @@ OrbitCameraVec3 orbit_camera_position(OrbitCameraVec3 target, const OrbitCameraS
 
 void orbit_camera_apply_zoom(OrbitCameraState *state, float wheel_move)
 {
+    if (!isfinite(wheel_move)) return;
     state->distance = clamp_float(
         state->distance - wheel_move * state->zoom_speed,
         state->min_distance,
@@ -55,10 +65,8 @@ float orbit_camera_sunlit_yaw(double to_sun_x, double to_sun_z, float offset_rad
     /* The camera's horizontal offset is (sin yaw, cos yaw), so the yaw that
      * looks from the Sun's side is atan2(x, z). atan2(0, 0) is 0, which keeps
      * a valid yaw when the Sun is straight above or below. */
-    const float full_turn = 2.0f * acosf(-1.0f);
-    float yaw = fmodf((float)atan2(to_sun_x, to_sun_z) + offset_radians, full_turn);
-    if (yaw < 0.0f) yaw += full_turn;
-    return yaw < full_turn ? yaw : 0.0f;
+    if (!isfinite(to_sun_x) || !isfinite(to_sun_z) || !isfinite(offset_radians)) return 0.0f;
+    return wrap_turn((float)atan2(to_sun_x, to_sun_z) + offset_radians);
 }
 
 void orbit_camera_advance(OrbitCameraState *state, float dt_seconds)
@@ -67,36 +75,31 @@ void orbit_camera_advance(OrbitCameraState *state, float dt_seconds)
      * angle loses the small per-frame increment: after a few days at 60 fps the
      * rotation stutters and then stops. Only the angle modulo a full turn
      * matters to sinf/cosf, so wrapping changes nothing visible. */
-    const float full_turn = 2.0f * acosf(-1.0f);
-    float yaw = fmodf(state->yaw_radians + state->auto_orbit_speed_radians_per_second * dt_seconds, full_turn);
-    if (yaw < 0.0f) yaw += full_turn; /* fmodf keeps the dividend's sign. */
-    /* A tiny negative remainder plus 2*pi can round up to exactly 2*pi. */
-    state->yaw_radians = yaw < full_turn ? yaw : 0.0f;
+    if (!isfinite(dt_seconds)) return;
+    state->yaw_radians = wrap_turn(state->yaw_radians + state->auto_orbit_speed_radians_per_second * dt_seconds);
 }
 
 void orbit_camera_frame_sphere(OrbitCameraState *state, float radius, float vertical_fov_degrees, float aspect)
 {
+    if (!isfinite(radius) || !(radius > 0.0f) || !isfinite(aspect) || !(aspect > 0.0f)
+        || !isfinite(vertical_fov_degrees) || !(vertical_fov_degrees > 0.0f && vertical_fov_degrees < 180.0f)) {
+        return;
+    }
     /* The sphere's angular radius must fit the narrower field of view. Using
      * sin rather than tan accounts for the nearest surface, with 15% padding. */
     float vertical_half_angle = vertical_fov_degrees * acosf(-1.0f) / 360.0f;
     float horizontal_half_angle = atanf(tanf(vertical_half_angle) * aspect);
-    state->distance = 1.15f * radius / sinf(fminf(vertical_half_angle, horizontal_half_angle));
+    float half_angle = fminf(vertical_half_angle, horizontal_half_angle);
+    if (!(half_angle > 0.0f)) return;
+    state->distance = 1.15f * radius / sinf(half_angle);
     state->min_distance = 1.05f * radius;
     state->max_distance = fmaxf(80.0f, state->distance * 4.0f);
     state->zoom_speed = state->distance * 0.1f;
 }
 
-static float wrap_turn(float angle)
-{
-    const float full_turn = 2.0f * acosf(-1.0f);
-    float wrapped = fmodf(angle, full_turn);
-    if (wrapped < 0.0f) wrapped += full_turn;
-    return wrapped < full_turn ? wrapped : 0.0f;
-}
-
 void orbit_camera_drag(OrbitCameraState *state, float dx_pixels, float dy_pixels, float viewport_height)
 {
-    if (!(viewport_height > 0.0f)) return;
+    if (!isfinite(dx_pixels) || !isfinite(dy_pixels) || !isfinite(viewport_height) || !(viewport_height > 0.0f)) return;
     const float radians_per_pixel = acosf(-1.0f) / viewport_height;
     state->yaw_radians = wrap_turn(state->yaw_radians - dx_pixels * radians_per_pixel);
     state->pitch_radians = clamp_float(state->pitch_radians + dy_pixels * radians_per_pixel,
@@ -119,7 +122,7 @@ void orbit_camera_flight_begin(OrbitCameraFlight *flight, const double origin[3]
 float orbit_camera_flight_advance(OrbitCameraFlight *flight, float dt_seconds)
 {
     if (!flight->active) return 1.0f;
-    flight->elapsed_seconds += dt_seconds > 0.0f ? dt_seconds : 0.0f;
+    if (isfinite(dt_seconds) && dt_seconds > 0.0f) flight->elapsed_seconds += dt_seconds;
     float t = flight->duration_seconds > 0.0f ? flight->elapsed_seconds / flight->duration_seconds : 1.0f;
     if (t >= 1.0f) {
         flight->active = false;
@@ -149,13 +152,16 @@ void orbit_camera_flight_blend(const OrbitCameraFlight *flight, float progress, 
     out->yaw_radians = e >= 1.0f ? to->yaw_radians : wrap_turn(flight->from.yaw_radians + turn * e);
     out->pitch_radians = flight->from.pitch_radians + (to->pitch_radians - flight->from.pitch_radians) * e;
     double d0 = flight->from.distance > 1e-30f ? flight->from.distance : 1e-30, d1 = to->distance > 1e-30f ? to->distance : 1e-30;
-    double hop = 0.6 * log(1.0 + sqrt(travel) / (d0 > d1 ? d0 : d1));
+    /* Scale morphs track the gliding body directly: skip the mid-flight hop
+     * pullback that would otherwise push a moon out and back during V. */
+    double hop = flight->track_origin ? 0.0 : 0.6 * log(1.0 + sqrt(travel) / (d0 > d1 ? d0 : d1));
     double log_distance = log(d0) + (log(d1) - log(d0)) * e + hop * sin(3.14159265358979323846 * (double)e);
     out->distance = e >= 1.0f ? to->distance : (float)exp(log_distance);
 }
 
 float orbit_camera_sky_zoom(float fov_degrees, float factor)
 {
+    if (!isfinite(fov_degrees)) return ORBIT_CAMERA_SKY_FOV_DEFAULT;
     if (!(factor > 0.0f) || !isfinite(factor)) return fov_degrees;
     float fov = fov_degrees * factor;
     return fov < ORBIT_CAMERA_SKY_FOV_MIN ? ORBIT_CAMERA_SKY_FOV_MIN : fov > ORBIT_CAMERA_SKY_FOV_MAX ? ORBIT_CAMERA_SKY_FOV_MAX : fov;
@@ -173,7 +179,10 @@ void orbit_camera_sky_aim(const double target[3], float yaw, float pitch, double
 {
     const double pi = 3.14159265358979323846, limit = pi / 2 - pi / 180;
     double length = sqrt(target[0] * target[0] + target[1] * target[1] + target[2] * target[2]);
-    if (!(length > 0)) { out[0] = target[0]; out[1] = target[1]; out[2] = target[2]; return; }
+    if (!isfinite(length) || !(length > 0.0) || !isfinite(yaw) || !isfinite(pitch)) {
+        out[0] = target[0]; out[1] = target[1]; out[2] = target[2];
+        return;
+    }
     /* Azimuth in the ecliptic plane and elevation above it. */
     double azimuth = atan2(target[2], target[0]) - yaw;
     double elevation = asin(fmax(-1.0, fmin(1.0, target[1] / length))) + pitch;
@@ -185,15 +194,16 @@ void orbit_camera_sky_aim(const double target[3], float yaw, float pitch, double
 
 float orbit_camera_sky_drag_radians(float pixels, float fov_degrees, float viewport_height)
 {
-    if (!(viewport_height > 0.0f)) return 0.0f;
+    if (!isfinite(pixels) || !isfinite(fov_degrees) || !isfinite(viewport_height) || !(viewport_height > 0.0f)) return 0.0f;
     return pixels / viewport_height * fov_degrees * 3.14159265358979323846f / 180.0f;
 }
 
 float orbit_camera_sky_clamp_pitch(const double target[3], float pitch)
 {
+    if (!isfinite(pitch)) return 0.0f;
     const double pi = 3.14159265358979323846, limit = pi / 2 - pi / 180;
     double length = sqrt(target[0] * target[0] + target[1] * target[1] + target[2] * target[2]);
-    if (!(length > 0)) return pitch;
+    if (!isfinite(length) || !(length > 0.0)) return pitch;
     double elevation = asin(fmax(-1.0, fmin(1.0, target[1] / length)));
     double low = -limit - elevation, high = limit - elevation;
     return pitch < low ? (float)low : pitch > high ? (float)high : pitch;
@@ -202,6 +212,8 @@ float orbit_camera_sky_clamp_pitch(const double target[3], float pitch)
 double orbit_camera_sky_near(const double (*offsets)[3], const double *radii, size_t count,
     const double forward[3], float fov_degrees, float aspect, double floor)
 {
+    if (!isfinite(fov_degrees) || !(fov_degrees > 0.0f && fov_degrees < 180.0f)
+        || !isfinite(aspect) || !(aspect > 0.0f)) return floor;
     const double pi = 3.14159265358979323846;
     /* Half the field's diagonal plus a margin, as the angle a body's centre
      * may sit off the axis and still be on screen. */
@@ -209,7 +221,7 @@ double orbit_camera_sky_near(const double (*offsets)[3], const double *radii, si
     double cone = atan(sqrt(tan(half_v) * tan(half_v) + tan(half_h) * tan(half_h))) * 1.1;
     double fl = sqrt(forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]);
     double nearest = INFINITY;
-    for (size_t i = 0; i < count && fl > 0; ++i) {
+    for (size_t i = 0; i < count && isfinite(fl) && fl > 0; ++i) {
         const double *o = offsets[i];
         double d = sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
         if (!(d > radii[i])) continue;
@@ -224,7 +236,7 @@ double orbit_camera_sky_near(const double (*offsets)[3], const double *radii, si
 
 float orbit_camera_sky_vertical_fov(float field_degrees, float aspect)
 {
-    if (!(aspect > 0.0f) || aspect >= 1.0f) return field_degrees;
+    if (!isfinite(aspect) || !(aspect > 0.0f) || aspect >= 1.0f) return field_degrees;
     const double pi = 3.14159265358979323846;
     return (float)(2.0 * atan(tan(field_degrees * pi / 360.0) / aspect) * 180.0 / pi);
 }

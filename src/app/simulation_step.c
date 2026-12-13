@@ -1,9 +1,11 @@
 #include "simulation_step.h"
 #include "../sim/physics.h"
+#include <math.h>
 
 double simulation_clock_step_seconds(const SimulationClock *clock)
 {
-    return clock->step_seconds > 0 ? clock->step_seconds : SOLAR_APP_MAX_PHYSICS_STEP_SECONDS;
+    return isfinite(clock->step_seconds) && clock->step_seconds > 0.0
+        ? clock->step_seconds : SOLAR_APP_MAX_PHYSICS_STEP_SECONDS;
 }
 
 bool simulation_frame_is_stall(double real_seconds)
@@ -56,7 +58,7 @@ void solar_app_step_system_with_trails(
     size_t max_steps
 )
 {
-    if (dt_seconds < 0.0) {
+    if (!isfinite(dt_seconds) || dt_seconds < 0.0) {
         return;
     }
 

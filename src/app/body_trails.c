@@ -59,7 +59,6 @@ void body_trails_destroy(BodyTrails *trails)
 {
     for (size_t i = 0; i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
         free(trails->trails[i].points);
-        trails->trails[i] = (BodyTrail){0};
     }
     *trails = body_trails_create();
 }

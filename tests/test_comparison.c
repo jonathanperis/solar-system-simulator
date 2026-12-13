@@ -206,6 +206,76 @@ static void test_yoshida4_and_new_lessons_in_comparison(void)
     }
 }
 
+static void test_ulp_ticks_reference_withholding_csv_failure_and_bounds(void)
+{
+    /* Exact decimal ratios near SOLAR_LAB_MAX_TICKS whose IEEE-754 quotient
+     * differs from the exact integer by ~1 ULP (~1.19e-7 > 1e-8). */
+    uint64_t ticks = 0;
+    assert(lab_ticks_for(70000000.0, 0.07, &ticks) && ticks == 1000000000ULL);
+    assert(lab_ticks_for(700000000.0, 0.7, &ticks) && ticks == 1000000000ULL);
+    assert(lab_ticks_for(150000000.9, 0.3, &ticks) && ticks == 500000003ULL);
+    assert(lab_ticks_for(nextafter(1.0, 0.0), 1.0, &ticks) && ticks == 1ULL);
+    assert(!lab_ticks_for(10.0, 1.0, NULL));
+
+    /* Parser bounds: NULL pointers and oversized >= SOLAR_LAB_CONFIG_BYTES. */
+    LabConfiguration config;
+    assert(!lab_configuration_parse(NULL, &config));
+    assert(!lab_configuration_parse("SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 86400", NULL));
+    char oversized[SOLAR_LAB_CONFIG_BYTES + 16];
+    memset(oversized, 'a', sizeof(oversized) - 1);
+    oversized[sizeof(oversized) - 1] = '\0';
+    assert(!lab_configuration_parse(oversized, &config));
+
+    /* Reference-less lessons and 1PN GR-precession withhold reference errors
+     * and report maximum_phase_error as NAN (never 0.0). */
+    const char *no_ref[] = {
+        "SOLAR_LAB_V1 collision 1 verlet 0.1 bounce verlet 0.1 merge 1 5",
+        "SOLAR_LAB_V1 lagrange 1 verlet 300 none yoshida4 300 none 3600 7200",
+        "SOLAR_LAB_V1 transfer 1 verlet 300 none yoshida4 300 none 3600 7200",
+        "SOLAR_LAB_V1 gr-precession 1 verlet 300 none yoshida4 300 none 3600 7200",
+    };
+    ComparisonRun run = {0};
+    for (size_t i = 0; i < sizeof(no_ref) / sizeof(no_ref[0]); ++i) {
+        assert(lab_configuration_parse(no_ref[i], &config));
+        assert(comparison_start(&run, &config));
+        while (!run.complete && !run.failed) comparison_advance(&run, 2048);
+        assert(!run.failed);
+        assert(isnan(run.maximum_phase_error[0]) && isnan(run.maximum_phase_error[1]));
+        assert(isnan(run.latest.run[0][LAB_PHASE_ERROR_DEG]) && isnan(run.latest.run[1][LAB_PHASE_ERROR_DEG]));
+        assert(isnan(run.latest.run[0][LAB_REFERENCE_ERROR_M]) && isnan(run.latest.run[1][LAB_REFERENCE_ERROR_M]));
+        if (i == 3) {
+            /* comparison_csv_begin + comparison_csv_sample emit clean empty cells for NAN. */
+            FILE *stream = tmpfile();
+            assert(stream);
+            assert(comparison_csv_begin(stream, &run, true));
+            for (size_t p = 0; p < comparison_point_count(&run); ++p)
+                assert(comparison_csv_sample(stream, comparison_point_at(&run, p)));
+            assert(fflush(stream) == 0 && fseek(stream, 0, SEEK_SET) == 0);
+            char buf[8192];
+            size_t n = fread(buf, 1, sizeof(buf) - 1, stream);
+            buf[n] = '\0';
+            fclose(stream);
+            assert(strstr(buf, "# solar-comparison-v1\n") != NULL);
+            const char *header = strstr(buf, "time_s,position_difference_m");
+            assert(header != NULL);
+            const char *rows = strchr(header, '\n');
+            assert(rows != NULL && rows[1] != '\0');
+            assert(strstr(rows, "nan") == NULL && strstr(rows, "NaN") == NULL);
+            assert(strstr(rows, "inf") == NULL && strstr(rows, "Inf") == NULL);
+        }
+        comparison_destroy(&run);
+    }
+
+    /* Non-finite integration state sets run.failed = true and stops advancing. */
+    assert(lab_configuration_parse("SOLAR_LAB_V1 circular 1 verlet 300 none verlet 300 none 3600 7200", &config));
+    assert(comparison_start(&run, &config));
+    run.runs[0].system.bodies[1].position_m.x = NAN;
+    comparison_advance(&run, 2048);
+    assert(run.failed && !run.complete);
+    assert(comparison_advance(&run, 2048) == 0);
+    comparison_destroy(&run);
+}
+
 int main(void)
 {
     test_strict_descriptor_parsing_and_empty_point_guard();
@@ -216,6 +286,7 @@ int main(void)
     test_configuration_round_trip_and_matched_bounded_runs();
     test_trace_is_bounded_and_missing_merged_subject_is_explicit();
     test_yoshida4_and_new_lessons_in_comparison();
+    test_ulp_ticks_reference_withholding_csv_failure_and_bounds();
     puts("test_comparison passed");
     return 0;
 }

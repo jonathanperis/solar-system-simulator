@@ -10,6 +10,33 @@
 static ComparisonRun lab;
 static char normalized[SOLAR_LAB_CONFIG_BYTES];
 static char *csv;
+static uint64_t lab_generation;
+
+typedef struct LabForceCache {
+    bool valid;
+    uint64_t generation;
+    uint64_t sample_index;
+    size_t count;
+    ForceContribution rows[SOLAR_SYSTEM_BODY_CAPACITY];
+} LabForceCache;
+
+static LabForceCache force_cache[2];
+
+EMSCRIPTEN_KEEPALIVE const char *lab_revision(void);
+EMSCRIPTEN_KEEPALIVE const char *lab_field_name(int field);
+EMSCRIPTEN_KEEPALIVE int lab_field_count(void);
+EMSCRIPTEN_KEEPALIVE const char *lab_normalize(const char *text);
+EMSCRIPTEN_KEEPALIVE int lab_start(const char *text);
+EMSCRIPTEN_KEEPALIVE int lab_advance(int budget, int one_checkpoint);
+EMSCRIPTEN_KEEPALIVE double lab_status(int field);
+EMSCRIPTEN_KEEPALIVE double lab_minimum_velocity_factor(const char *scene);
+EMSCRIPTEN_KEEPALIVE int lab_point_count(void);
+EMSCRIPTEN_KEEPALIVE double lab_point(int index, int side, int field);
+EMSCRIPTEN_KEEPALIVE const char *lab_subject(void);
+EMSCRIPTEN_KEEPALIVE int lab_force_count(int side);
+EMSCRIPTEN_KEEPALIVE const char *lab_force_name(int side, int index);
+EMSCRIPTEN_KEEPALIVE double lab_force(int side, int index, int field);
+EMSCRIPTEN_KEEPALIVE const char *lab_export_csv(void);
 
 EMSCRIPTEN_KEEPALIVE const char *lab_revision(void) { return solar_build_revision(); }
 EMSCRIPTEN_KEEPALIVE const char *lab_field_name(int field) { return comparison_field_name((LabField)field); }
@@ -23,8 +50,14 @@ EMSCRIPTEN_KEEPALIVE const char *lab_normalize(const char *text)
 
 EMSCRIPTEN_KEEPALIVE int lab_start(const char *text)
 {
+    /* Release any multi-MB CSV retained from a previous export before starting. */
+    free(csv);
+    csv = NULL;
+    force_cache[0].valid = force_cache[1].valid = false;
     LabConfiguration config;
-    return lab_configuration_parse(text, &config) && comparison_start(&lab, &config);
+    if (!lab_configuration_parse(text, &config) || !comparison_start(&lab, &config)) return 0;
+    ++lab_generation;
+    return 1;
 }
 
 /* Returns 2 when complete, 1 while work remains, -1 after non-finite state,
@@ -62,6 +95,7 @@ EMSCRIPTEN_KEEPALIVE double lab_status(int field)
 /* Per-lesson lower initial-speed bound from C, so the form can explain rejection. */
 EMSCRIPTEN_KEEPALIVE double lab_minimum_velocity_factor(const char *scene)
 {
+    if (!scene) return NAN;
     for (int i = 0; i < LESSON_COUNT; ++i)
         if (!strcmp(scene, lesson_name((LessonPreset)i))) return lesson_minimum_velocity_factor((LessonPreset)i);
     return NAN;
@@ -83,34 +117,47 @@ EMSCRIPTEN_KEEPALIVE const char *lab_subject(void)
     return lab.configured ? lab.runs[0].initial_system.bodies[lesson_subject_index(lab.config.lesson)].name : "";
 }
 
-static size_t forces_for(int side, ForceContribution *out)
+/* Cache each side's sorted force breakdown per (generation, sample_index) so
+ * querying count + name + 5 fields across 6 rows does 1 breakdown per side
+ * per checkpoint instead of up to 74 redundant breakdowns and sorts. */
+static const LabForceCache *cached_forces_for(int side)
 {
-    if (!lab.configured || side < 0 || side > 1) return 0;
-    const SolarSystem *system = &lab.observed[side];
-    for (size_t i = 0; i < system->body_count; ++i)
-        if (system->bodies[i].id == lab.subject_id) return physics_force_breakdown(system, i, out, SOLAR_SYSTEM_BODY_CAPACITY);
-    return 0;
+    if (!lab.configured || side < 0 || side > 1) return NULL;
+    LabForceCache *cache = &force_cache[side];
+    if (!cache->valid || cache->generation != lab_generation || cache->sample_index != lab.sample_index) {
+        cache->count = 0;
+        const SolarSystem *system = &lab.observed[side];
+        for (size_t i = 0; i < system->body_count; ++i) {
+            if (system->bodies[i].id == lab.subject_id) {
+                cache->count = physics_force_breakdown(system, i, cache->rows, SOLAR_SYSTEM_BODY_CAPACITY);
+                break;
+            }
+        }
+        cache->generation = lab_generation;
+        cache->sample_index = lab.sample_index;
+        cache->valid = true;
+    }
+    return cache;
 }
 
 EMSCRIPTEN_KEEPALIVE int lab_force_count(int side)
 {
-    ForceContribution forces[SOLAR_SYSTEM_BODY_CAPACITY];
-    return (int)forces_for(side, forces);
+    const LabForceCache *cache = cached_forces_for(side);
+    return cache ? (int)cache->count : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE const char *lab_force_name(int side, int index)
 {
-    ForceContribution forces[SOLAR_SYSTEM_BODY_CAPACITY];
-    size_t count = forces_for(side, forces);
-    return index >= 0 && (size_t)index < count ? lab.observed[side].bodies[forces[index].source_index].name : "";
+    const LabForceCache *cache = cached_forces_for(side);
+    return cache && index >= 0 && (size_t)index < cache->count
+        ? lab.observed[side].bodies[cache->rows[index].source_index].name : "";
 }
 
 EMSCRIPTEN_KEEPALIVE double lab_force(int side, int index, int field)
 {
-    ForceContribution forces[SOLAR_SYSTEM_BODY_CAPACITY];
-    size_t count = forces_for(side, forces);
-    if (index < 0 || (size_t)index >= count) return NAN;
-    ForceContribution f = forces[index];
+    const LabForceCache *cache = cached_forces_for(side);
+    if (!cache || index < 0 || (size_t)index >= cache->count) return NAN;
+    ForceContribution f = cache->rows[index];
     const double values[] = {f.magnitude_mps2, f.magnitude_fraction, f.acceleration_mps2.x, f.acceleration_mps2.y, f.acceleration_mps2.z};
     return field >= 0 && field < 5 ? values[field] : NAN;
 }

@@ -1,5 +1,6 @@
 """Exercise the public CLI and parse its physical, streaming CSV output."""
 import csv
+import errno
 import io
 import math
 import os
@@ -17,8 +18,8 @@ RUNNER = ROOT / os.environ.get("SOLAR_LAB_BINARY", "build/solar-lab")
 
 
 class HeadlessLab(unittest.TestCase):
-    def run_lab(self, *args):
-        return subprocess.run([str(RUNNER), *args], capture_output=True, text=True)
+    def run_lab(self, *args, timeout=60):
+        return subprocess.run([str(RUNNER), *args], capture_output=True, text=True, timeout=timeout)
 
     def test_replayable_samples_and_integrator_comparison(self):
         args = ["--scene", "circular", "--duration", "86400", "--dt", "300", "--sample", "43200"]
@@ -84,6 +85,53 @@ class HeadlessLab(unittest.TestCase):
             self.assertEqual(rows[-1]["name"], 'A, "quoted"')
             self.assertEqual(rows[-1]["mass_kg"], "")
             self.assertEqual(rows[-1]["mass_quality"], "unknown")
+            self.assertEqual(rows[-1]["radius_m"], "")
+            self.assertEqual(rows[-1]["radius_quality"], "unknown")
+
+    def test_help_version_collision_flags_catalog_and_bad_cli_combinations(self):
+        help_res = self.run_lab("--help")
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("solar-lab", help_res.stdout)
+        ver_res = self.run_lab("--version")
+        self.assertEqual(ver_res.returncode, 0, ver_res.stderr)
+        self.assertTrue(ver_res.stdout.strip())
+
+        for policy in ("bounce", "merge"):
+            with self.subTest(collision=policy):
+                res = self.run_lab("--scene", "collision", "--collision", policy, "--dt", "0.1",
+                                   "--duration", "1", "--sample", "1")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(f"# collision_policy: {policy}", res.stdout)
+
+        # Default --catalog (no arg) and giant-planet systems list properly.
+        for args in (("--catalog",), ("--catalog", "jupiter-system"), ("--catalog", "saturn-system")):
+            with self.subTest(args=args):
+                res = self.run_lab(*args)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(res.stdout.startswith("id\tname\tkind\tparent\n"))
+
+        # Hex float and leading whitespace rejected by CLI number parser.
+        for bad in (("--dt", "0x1p4"), ("--dt", " 15"), ("--duration", "0x10p0")):
+            with self.subTest(bad=bad):
+                res = self.run_lab(*bad)
+                self.assertEqual(res.returncode, 2)
+                self.assertEqual(res.stdout, "")
+
+        # --experiment rejects disallowed physics overrides.
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+            exp = Path(directory) / "exp.txt"
+            exp.write_text('SOLAR_EXPERIMENT_V1 2461200.5\n1000000\tObj\t1\t0\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n')
+            for extra in (("--dt", "30"), ("--scene", "core"), ("--integrator", "euler")):
+                with self.subTest(extra=extra):
+                    res = self.run_lab("--experiment", str(exp), *extra)
+                    self.assertEqual(res.returncode, 2)
+                    self.assertEqual(res.stdout, "")
+
+            # --output --events writes to a file named "--events", not an events scan.
+            res = subprocess.run([str(RUNNER), "--duration", "15", "--sample", "15", "--output", "--events"],
+                                 cwd=directory, capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((Path(directory) / "--events").read_text().startswith("# solar-lab-v1"))
 
     def test_comparison_descriptor_replays_both_series(self):
         result = self.run_lab("--compare", str(ROOT / "examples/collision.solar"))
@@ -230,7 +278,7 @@ class HeadlessLab(unittest.TestCase):
             output.chmod(0o444)
             result = self.run_lab("--duration", "15", "--sample", "15", "--output", str(output))
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("ermission", result.stderr)
+            self.assertIn(os.strerror(errno.EACCES), result.stderr)
             self.assertEqual(output.read_text(), "keep me")
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o444)
             self.assertEqual([p.name for p in Path(directory).iterdir()], ["locked.csv"])
@@ -243,22 +291,41 @@ class HeadlessLab(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertEqual(result.stdout, "")
                     self.assertIn("--output", result.stderr)
+            # Existing bare directory (no trailing slash) and missing parent directory fail cleanly.
+            for value in (directory, str(Path(directory) / "no-such-parent" / "out.csv")):
+                with self.subTest(output=value):
+                    result = self.run_lab("--duration", "15", "--sample", "15", "--output", value)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertTrue(result.stderr)
+            if os.name == "posix" and Path("/dev/null").exists():
+                devnull = self.run_lab("--duration", "15", "--sample", "15", "--output", "/dev/null")
+                self.assertEqual(devnull.returncode, 1)
+                self.assertTrue(devnull.stderr)
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     @unittest.skipUnless(os.name == "posix", "POSIX signals")
     def test_interrupt_removes_the_temporary_output(self):
-        for signum in (signal.SIGINT, signal.SIGTERM):
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=signum), tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
                 output = Path(directory) / "long.csv"
                 output.write_text("previous complete output")
                 # A ten-year core run takes minutes, leaving time to interrupt it.
+                # Reset the tested signal to SIG_DFL in the child so background/nohup
+                # runners that inherit SIG_IGN for SIGHUP/SIGINT still exercise cleanup.
                 process = subprocess.Popen([str(RUNNER), "--scene", "core", "--days", "3650", "--sample", "86400",
-                                            "--output", str(output)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                            "--output", str(output)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           preexec_fn=lambda s=signum: signal.signal(s, signal.SIG_DFL))
                 try:
                     deadline = time.monotonic() + 30
-                    while len(list(Path(directory).iterdir())) < 2 and time.monotonic() < deadline:
+                    ready = False
+                    while time.monotonic() < deadline:
+                        entries = [p for p in Path(directory).iterdir() if p.name != "long.csv"]
+                        if entries and entries[0].stat().st_size > 0:
+                            ready = True
+                            break
                         time.sleep(0.05)
-                    self.assertEqual(len(list(Path(directory).iterdir())), 2, "temporary output never appeared")
+                    self.assertTrue(ready, "temporary output never appeared with written data")
                     process.send_signal(signum)
                     process.wait(timeout=30)
                 finally:
@@ -291,9 +358,14 @@ class HeadlessLab(unittest.TestCase):
             self.assertLessEqual(fov, 70.0)
             self.assertTrue(row["summary"])
 
+        default_events = self.run_lab("--events")
+        self.assertEqual(default_events.returncode, 0, default_events.stderr)
+        self.assertIn("# days: 365", default_events.stdout)
+
         for bad_args in [("--events", "--days", "0"), ("--events", "--days", "-1"),
                          ("--events", "--days", "nan"), ("--events", "--days"),
-                         ("--events", "--days", "99999"), ("--events", "--scene", "circular")]:
+                         ("--events", "--days", "99999"), ("--events", "--scene", "circular"),
+                         ("--events", "--events")]:
             with self.subTest(bad_args=bad_args):
                 bad = self.run_lab(*bad_args)
                 self.assertNotEqual(bad.returncode, 0)

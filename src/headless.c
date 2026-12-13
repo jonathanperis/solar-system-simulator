@@ -77,10 +77,15 @@ static int usage(FILE *stream)
 
 static bool number(const char *text, double *value)
 {
+    if (!text || !*text) return false;
+    size_t length = strlen(text);
+    /* Match lab_config.c/experiment.c: plain finite positive decimals only,
+     * rejecting leading whitespace, hex floats ("0x1p4"), "inf", and "nan". */
+    if (strspn(text, "0123456789+-.eE") != length) return false;
     char *end;
     errno = 0;
     *value = strtod(text, &end);
-    return !errno && end != text && !*end && isfinite(*value) && *value > 0;
+    return !errno && end == text + length && isfinite(*value) && *value > 0;
 }
 
 static bool print_event_row(const SolarEvent *event, void *user_data)
@@ -181,17 +186,29 @@ int main(int argc, char **argv)
                 return 2;
             }
         }
-        const char *kinds[] = {"Star", "Planet", "Moon", "Asteroid", "Dwarf planet"};
+        static const char *const kinds[] = {"Star", "Planet", "Moon", "Asteroid", "Dwarf planet"};
+        _Static_assert(sizeof(kinds) / sizeof(kinds[0]) == BODY_KIND_DWARF_PLANET + 1,
+            "catalog kind names must cover every BodyKind enumerator");
         puts("id\tname\tkind\tparent");
         for (size_t i = 0; i < system.body_count; ++i) {
             int parent = solar_system_parent_index(&system, i);
+            BodyKind kind = system.bodies[i].kind;
+            const char *kind_name = kind >= 0 && kind <= BODY_KIND_DWARF_PLANET ? kinds[kind] : "Unknown";
             printf("%d\t%s\t%s\t%s\n", system.bodies[i].id, system.bodies[i].name,
-                kinds[system.bodies[i].kind], parent < 0 ? "None" : system.bodies[parent].name);
+                kind_name, parent < 0 ? "None" : system.bodies[parent].name);
         }
         return ferror(stdout) ? 1 : 0;
     }
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--events")) return run_events_scan(argc, argv);
+        /* Skip option arguments so e.g. `--output --events` is parsed as a
+         * filename rather than triggering the events scanner. */
+        if (!strcmp(argv[i], "--output") || !strcmp(argv[i], "--experiment") || !strcmp(argv[i], "--scene")
+            || !strcmp(argv[i], "--integrator") || !strcmp(argv[i], "--collision") || !strcmp(argv[i], "--duration")
+            || !strcmp(argv[i], "--days") || !strcmp(argv[i], "--dt") || !strcmp(argv[i], "--sample")
+            || !strcmp(argv[i], "--velocity-factor")) {
+            ++i;
+        }
     }
     LessonPreset lesson = LESSON_CIRCULAR;
     PhysicsIntegrator method = PHYSICS_VERLET;
@@ -209,15 +226,26 @@ int main(int argc, char **argv)
             for (int j = 0; j < LESSON_COUNT; ++j) if (!strcmp(value, lesson_name((LessonPreset)j))) lesson = (LessonPreset)j;
             if (lesson == LESSON_COUNT) return usage(stderr);
         } else if (!strcmp(key, "--integrator")) {
-            method = (PhysicsIntegrator)-1;
-            for (int m = PHYSICS_VERLET; m <= PHYSICS_YOSHIDA4; ++m)
-                if (!strcmp(value, physics_integrator_name((PhysicsIntegrator)m))) method = (PhysicsIntegrator)m;
-            if ((int)method < 0) return usage(stderr);
+            bool matched = false;
+            for (int m = PHYSICS_VERLET; m <= PHYSICS_YOSHIDA4; ++m) {
+                if (!strcmp(value, physics_integrator_name((PhysicsIntegrator)m))) {
+                    method = (PhysicsIntegrator)m;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return usage(stderr);
         } else if (!strcmp(key, "--collision")) {
-            explicit_collision = true; collision = (CollisionMode)-1;
-            for (int mode = COLLISION_NONE; mode <= COLLISION_MERGE; ++mode)
-                if (!strcmp(value, collision_mode_name((CollisionMode)mode))) collision = (CollisionMode)mode;
-            if ((int)collision < 0) return usage(stderr);
+            explicit_collision = true;
+            bool matched = false;
+            for (int mode = COLLISION_NONE; mode <= COLLISION_MERGE; ++mode) {
+                if (!strcmp(value, collision_mode_name((CollisionMode)mode))) {
+                    collision = (CollisionMode)mode;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return usage(stderr);
         } else if (!strcmp(key, "--output")) {
             /* Refuse an empty name or a directory spelling before any work. */
             if (!*value || value[strlen(value) - 1] == '/') {
@@ -254,19 +282,38 @@ int main(int argc, char **argv)
         return 2;
     }
     CsvOutputFile file = {0};
+#ifndef _WIN32
+    /* Block termination signals across mkstemp() + handler registration so a
+     * signal cannot arrive in the gap and leak the private temporary file. */
+    sigset_t block_set, old_set;
+    bool signals_blocked = false;
+    if (output) {
+        sigemptyset(&block_set);
+        sigaddset(&block_set, SIGINT);
+        sigaddset(&block_set, SIGTERM);
+        sigaddset(&block_set, SIGHUP);
+        signals_blocked = sigprocmask(SIG_BLOCK, &block_set, &old_set) == 0;
+    }
+#endif
     if (output && !simulation_csv_output_open(&file, output)) {
-        fprintf(stderr, "CSV output %s: %s (use a new path or an existing regular file)\n", output, strerror(errno));
+        int open_error = errno;
+#ifndef _WIN32
+        if (signals_blocked) sigprocmask(SIG_SETMASK, &old_set, NULL);
+#endif
+        fprintf(stderr, "CSV output %s: %s (use a new path or an existing regular file)\n", output, strerror(open_error));
         simulation_session_destroy(&session);
         return 1;
     }
     if (output) protect_temporary(file.temp_path);
+#ifndef _WIN32
+    if (signals_blocked) sigprocmask(SIG_SETMASK, &old_set, NULL);
+#endif
     FILE *stream = output ? file.stream : stdout;
     bool ok = simulation_csv_begin(stream, &session) && simulation_csv_sample(stream, &session);
     bool finite = true;
     /* Stream samples instead of retaining a series. No graphics or wall clock
-     * enters this run: ticks are the sole source of simulation time. */
-    physics_compute_accelerations(session.system.bodies, session.system.body_count);
-    if (session.clock.relativistic_1pn) physics_add_1pn_schwarzschild(session.system.bodies, session.system.body_count);
+     * enters this run: ticks are the sole source of simulation time. Initial
+     * accelerations are already primed by simulation_session_reset(). */
     for (uint64_t tick = 1; ok && tick <= total_ticks; ++tick) {
         simulation_session_advance_tick(&session, false);
         if (tick % sample_ticks == 0 || tick == total_ticks) {

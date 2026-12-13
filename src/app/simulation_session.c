@@ -33,8 +33,11 @@ void simulation_session_reset(SimulationSession *session)
         .monitor_contact = lesson_monitors_contact(session->lesson),
         .relativistic_1pn = session->lesson == LESSON_GR_PRECESSION};
     /* Lesson steps need not divide 300 seconds. Align the initial cadence to
-     * whole ticks, so later compaction doubles both actual and reported spacing. */
-    session->trails.sample_interval_seconds = ceil(SOLAR_TRAIL_INITIAL_INTERVAL_SECONDS / session->clock.step_seconds)
+     * whole ticks, so later compaction doubles both actual and reported spacing.
+     * Subtract a small epsilon before ceil so binary64 ratios like 300 / 0.3 do
+     * not overshoot by one tick. */
+    session->trails.sample_interval_seconds = fmax(1.0,
+        ceil(SOLAR_TRAIL_INITIAL_INTERVAL_SECONDS / session->clock.step_seconds - 1e-9))
         * session->clock.step_seconds;
     if (session->lesson == LESSON_COLLISION) session->trails.sample_interval_seconds = session->clock.step_seconds;
     physics_compute_accelerations(session->system.bodies, session->system.body_count);
@@ -110,6 +113,7 @@ double simulation_session_energy_change(const SimulationSession *session, const 
 
 bool simulation_session_start_experiment(SimulationSession *session, const char *text)
 {
+    if (!session || !text) return false;
     SolarSystem trial;
     char names[SOLAR_EXPERIMENT_CAPACITY][SOLAR_EXPERIMENT_NAME_BYTES];
     if (!experiment_parse(text, &trial, names)) return false;
@@ -170,9 +174,11 @@ void simulation_session_update(SimulationSession *session, double real_seconds)
             /* Queue at most the time left before the target, counting what
              * the clock already holds, so no tick lands past it. Once less
              * than one tick remains, the run pauses within a tick of it. */
+            double step = simulation_clock_step_seconds(&session->clock);
             double left = session->run_until_seconds - session->system.elapsed_seconds;
             double remaining = left - session->clock.pending_seconds;
-            if (left < simulation_clock_step_seconds(&session->clock)) {
+            if (left < step) {
+                session->clock.pending_seconds = 0.0;
                 session->paused = true;
                 run_until_end(session);
                 return;
@@ -196,12 +202,28 @@ void simulation_session_update(SimulationSession *session, double real_seconds)
             session->rate_real_seconds = 0;
             session->rate_sim_seconds = 0;
         }
+        if (session->run_until_seconds >= 0) {
+            double left = session->run_until_seconds - session->system.elapsed_seconds;
+            if (left < simulation_clock_step_seconds(&session->clock)) {
+                /* Zero leftover sub-step remainder and pause immediately on the
+                 * arrival frame so callers do not see a 1-frame stale run. */
+                session->clock.pending_seconds = 0.0;
+                session->paused = true;
+                run_until_end(session);
+            }
+        }
     }
+}
+
+void simulation_session_set_paused(SimulationSession *session, bool paused)
+{
+    session->paused = paused;
+    if (paused && session->run_until_seconds >= 0) run_until_end(session);
 }
 
 void simulation_session_run_until(SimulationSession *session, double target_seconds)
 {
-    if (!(target_seconds > session->system.elapsed_seconds)) {
+    if (!isfinite(target_seconds) || !(target_seconds > session->system.elapsed_seconds)) {
         session->paused = true;
         run_until_end(session);
         return;
