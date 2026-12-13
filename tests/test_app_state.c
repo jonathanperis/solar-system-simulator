@@ -37,6 +37,7 @@ static void test_sky_mode_clears_orbit_framing_guards_commands_and_restores_clea
     view.system_framed = true;
     view.body_framed = false;
     view.auto_rotate = true;
+    view.follow = true;
     view.orbit_camera.distance = 42.0f;
     view.shown_camera = view.orbit_camera;
 
@@ -75,10 +76,10 @@ static void test_sky_mode_clears_orbit_framing_guards_commands_and_restores_clea
     app_view_apply_zoom(&view, -1);
     assert(view.sky_fov > fov_before);
 
-    /* Leaving sky restores scale, rotate, framing flags, and 45 deg orbit FOV. */
+    /* Leaving sky restores scale, rotate, follow, framing flags, and 45 deg orbit FOV. */
     assert(app_view_sky_leave(&view));
     assert(!view.sky && view.render_mode == APP_SCALE_ILLUSTRATIVE);
-    assert(view.auto_rotate && view.system_framed && !view.body_framed);
+    assert(view.auto_rotate && view.follow && view.system_framed && !view.body_framed);
     assert(view.camera_fovy == SOLAR_APP_DEFAULT_FOVY);
     assert(view.orbit_camera.distance == 42.0f);
 

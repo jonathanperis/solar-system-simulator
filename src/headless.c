@@ -199,15 +199,18 @@ int main(int argc, char **argv)
         }
         return ferror(stdout) ? 1 : 0;
     }
-    for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--events")) return run_events_scan(argc, argv);
+    int scan = 1;
+    while (scan < argc) {
+        if (!strcmp(argv[scan], "--events")) return run_events_scan(argc, argv);
         /* Skip option arguments so e.g. `--output --events` is parsed as a
          * filename rather than triggering the events scanner. */
-        if (!strcmp(argv[i], "--output") || !strcmp(argv[i], "--experiment") || !strcmp(argv[i], "--scene")
-            || !strcmp(argv[i], "--integrator") || !strcmp(argv[i], "--collision") || !strcmp(argv[i], "--duration")
-            || !strcmp(argv[i], "--days") || !strcmp(argv[i], "--dt") || !strcmp(argv[i], "--sample")
-            || !strcmp(argv[i], "--velocity-factor")) {
-            ++i;
+        if (!strcmp(argv[scan], "--output") || !strcmp(argv[scan], "--experiment") || !strcmp(argv[scan], "--scene")
+            || !strcmp(argv[scan], "--integrator") || !strcmp(argv[scan], "--collision") || !strcmp(argv[scan], "--duration")
+            || !strcmp(argv[scan], "--days") || !strcmp(argv[scan], "--dt") || !strcmp(argv[scan], "--sample")
+            || !strcmp(argv[scan], "--velocity-factor")) {
+            scan += 2;
+        } else {
+            scan += 1;
         }
     }
     LessonPreset lesson = LESSON_CIRCULAR;

@@ -636,34 +636,6 @@ static Texture2D build_dot(void)
     return texture;
 }
 
-static int query_max_texture_size(void)
-{
-#if defined(PLATFORM_WEB) || defined(GRAPHICS_API_OPENGL_ES2)
-    GLint max_size = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
-    if (max_size > 0) return (int)max_size;
-#elif !defined(_WIN32)
-    /* Resolve glGetIntegerv at runtime from the already-linked OpenGL library
-     * so native builds need no extra link flag beyond raylib. */
-    typedef void (*GlGetIntegervFn)(unsigned int, int *);
-    void *self = dlopen(NULL, RTLD_LAZY);
-    if (self) {
-        void *sym = dlsym(self, "glGetIntegerv");
-        if (sym) {
-            GlGetIntegervFn fn = NULL;
-            memcpy(&fn, &sym, sizeof(fn));
-            int max_size = 0;
-            fn(0x0D33u /* GL_MAX_TEXTURE_SIZE */, &max_size);
-            dlclose(self);
-            if (max_size > 0) return max_size;
-            return 4096;
-        }
-        dlclose(self);
-    }
-#endif
-    return 4096;
-}
-
 static bool is_power_of_two(int value)
 {
     return value > 0 && (value & (value - 1)) == 0;
@@ -684,7 +656,32 @@ bool renderer_resources_init(RenderResources *resources)
         resources->shader = (Shader){0};
         return false;
     }
-    resources->max_texture_size = query_max_texture_size();
+    resources->max_texture_size = 4096;
+#if defined(PLATFORM_WEB) || defined(GRAPHICS_API_OPENGL_ES2)
+    {
+        GLint max_size = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+        if (max_size > 0) resources->max_texture_size = (int)max_size;
+    }
+#elif !defined(_WIN32)
+    /* Resolve glGetIntegerv at runtime from the already-linked OpenGL library
+     * so native builds need no extra link flag beyond raylib. */
+    {
+        typedef void (*GlGetIntegervFn)(unsigned int, int *);
+        void *self = dlopen(NULL, RTLD_LAZY);
+        if (self) {
+            void *sym = dlsym(self, "glGetIntegerv");
+            if (sym) {
+                GlGetIntegervFn fn = NULL;
+                memcpy(&fn, &sym, sizeof(fn));
+                int max_size = 0;
+                fn(0x0D33u /* GL_MAX_TEXTURE_SIZE */, &max_size);
+                if (max_size > 0) resources->max_texture_size = max_size;
+            }
+            dlclose(self);
+        }
+    }
+#endif
     resources->loc_mode = GetShaderLocation(resources->shader, "mode");
     resources->loc_light_dir = GetShaderLocation(resources->shader, "lightDir");
     resources->loc_view_local = GetShaderLocation(resources->shader, "viewLocal");
