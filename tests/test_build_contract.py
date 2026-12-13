@@ -10,6 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BuildContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        (ROOT / "build").mkdir(exist_ok=True)
+
     def make(self, *args, env=None):
         return subprocess.run(["make", "--no-print-directory", *args], cwd=ROOT,
                               capture_output=True, text=True, env=env)
@@ -83,6 +87,28 @@ class BuildContract(unittest.TestCase):
         self.assertEqual(changed.returncode, 0, changed.stderr)
         self.assertIn("-o build/tests/test_vec3d", changed.stdout)
         self.assertIn("-o build/catalog-orbits.dylib", changed.stdout)
+
+    def test_require_assert_header_rebuilds_tests(self):
+        built = self.make("build/tests/test_vec3d")
+        self.assertEqual(built.returncode, 0, built.stderr)
+        changed = self.make("-n", "-W", "tests/require_assert.h", "build/tests/test_vec3d")
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.assertIn("-o build/tests/test_vec3d", changed.stdout)
+
+    def test_ldflags_and_scoped_raylib_flags(self):
+        env = {**os.environ, "LDFLAGS": "-Wl,-dead_strip_probe", "RAYLIB_CFLAGS": "-I/opt/fake-raylib/include"}
+        lab = self.make("-n", "-B", "build/solar-lab", env=env)
+        self.assertEqual(lab.returncode, 0, lab.stderr)
+        self.assertIn("-Wl,-dead_strip_probe", lab.stdout)
+        test_bin = self.make("-n", "-B", "build/tests/test_vec3d", env=env)
+        self.assertEqual(test_bin.returncode, 0, test_bin.stderr)
+        self.assertIn("-Wl,-dead_strip_probe", test_bin.stdout)
+        sim_obj = self.make("-n", "-B", "build/src/sim/vec3d.o", env=env)
+        self.assertEqual(sim_obj.returncode, 0, sim_obj.stderr)
+        self.assertNotIn("/opt/fake-raylib/include", sim_obj.stdout)
+        main_obj = self.make("-n", "-B", "build/src/main.o", env=env)
+        self.assertEqual(main_obj.returncode, 0, main_obj.stderr)
+        self.assertIn("/opt/fake-raylib/include", main_obj.stdout)
 
     def test_simulation_layer_has_no_raylib_or_presentation_policy(self):
         # V1 plus A58: src/sim owns SI physics only. Render units, illustrative

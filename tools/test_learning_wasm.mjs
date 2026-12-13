@@ -32,14 +32,38 @@ for (const example of examples) {
   const exported = lab.ccall('lab_export_csv', 'string', [], []);
   const native = execFileSync(resolve('build/solar-lab'), ['--compare', filename], { encoding: 'utf8', maxBuffer: 256e6 });
   const rows = text => text.trim().split('\n').filter(line => !line.startsWith('#')).slice(1);
-  const actual = rows(exported).at(-1).split(',');
-  const expected = rows(native).at(-1).split(',');
-  assert.equal(actual.length, expected.length);
-  actual.forEach((value, i) => {
-    if (expected[i] === '') assert.equal(value, '', `${example} unavailable field ${i}`);
-    else assert(Math.abs(Number(value) - Number(expected[i])) <= 1e-7 + Math.abs(Number(expected[i])) * 1e-10,
-      `${example} field ${i}: native ${expected[i]}, WASM ${value}`);
-  });
+  const actualRows = rows(exported);
+  const expectedRows = rows(native);
+  const stride = Math.round(lab._lab_status(6));
+  assert(actualRows.length > 0 && expectedRows.length > 0, `${example} must produce at least one checkpoint row`);
+  // Native --compare streams every checkpoint; WASM retains bounded compacted history
+  // (SOLAR_COMPARISON_MAX_POINTS = 1025) with stride >= 1 plus the final live endpoint.
+  const expectedByTime = new Map(expectedRows.map(line => {
+    const cols = line.split(',');
+    return [cols[0], cols];
+  }));
+  if (stride === 1) {
+    assert.equal(actualRows.length, expectedRows.length,
+      `${example} uncompacted checkpoint row count mismatch: native ${expectedRows.length}, WASM ${actualRows.length}`);
+  } else {
+    const lastIndex = expectedRows.length - 1;
+    const retainedCount = Math.floor(lastIndex / stride) + 1 + (lastIndex % stride === 0 ? 0 : 1);
+    assert.equal(actualRows.length, retainedCount,
+      `${example} compacted row count mismatch (stride=${stride}): expected ${retainedCount}, WASM ${actualRows.length}`);
+  }
+  assert.equal(actualRows[0].split(',')[0], expectedRows[0].split(',')[0], `${example} first checkpoint time mismatch`);
+  assert.equal(actualRows.at(-1).split(',')[0], expectedRows.at(-1).split(',')[0], `${example} final checkpoint time mismatch`);
+  for (let rowIndex = 0; rowIndex < actualRows.length; rowIndex++) {
+    const actual = actualRows[rowIndex].split(',');
+    const expected = stride === 1 ? expectedRows[rowIndex].split(',') : expectedByTime.get(actual[0]);
+    assert.ok(expected, `${example} WASM checkpoint at t=${actual[0]} missing from native output`);
+    assert.equal(actual.length, expected.length, `${example} row ${rowIndex} column count mismatch`);
+    actual.forEach((value, i) => {
+      if (expected[i] === '') assert.equal(value, '', `${example} row ${rowIndex} unavailable field ${i}`);
+      else assert(Math.abs(Number(value) - Number(expected[i])) <= 1e-7 + Math.abs(Number(expected[i])) * 1e-10,
+        `${example} row ${rowIndex} (t=${actual[0]}) field ${i}: native ${expected[i]}, WASM ${value}`);
+    });
+  }
 }
 assert.equal(lab.ccall('lab_start', 'number', ['string'], ['SOLAR_LAB_V99 invalid']), 0);
 console.log(`Comparison C/native/WASM replay verified: ${examples.join(', ')}.`);

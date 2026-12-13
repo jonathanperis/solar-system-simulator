@@ -22,9 +22,14 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 import time
 from urllib.parse import urlencode
 from urllib.request import urlopen
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import atomic_write_text
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data/scene_epoch.json"
@@ -86,7 +91,9 @@ def identity_matches(target, name, code):
     """Horizons names a satellite "<name> (<code>)". A code that resolves to an
     asteroid instead ("75052 (1999 UM50)") must not be pinned as the moon."""
     label = target.split("(")[0].strip()
-    inside = target[target.find("(") + 1:target.find(")")] if "(" in target else ""
+    open_i = target.find("(")
+    close_i = target.find(")", open_i + 1) if open_i != -1 else -1
+    inside = target[open_i + 1:close_i] if open_i != -1 and close_i != -1 else ""
     # Numbered asteroids read "4 Vesta (A807 FA)": drop the catalog number.
     unnumbered = re.sub(r"^\d+\s+", "", label)
     if normalized(name) in (normalized(label), normalized(unnumbered)) or tokens(label) == tokens(name):
@@ -103,7 +110,7 @@ EXTRA_ORBITS = {4: (384400.0, 0.0549), 6: (9377.0, 0.0151), 7: (23460.0, 0.00033
 def catalog_orbits():
     orbits = dict(EXTRA_ORBITS)
     for catalog, _ in CATALOGS:
-        for moon in json.loads((ROOT / f"data/{catalog}_moons.json").read_text())["moons"]:
+        for moon in json.loads((ROOT / f"data/{catalog}_moons.json").read_text(encoding="utf-8"))["moons"]:
             orbits[moon["code"]] = (moon["a_km"], moon["eccentricity"])
     return orbits
 
@@ -111,16 +118,18 @@ def catalog_orbits():
 def refresh(only=None):
     """Fetch every body, or with `only` re-fetch just those codes and keep
     the rest of the pinned snapshot."""
-    bodies, undated = [], []
-    if only:
-        previous = json.loads(DATA.read_text())
-        bodies = [b for b in previous["bodies"] if b["code"] not in only]
-        undated = [u for u in previous["undated"] if u["code"] not in only]
     work = [(code, cmd, center, name) for code, cmd, center, name in EXTRA]
     for catalog, center in CATALOGS:
-        for moon in json.loads((ROOT / f"data/{catalog}_moons.json").read_text())["moons"]:
+        for moon in json.loads((ROOT / f"data/{catalog}_moons.json").read_text(encoding="utf-8"))["moons"]:
             work.append((moon["code"], str(moon["code"]), f"@{center}", moon["name"]))
+    bodies, undated = [], []
     if only:
+        known = {item[0] for item in work}
+        unknown = sorted(set(only) - known)
+        require(not unknown, f"unknown --only scene codes: {unknown}")
+        previous = json.loads(DATA.read_text(encoding="utf-8"))
+        bodies = [b for b in previous["bodies"] if b["code"] not in only]
+        undated = [u for u in previous["undated"] if u["code"] not in only]
         work = [item for item in work if item[0] in only]
     for code, command, center, name in work:
         target, state = fetch(command, center)
@@ -138,7 +147,7 @@ def refresh(only=None):
     snapshot = {"epoch": EPOCH, "frame": "J2000 ecliptic", "source": HORIZONS,
                 "checked": datetime.now(timezone.utc).isoformat(), "bodies": bodies, "undated": undated}
     validate(snapshot)
-    DATA.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_text(DATA, json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n")
 
 
 def require(condition, message):
@@ -152,7 +161,7 @@ def validate(snapshot):
     require(len(codes) == len(set(codes)), "duplicate body in the scene snapshot")
     expected = {code for code, *_ in EXTRA}
     for catalog, _ in CATALOGS:
-        expected |= {m["code"] for m in json.loads((ROOT / f"data/{catalog}_moons.json").read_text())["moons"]}
+        expected |= {m["code"] for m in json.loads((ROOT / f"data/{catalog}_moons.json").read_text(encoding="utf-8"))["moons"]}
     require(set(codes) == expected, "the scene snapshot must cover every catalogued body exactly once")
     # Undated bodies are reviewed exceptions, not a silent fallback.
     require(len(snapshot["undated"]) <= 5, "too many undated bodies; review the Horizons refresh")
@@ -200,12 +209,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.refresh:
         refresh(set(args.only) if args.only else None)
-    snapshot = json.loads(DATA.read_text())
+    snapshot = json.loads(DATA.read_text(encoding="utf-8"))
     validate(snapshot)
     output = generate(snapshot)
     if args.check:
-        if not GENERATED.exists() or GENERATED.read_text() != output:
+        if not GENERATED.exists() or GENERATED.read_text(encoding="utf-8") != output:
             raise SystemExit("stale scene epoch C data; run python3 tools/scene_epoch.py")
     else:
-        GENERATED.write_text(output)
+        atomic_write_text(GENERATED, output)
     print(f"Scene epoch OK: {len(snapshot['bodies'])} dated bodies, {len(snapshot['undated'])} undated, JD {EPOCH}")

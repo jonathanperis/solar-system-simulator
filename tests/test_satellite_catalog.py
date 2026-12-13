@@ -7,6 +7,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / 'tools/satellite_catalog.py'
@@ -60,23 +61,39 @@ class SatelliteValidation(unittest.TestCase):
         # A refresh must not pin new Dimorphos elements under the old label.
         elements = "$$SOE\n2460310.5, A.D. 2024-Jan-01, 0.02, 1.14, 170.7, 39.8, 217.0, 0, 0, 79.1, 82.3, 1.17, 1.21, 42421,\n$$EOE"
         info = "Didymos primary body : 920065803 (JPL s548 reconstruction)\n GM_Dimo ~ 3.0E-10\n Radii   ~ (0.1 x 0.07 x 0.06) km"
-        original = satellites.horizons_text
-        satellites.horizons_text = lambda **params: elements if params.get('MAKE_EPHEM') == 'YES' else info
-        try:
+        with patch.object(satellites, 'horizons_text', side_effect=lambda **params: elements if params.get('MAKE_EPHEM') == 'YES' else info):
             with self.assertRaisesRegex(ValueError, 'now serves JPL s548'):
                 satellites.refresh_didymos()
-        finally:
-            satellites.horizons_text = original
 
     def test_a_new_patroclus_solution_needs_review(self):
         info = "GM= 0.02 km^3/s^2  RAD= 52.\n1: soln ref.= wrt/JPL#90 system barycenter"
-        original = satellites.horizons_text
-        satellites.horizons_text = lambda **params: info
-        try:
+        with patch.object(satellites, 'horizons_text', side_effect=lambda **params: info):
             with self.assertRaisesRegex(ValueError, 'now serves JPL#90'):
                 satellites.refresh_patroclus()
-        finally:
-            satellites.horizons_text = original
+
+    def test_validate_rejects_nonfinite_and_nonpositive_period_and_degenerate_state_safe(self):
+        broken = copy.deepcopy(snapshot('neptune'))
+        broken['moons'][0]['a_km'] = math.inf
+        with self.assertRaisesRegex(ValueError, 'must be finite'):
+            satellites.validate('neptune', broken)
+
+        broken_p = copy.deepcopy(snapshot('neptune'))
+        broken_p['moons'][0]['period_days'] = 0.0
+        with self.assertRaisesRegex(ValueError, 'orbital elements'):
+            satellites.validate('neptune', broken_p)
+
+        # Single-candidate row violating prefer must be rejected.
+        wrong_puck = ['1', 'Uranus', 'Puck', '715', 'URA182', 'equatorial', '2000-01-01.5', '86004.', '0', '0', '0', '0', '0',
+                      '0.76', '0', '0', '0', '0', '0', '1']
+        with self.assertRaisesRegex(ValueError, 'preferred ephemeris URA184'):
+            satellites.refresh('uranus', [wrong_puck], [])
+
+        # Circular equatorial orbit must not raise ZeroDivisionError in elements_from_state.
+        a_out, e, inc, node, peri, mean = satellites.elements_from_state((1000.0, 0.0, 0.0), (0.0, math.sqrt(1.0 / 1000.0), 0.0), 1.0)
+        self.assertAlmostEqual(a_out, 1000.0, places=9)
+        self.assertLess(e, 1e-12)
+        self.assertAlmostEqual(inc, 0.0, places=9)
+        self.assertTrue(all(math.isfinite(v) for v in (node, peri, mean)))
 
     def test_elements_from_state_recover_a_known_orbit(self):
         # A circular orbit at 1,000 km about mu = 1 km^3/s^2, inclined 150

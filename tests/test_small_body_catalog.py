@@ -1,10 +1,12 @@
+import gzip
 import importlib.util
-from pathlib import Path
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
-import gzip
-import json
 
 spec = importlib.util.spec_from_file_location('catalog', Path(__file__).parents[1] / 'tools/small_body_catalog.py')
 catalog = importlib.util.module_from_spec(spec)
@@ -84,6 +86,50 @@ class CatalogTest(unittest.TestCase):
                     catalog.generate()
             self.assertEqual(sorted(p.name for p in public.iterdir()), [])
             self.assertEqual(sorted(p.name for p in build.iterdir()), ['source.json.gz'])
+
+    def test_usable_rejects_bool_and_check_rejects_path_escape_and_cli_requires_flag(self):
+        self.assertFalse(catalog.usable([1, 'A', '1', 'MBA', 2461200.5, True, 0.1, 3.0, 4.0, 5.0, 2461000.5]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'manifest.json').write_text(json.dumps({
+                'schema': 2, 'fields': catalog.RECORD_FIELDS, 'count': 1, 'mappable': 1,
+                'unavailableOrbits': 0, 'excludedOtherComets': 0, 'sourceCount': 1, 'classes': {'MBA': 1},
+                'shards': [{'class': 'MBA', 'count': 1, 'minId': 1, 'maxId': 1,
+                            'index': {'file': '../escape.json.gz', 'bytes': 1, 'sha256': '0', 'contentSha256': '0'},
+                            'data': {'file': 'a.json.gz', 'bytes': 1, 'sha256': '0', 'contentSha256': '0'}}],
+                'overview': {'file': 'overview.json.gz', 'bytes': 1, 'sha256': '0', 'contentSha256': '0'},
+            }), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'escapes directory'):
+                catalog.check(root)
+        res = subprocess.run([sys.executable, str(Path(__file__).parents[1] / 'tools/small_body_catalog.py')],
+                             capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_rename_failure_restores_previous_catalog(self):
+        record = [20000004, '4', 'Vesta', 'an', 'MBA', 2461200.5, 'J2000', 2.148, .09, 7, 103, 151, 2461000.5, None, None, '0']
+        payload = {'signature': {'version': '1.0'}, 'fields': catalog.FIELDS, 'count': 1, 'data': [record]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / 'catalog'
+            cache = root / 'source.json.gz'
+            cache.write_bytes(gzip.compress(json.dumps(payload).encode()))
+            with patch.object(catalog, 'OUT', output), patch.object(catalog, 'CACHE', cache):
+                original_check = catalog.check
+                with patch.object(catalog, 'check', side_effect=lambda path=None, allow_previous_schema=False: original_check(path or output, allow_previous_schema)):
+                    catalog.generate()
+                    sentinel = output / 'manifest.json'
+                    before = sentinel.read_text(encoding='utf-8')
+                    real_rename = Path.rename
+                    def fail_on_staging_to_out(self_path, target):
+                        if target == output and self_path.name.startswith('.catalog-build-'):
+                            raise OSError('simulated rename failure')
+                        return real_rename(self_path, target)
+                    with patch.object(Path, 'rename', fail_on_staging_to_out):
+                        with self.assertRaisesRegex(OSError, 'simulated rename failure'):
+                            catalog.generate()
+                    self.assertTrue(output.is_dir())
+                    self.assertEqual(sentinel.read_text(encoding='utf-8'), before)
+                    self.assertFalse((root / 'catalog-previous').exists())
 
 
 if __name__ == '__main__':

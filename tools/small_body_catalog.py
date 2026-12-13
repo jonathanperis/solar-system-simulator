@@ -15,8 +15,13 @@ import json
 import math
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import urllib.request
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import atomic_write_text
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'docs/public/catalog'
@@ -36,7 +41,7 @@ CLASS_NAMES = {'MBA': 'Main belt', 'IMB': 'Inner belt', 'OMB': 'Outer belt',
 
 
 def usable(r):
-    return (all(isinstance(r[i], (float, int)) and math.isfinite(r[i]) for i in range(4, 11))
+    return (all(isinstance(r[i], (float, int)) and not isinstance(r[i], bool) and math.isfinite(r[i]) for i in range(4, 11))
             and r[5] > 0 and r[6] >= 0 and 0 <= r[7] <= 180)
 
 
@@ -91,7 +96,7 @@ def harvest():
             with gzip.GzipFile(fileobj=dest, mode='wb', mtime=0) as compressed:
                 shutil.copyfileobj(response, compressed)
     # Partial transfers never become the accepted source snapshot.
-    with gzip.open(temporary, 'rt') as handle:
+    with gzip.open(temporary, 'rt', encoding='utf-8') as handle:
         payload = json.load(handle)
     normalize(payload)
     temporary.rename(CACHE)
@@ -109,7 +114,7 @@ def generate(replace_tracked_catalog=False):
     if OUT.resolve() == TRACKED_CATALOG.resolve() and not replace_tracked_catalog:
         raise ValueError('refusing to replace the tracked catalog; publish regenerated shards as release assets '
                          '(SPEC C-catalog) or pass --replace-tracked-catalog deliberately')
-    with gzip.open(CACHE, 'rt') as handle:
+    with gzip.open(CACHE, 'rt', encoding='utf-8') as handle:
         payload = json.load(handle)
     records, excluded = normalize(payload)
     source_count = int(payload['count'])
@@ -167,7 +172,7 @@ def generate(replace_tracked_catalog=False):
                     'sourceSha256': hashlib.sha256(CACHE.read_bytes()).hexdigest(),
                     'model': 'Heliocentric two-body propagation to the reference epoch; J2000 ecliptic axes. Not ephemerides.',
                     'physicalQuality': 'Published SBDB values; measurement/estimate classification not supplied by bulk API.'}
-        (staging / 'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
+        atomic_write_text(staging / 'manifest.json', json.dumps(manifest, indent=2) + '\n')
         check(staging)
         previous = work_root / 'catalog-previous'
         if previous.exists():
@@ -175,7 +180,12 @@ def generate(replace_tracked_catalog=False):
         if OUT.exists():
             check(allow_previous_schema=True) # Verify the shipped schema before replacing it.
             OUT.rename(previous)
-        staging.rename(OUT)
+        try:
+            staging.rename(OUT)
+        except BaseException:
+            if not OUT.exists() and previous.exists():
+                previous.rename(OUT)
+            raise
         if previous.exists():
             shutil.rmtree(previous)
         check()
@@ -184,29 +194,42 @@ def generate(replace_tracked_catalog=False):
             shutil.rmtree(staging)
 
 
+def _contained_file(directory: Path, name: str) -> Path:
+    resolved_root = directory.resolve()
+    path = (resolved_root / name).resolve()
+    if not path.is_relative_to(resolved_root):
+        raise ValueError(f'catalog path escapes directory: {name}')
+    return path
+
+
 def check(directory=OUT, allow_previous_schema=False):
-    m = json.loads((directory / 'manifest.json').read_text())
+    resolved_dir = Path(directory).resolve()
+    m = json.loads((resolved_dir / 'manifest.json').read_text(encoding='utf-8'))
     if (m['schema'] != 2 and not (allow_previous_schema and m['schema'] == 1)) or m['fields'] != RECORD_FIELDS:
         raise ValueError('snapshot schema mismatch')
     count = missing = 0
     seen, classes = set(), Counter()
     expected_files = {'manifest.json'}
     for shard in m['shards']:
-        for asset in (shard['index'], shard['data']):
-            raw = (directory / asset['file']).read_bytes()
+        decoded = {}
+        for kind in ('index', 'data'):
+            asset = shard[kind]
+            path = _contained_file(resolved_dir, asset['file'])
+            raw = path.read_bytes()
             expected_files.add(asset['file'])
             content = gzip.decompress(raw)
             if (len(raw) != asset['bytes'] or hashlib.sha256(raw).hexdigest() != asset['sha256']
                     or (m['schema'] == 2 and hashlib.sha256(content).hexdigest() != asset['contentSha256'])):
                 raise ValueError(f'corrupt catalog asset: {asset["file"]}')
-        records = json.loads(gzip.decompress((directory/shard['data']['file']).read_bytes()))
-        index = json.loads(gzip.decompress((directory/shard['index']['file']).read_bytes()))
-        if len(records) != shard['count'] or index != [[r[0],r[1],r[2],r[5],r[12],usable(r)] for r in records]:
+            decoded[kind] = content
+        records = json.loads(decoded['data'])
+        index = json.loads(decoded['index'])
+        if len(records) != shard['count'] or index != [[r[0], r[1], r[2], r[5], r[12], usable(r)] for r in records]:
             raise ValueError('index/data mismatch')
-        ids=[r[0] for r in records]
-        if not ids or ids!=sorted(ids) or shard['minId']!=ids[0] or shard['maxId']!=ids[-1]:
+        ids = [r[0] for r in records]
+        if not ids or ids != sorted(ids) or shard['minId'] != ids[0] or shard['maxId'] != ids[-1]:
             raise ValueError('identity lookup range mismatch')
-        if any(len(r[1].encode('utf-8'))>=96 or any(c in r[1] for c in '\t\r\n') for r in records):
+        if any(len(r[1].encode('utf-8')) >= 96 or any(c in r[1] for c in '\t\r\n') for r in records):
             raise ValueError('source name exceeds native experiment contract')
         for r in records:
             if r[0] in seen or r[3] != shard['class']:
@@ -214,20 +237,22 @@ def check(directory=OUT, allow_previous_schema=False):
             seen.add(r[0]); classes[r[3]] += 1; count += 1
             missing += not usable(r)
     overview_asset = m['overview']
-    raw = (directory/overview_asset['file']).read_bytes()
+    overview_path = _contained_file(resolved_dir, overview_asset['file'])
+    raw = overview_path.read_bytes()
     expected_files.add(overview_asset['file'])
+    overview_content = gzip.decompress(raw)
     if (len(raw) != overview_asset['bytes'] or hashlib.sha256(raw).hexdigest() != overview_asset['sha256']
-            or (m['schema'] == 2 and hashlib.sha256(gzip.decompress(raw)).hexdigest() != overview_asset['contentSha256'])):
+            or (m['schema'] == 2 and hashlib.sha256(overview_content).hexdigest() != overview_asset['contentSha256'])):
         raise ValueError('corrupt overview')
-    overview = json.loads(gzip.decompress(raw))
-    if sum(cell[2] for cells in overview.values() for cell in cells) != count-missing:
+    overview = json.loads(overview_content)
+    if sum(cell[2] for cells in overview.values() for cell in cells) != count - missing:
         raise ValueError('density overview lost records')
-    if (count != m['count'] or missing != m['unavailableOrbits'] or count-missing != m['mappable']
-            or classes != m['classes'] or count+m['excludedOtherComets'] != m['sourceCount']):
+    if (count != m['count'] or missing != m['unavailableOrbits'] or count - missing != m['mappable']
+            or classes != m['classes'] or count + m['excludedOtherComets'] != m['sourceCount']):
         raise ValueError('catalog accounting mismatch')
-    if set(p.name for p in directory.iterdir()) != expected_files:
+    if set(p.name for p in resolved_dir.iterdir()) != expected_files:
         raise ValueError('unexpected snapshot files')
-    size = sum(p.stat().st_size for p in directory.iterdir())
+    size = sum(p.stat().st_size for p in resolved_dir.iterdir())
     if size > 800_000_000:
         raise ValueError('catalog exceeds reserved Pages budget')
     print(f'Catalog verified: {count:,} entries; {missing} unavailable orbits; {size:,} bytes; {len(m["shards"])} shards')
@@ -241,6 +266,8 @@ if __name__ == '__main__':
                         help='allow --generate to overwrite docs/public/catalog (see SPEC C-catalog)')
     parser.add_argument('--check', action='store_true')
     args = parser.parse_args()
+    if not (args.refresh or args.generate or args.check):
+        parser.error('choose at least one of --refresh, --generate, or --check')
     if args.refresh:
         harvest()
     if args.generate:

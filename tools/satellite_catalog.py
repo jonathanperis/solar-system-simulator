@@ -21,7 +21,12 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 from urllib.request import urlopen
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import atomic_write_text, horizons_request
 
 ROOT = Path(__file__).resolve().parents[1]
 ELEMENTS = "https://ssd.jpl.nasa.gov/sats/elem/"
@@ -239,9 +244,8 @@ def moon_record(system, r, physical):
 
 
 def horizons_text(**params):
-    query = "&".join(f"{key}='{value}'" if key != "format" else f"{key}={value}" for key, value in params.items())
-    with urlopen(f"{HORIZONS}?{query}", timeout=60) as response:
-        return response.read().decode("utf-8")
+    encoded = {key: (value if key == "format" else f"'{value}'") for key, value in params.items()}
+    return horizons_request(encoded, url=HORIZONS, timeout=60)
 
 
 def refresh_didymos():
@@ -261,8 +265,12 @@ def refresh_didymos():
     require(solution is not None, "didymos: Horizons no longer names its Dimorphos solution; review the source")
     require(solution.group(1) == SYSTEMS["didymos"]["solution"],
             f"didymos: Horizons now serves {solution.group(1)}; review it and update SYSTEMS before pinning")
-    gm = float(re.search(r"GM_Dimo ~ ([0-9.E+-]+)", info).group(1))
-    radii = [float(v) for v in re.search(r"Radii\s+~ \(([0-9.]+) x ([0-9.]+) x ([0-9.]+)\) km", info).groups()]
+    gm_match = re.search(r"GM_Dimo ~ ([0-9.E+-]+)", info)
+    radii_match = re.search(r"Radii\s+~ \(([0-9.]+) x ([0-9.]+) x ([0-9.]+)\) km", info)
+    require(gm_match is not None and radii_match is not None,
+            "didymos: Horizons physical block changed; review the source")
+    gm = float(gm_match.group(1))
+    radii = [float(v) for v in radii_match.groups()]
     # Volume-equivalent radius of the published triaxial shape.
     radius = round((radii[0] * radii[1] * radii[2]) ** (1 / 3), 5)
     moon = {
@@ -282,7 +290,7 @@ def refresh_didymos():
         "names_source": "https://ssd.jpl.nasa.gov/api/horizons.api", "elements_source": HORIZONS, "physical_source": HORIZONS,
         "moons": [moon]}
     validate("didymos", snapshot)
-    paths("didymos")[0].write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_text(paths("didymos")[0], json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n")
 
 
 def elements_from_state(position_km, velocity_km_s, mu_km3_s2):
@@ -295,24 +303,46 @@ def elements_from_state(position_km, velocity_km_s, mu_km3_s2):
     dot = lambda a, b: sum(x * y for x, y in zip(a, b))
     norm = lambda a: math.sqrt(dot(a, a))
     h = cross(r, v)
+    h_norm = norm(h)
+    radius = norm(r)
+    require(mu_km3_s2 > 0 and radius > 0 and h_norm > 0, "degenerate orbital state vector")
     node_vector = (-h[1], h[0], 0.0)
+    node_norm = norm(node_vector)
     rv = dot(r, v)
     speed2 = dot(v, v)
-    radius = norm(r)
     e_vector = [((speed2 - mu_km3_s2 / radius) * r[k] - rv * v[k]) / mu_km3_s2 for k in range(3)]
     e = norm(e_vector)
-    a = 1.0 / (2.0 / radius - speed2 / mu_km3_s2)
+    energy_term = 2.0 / radius - speed2 / mu_km3_s2
+    require(energy_term > 0 and e < 1.0, "elements_from_state expects a bound elliptic orbit")
+    a = 1.0 / energy_term
     # Rounding can push a unit-vector cosine a few ulps past +-1; clamp
     # before acos so a valid near-equatorial state cannot raise.
     clamp = lambda x: max(-1.0, min(1.0, x))
-    inclination = math.degrees(math.acos(clamp(h[2] / norm(h))))
-    node = math.degrees(math.atan2(node_vector[1], node_vector[0])) % 360.0
-    periapsis = math.degrees(math.acos(clamp(dot(node_vector, e_vector) / (norm(node_vector) * e))))
-    if e_vector[2] < 0:
-        periapsis = 360.0 - periapsis
-    true_anomaly = math.acos(clamp(dot(e_vector, r) / (e * radius)))
-    if rv < 0:
-        true_anomaly = 2 * math.pi - true_anomaly
+    inclination = math.degrees(math.acos(clamp(h[2] / h_norm)))
+    equatorial = node_norm <= 1e-12 * h_norm
+    circular = e <= 1e-12
+    node = 0.0 if equatorial else math.degrees(math.atan2(node_vector[1], node_vector[0])) % 360.0
+    if circular:
+        periapsis = 0.0
+        if equatorial:
+            true_anomaly = math.atan2(r[1], r[0]) if h[2] >= 0 else -math.atan2(r[1], r[0])
+            true_anomaly %= 2 * math.pi
+        else:
+            true_anomaly = math.acos(clamp(dot(node_vector, r) / (node_norm * radius)))
+            if r[2] < 0:
+                true_anomaly = 2 * math.pi - true_anomaly
+    else:
+        if equatorial:
+            periapsis = math.degrees(math.atan2(e_vector[1], e_vector[0])) % 360.0
+            if h[2] < 0:
+                periapsis = (360.0 - periapsis) % 360.0
+        else:
+            periapsis = math.degrees(math.acos(clamp(dot(node_vector, e_vector) / (node_norm * e))))
+            if e_vector[2] < 0:
+                periapsis = 360.0 - periapsis
+        true_anomaly = math.acos(clamp(dot(e_vector, r) / (e * radius)))
+        if rv < 0:
+            true_anomaly = 2 * math.pi - true_anomaly
     eccentric = 2 * math.atan2(math.sqrt(1 - e) * math.sin(true_anomaly / 2), math.sqrt(1 + e) * math.cos(true_anomaly / 2))
     mean = math.degrees(eccentric - e * math.sin(eccentric)) % 360.0
     return a, e, inclination, node, periapsis, mean
@@ -367,7 +397,7 @@ def refresh_patroclus():
         "names_source": "https://ssd-api.jpl.nasa.gov/sbdb.api?sstr=617&sat=1", "elements_source": HORIZONS,
         "physical_source": HORIZONS, "moons": [moon]}
     validate("patroclus", snapshot)
-    paths("patroclus")[0].write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_text(paths("patroclus")[0], json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n")
 
 
 def refresh(system, element_rows, physical_rows):
@@ -384,16 +414,21 @@ def refresh(system, element_rows, physical_rows):
     chosen = {}
     for code, candidates in by_code.items():
         preferred = config.get("prefer", {}).get(code)
-        matches = [r for r in candidates if r[4] == preferred]
-        require(len(candidates) == 1 or len(matches) == 1,
-                f"{planet} {code}: duplicate rows need an explicit ephemeris preference")
-        chosen[code] = matches[0] if matches else candidates[0]
+        if preferred is not None:
+            matches = [r for r in candidates if r[4] == preferred]
+            require(len(matches) == 1,
+                    f"{planet} {code}: preferred ephemeris {preferred} not uniquely matched")
+            chosen[code] = matches[0]
+        else:
+            require(len(candidates) == 1,
+                    f"{planet} {code}: duplicate rows need an explicit ephemeris preference")
+            chosen[code] = candidates[0]
     # Keep JPL's table order, which lists each solution's moons together.
     moons = [moon_record(system, r, physical) for r in rows if chosen[int(r[3])] is r]
     data_path, _ = paths(system)
     if system == "jupiter":
         # The Jovian snapshot predates this tool; preserve its reviewed date.
-        checked = json.loads(data_path.read_text())["checked"] if data_path.exists() else date.today().isoformat()
+        checked = json.loads(data_path.read_text(encoding="utf-8"))["checked"] if data_path.exists() else date.today().isoformat()
     else:
         checked = date.today().isoformat()
     snapshot = {"schema": 1, "checked": checked,
@@ -401,7 +436,7 @@ def refresh(system, element_rows, physical_rows):
         "names_source": "https://ssd.jpl.nasa.gov/sats/discovery.html",
         "elements_source": ELEMENTS, "physical_source": PHYSICAL, "moons": moons}
     validate(system, snapshot)
-    data_path.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_text(data_path, json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n")
 
 
 def require(condition, message):
@@ -432,10 +467,16 @@ def validate(system, snapshot):
         require(m["code"] != planet_center, f"{name}: code collides with the planet center")
         require(m["frame"] in config["frames"] and m["epoch_tdb"] in config["epochs"],
                 f"{name}: unexpected frame or epoch")
-        require(m["a_km"] > 0 and 0 <= m["eccentricity"] < config["max_e"] and 0 <= m["inclination_deg"] <= 180,
+        for key in ("a_km", "eccentricity", "periapsis_deg", "mean_anomaly_deg", "inclination_deg", "node_deg", "period_days"):
+            val = m.get(key)
+            require(isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val),
+                    f"{name}: {key} must be finite")
+        require(m["a_km"] > 0 and 0 <= m["eccentricity"] < config["max_e"] and 0 <= m["inclination_deg"] <= 180 and m["period_days"] > 0,
                 f"{name}: orbital elements out of range")
         if m["frame"] in ("Laplace", "equatorial"):
-            require(0 <= m["pole_ra_deg"] < 360 and -90 <= m["pole_dec_deg"] <= 90,
+            require(isinstance(m["pole_ra_deg"], (int, float)) and isinstance(m["pole_dec_deg"], (int, float))
+                    and math.isfinite(m["pole_ra_deg"]) and math.isfinite(m["pole_dec_deg"])
+                    and 0 <= m["pole_ra_deg"] < 360 and -90 <= m["pole_dec_deg"] <= 90,
                     f"{name}: reference-plane pole out of range")
         else:
             require(m["pole_ra_deg"] is None and m["pole_dec_deg"] is None,
@@ -445,7 +486,9 @@ def validate(system, snapshot):
             require((m[value] is None) == (m[quality] == "unknown"),
                     f"{name}: {value} presence must match {quality}")
             if m[value] is not None:
-                require(m[value] > 0, f"{name}: {value} must be positive")
+                require(isinstance(m[value], (int, float)) and not isinstance(m[value], bool)
+                        and math.isfinite(m[value]) and m[value] > 0,
+                        f"{name}: {value} must be finite and positive")
         require(m["mass_quality"] != "unknown" or not is_major(m), f"{name}: a major moon needs a mass")
 
 
@@ -477,14 +520,14 @@ def main():
             refresh(system, element_rows, physical_rows)
     for system in systems:
         data_path, generated = paths(system)
-        snapshot = json.loads(data_path.read_text())
+        snapshot = json.loads(data_path.read_text(encoding="utf-8"))
         validate(system, snapshot)
         output = generate(system, snapshot)
         if args.check:
-            if not generated.exists() or generated.read_text() != output:
+            if not generated.exists() or generated.read_text(encoding="utf-8") != output:
                 raise SystemExit(f"stale {system} C data; run python3 tools/satellite_catalog.py --system {system}")
         else:
-            generated.write_text(output)
+            atomic_write_text(generated, output)
         print(f"{SYSTEMS[system]['adjective']} catalog OK: {len(snapshot['moons'])} moons, snapshot {snapshot['checked']}")
 
 

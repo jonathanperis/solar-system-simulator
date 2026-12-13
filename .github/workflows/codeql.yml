@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: codeql-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   analyze:
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [actions, c-cpp, javascript-typescript]
+        language: [actions, c-cpp, javascript-typescript, python]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -50,11 +50,17 @@ jobs:
           platform: native
       # Vendored third-party code (src/render/third_party/stb_image.h) is not
       # ours to triage. For C/C++ built in manual mode, paths-ignore has no
-      # effect, so compile the one object that includes it before CodeQL
-      # starts tracing; the traced make below reuses it and never sees stb.
+      # effect, so compile the dedicated third-party implementation object
+      # before CodeQL starts tracing; the traced make below reuses it while
+      # still analyzing our first-party src/render/image_decode.c wrapper.
       - name: Pre-build vendored third-party object outside analysis
         if: matrix.language == 'c-cpp'
-        run: make build/src/render/image_decode.o
+        run: |
+          if [ -f src/render/third_party/stb_image_impl.c ]; then
+            make build/src/render/third_party/stb_image_impl.o
+          else
+            make build/src/render/image_decode.o
+          fi
       - uses: github/codeql-action/init@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
         with:
           languages: ${{ matrix.language }}

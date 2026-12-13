@@ -8,6 +8,7 @@ the legacy redirects, and the markers that should not disappear in visual edits.
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -18,6 +19,10 @@ from pathlib import Path
 from typing import NoReturn
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import WASM_BUNDLE_FILES
 
 
 SITE_ORIGIN = "https://jonathanperis.dev"
@@ -42,7 +47,7 @@ ATLAS_BODY_ANCHORS = ["sun", "mercury", "venus", "earth", "moon", "mars", "phobo
 ATLAS_BODY_ANCHORS += ["saturn", "uranus", "neptune", "pluto", "ceres", "eris", "haumea", "makemake", "didymos", "patroclus"]
 # Every simulated body has a catalog row anchor (catalog/index.html#slug).
 for catalog in ("jovian", "saturnian", "uranian", "neptunian", "plutonian", "didymos", "patroclus"):
-    ATLAS_BODY_ANCHORS += [moon["slug"] for moon in json.loads((Path(__file__).resolve().parents[1] / f"data/{catalog}_moons.json").read_text())["moons"]]
+    ATLAS_BODY_ANCHORS += [moon["slug"] for moon in json.loads((Path(__file__).resolve().parents[1] / f"data/{catalog}_moons.json").read_text(encoding="utf-8"))["moons"]]
 
 
 class ReferenceParser(HTMLParser):
@@ -202,12 +207,22 @@ def check_page_security(route: str, html: str) -> None:
             (resources[0][1].get("http-equiv") or "").lower() != "content-security-policy":
         fail(f"{route} must start <head> with its Content-Security-Policy meta tag")
     policy = resources[0][1].get("content") or ""
-    directives = {part.split()[0]: part.split()[1:] for part in policy.split(";") if part.split()}
+    directives: dict[str, list[str]] = {}
+    for part in policy.split(";"):
+        tokens = part.split()
+        if not tokens:
+            continue
+        name = tokens[0].lower()
+        if name in directives:
+            fail(f"{route} CSP contains duplicate directive {name}")
+        directives[name] = [token.lower() for token in tokens[1:]]
     for name in ("default-src", "script-src", "style-src", "object-src"):
         if name not in directives:
             fail(f"{route} CSP lacks {name}")
-    if any(token in {"'unsafe-inline'", "'unsafe-eval'"} for sources in directives.values() for token in sources):
-        fail(f"{route} CSP must not allow unsafe-inline or unsafe-eval")
+    if any(token in {"'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'"} for sources in directives.values() for token in sources):
+        fail(f"{route} CSP must not allow unsafe-inline, unsafe-eval or unsafe-hashes")
+    if any(token == "data:" or token.startswith("data:") for token in directives["script-src"]):
+        fail(f"{route} CSP script-src must not allow data: sources")
     # Wildcards are rejected everywhere except Google's documented GA4
     # collection subdomains, which rotate by region and so cannot be listed
     # exactly. They are allowed only in the two fetch directives analytics uses
@@ -281,6 +296,22 @@ def check_legacy_redirects(dist: Path) -> None:
 SOCIAL_IMAGE = SITE_ORIGIN + BASE_PATH + "social-preview.png"
 
 
+def check_svg_static(dist: Path) -> None:
+    """Every published .svg or .svgz file must stay static shapes with no active content."""
+    for svg_path in sorted(p for p in dist.rglob("*") if p.is_file() and p.suffix.lower() in {".svg", ".svgz"}):
+        rel = svg_path.relative_to(dist).as_posix()
+        raw = svg_path.read_bytes()
+        if svg_path.suffix.lower() == ".svgz":
+            try:
+                text = gzip.decompress(raw).decode("utf-8", errors="replace")
+            except OSError as exc:
+                fail(f"{rel} is not valid gzip SVGZ: {exc}")
+        else:
+            text = raw.decode("utf-8", errors="replace")
+        if SVG_ACTIVE_CONTENT.search(text):
+            fail(f"{rel} must stay static shapes: no scripts, handlers, links or external resources")
+
+
 def check_site_images(dist: Path) -> None:
     """Link previews need the 1200×630 PNG card; browsers and iOS need the icon set
     (rendered by tools/site_images.mjs from docs/public/favicon.svg)."""
@@ -295,8 +326,30 @@ def check_site_images(dist: Path) -> None:
     for name in ("favicon.svg", "favicon-32x32.png", "apple-touch-icon.png"):
         if not (dist / name).is_file():
             fail(f"missing {name}; run tools/site_images.mjs")
-    if SVG_ACTIVE_CONTENT.search((dist / "favicon.svg").read_text(encoding="utf-8", errors="replace")):
-        fail("favicon.svg must stay static shapes: no scripts, handlers, links or external resources")
+    check_svg_static(dist)
+
+
+def check_runtime_assets(dist: Path, repo_root: Path | None = None) -> None:
+    """Verify all compiled WASM companions, textures, belt/sky binaries, and page stills."""
+    root = repo_root or Path(__file__).resolve().parents[1]
+    for name in WASM_BUNDLE_FILES:
+        path = dist / "wasm" / name
+        if not path.is_file() or path.stat().st_size == 0:
+            fail(f"missing or empty WebAssembly runtime asset: wasm/{name}")
+    textures_src = root / "assets" / "textures"
+    for src in sorted(p for p in textures_src.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".png"}):
+        dst = dist / "textures" / src.name
+        if not dst.is_file() or dst.stat().st_size == 0:
+            fail(f"missing or empty texture asset: textures/{src.name}")
+    for rel in ("belt/small_bodies.bin", "sky/stars_faint.bin", "about-view.jpg", "about-sky.jpg"):
+        dst = dist / rel
+        if not dst.is_file() or dst.stat().st_size == 0:
+            fail(f"missing or empty site asset: {rel}")
+    lessons_src = root / "docs" / "public" / "lessons"
+    for src in sorted(lessons_src.glob("*.jpg")):
+        dst = dist / "lessons" / src.name
+        if not dst.is_file() or dst.stat().st_size == 0:
+            fail(f"missing or empty lesson preview: lessons/{src.name}")
 
 
 PREVIEW_MARKERS = (f'property="og:image" content="{SOCIAL_IMAGE}"', 'name="twitter:card" content="summary_large_image"',
@@ -326,10 +379,12 @@ def main(argv: list[str]) -> int:
     check_site_images(dist)
     check_astro_generated(dist)
     check_not_found_page(dist)
-    for page in sorted(dist.rglob("*.html")):
+    check_internal_references(dist, "404.html", read_route(dist, "404.html"))
+    for page in sorted(p for p in dist.rglob("*") if p.is_file() and p.suffix.lower() in {".html", ".htm"}):
+        rel = page.relative_to(dist).as_posix()
         html = page.read_text(encoding="utf-8", errors="replace")
-        check_page_security(page.relative_to(dist).as_posix(), html)
-        check_preview_tags(page.relative_to(dist).as_posix(), html)
+        check_page_security(rel, html)
+        check_preview_tags(rel, html)
     check_public_sources(Path(__file__).resolve().parents[1] / "docs" / "public")
 
     analytics_id = os.environ.get("PUBLIC_GA_ID", "")
@@ -374,13 +429,14 @@ def main(argv: list[str]) -> int:
             for marker in FOOTER_MARKERS:
                 if marker not in html:
                     fail(f"{route} missing footer marker: {marker}")
-    for extension in ("js", "wasm"):
-        if not (dist / "wasm" / f"solar-system-simulator.{extension}").is_file():
-            fail(f"missing WebAssembly runtime asset: {extension}")
+    check_runtime_assets(dist)
     redirect = read_route(dist, "wasm/solar-system-simulator.html")
     if "http-equiv=\"refresh\"" not in redirect or f'url={BASE_PATH}"' not in redirect:
         fail("legacy WebAssembly HTML URL must redirect to the Astro simulator")
+    check_internal_references(dist, "wasm/solar-system-simulator.html", redirect)
     check_legacy_redirects(dist)
+    for old in LEGACY_REDIRECTS:
+        check_internal_references(dist, f"{old}/index.html", read_route(dist, f"{old}/index.html"))
 
     print(f"Docs routes OK in {dist}")
     return 0

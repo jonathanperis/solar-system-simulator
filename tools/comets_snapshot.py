@@ -16,9 +16,14 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import sys
 import time
 from urllib.parse import urlencode
 from urllib.request import urlopen
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import atomic_write_text
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data/comets_snapshot.json"
@@ -221,7 +226,7 @@ def refresh():
         "bodies": bodies,
     }
     validate(snapshot)
-    DATA.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+    atomic_write_text(DATA, json.dumps(snapshot, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
     return snapshot
 
 
@@ -344,7 +349,7 @@ def main(argv=None):
         snapshot = refresh()
     else:
         try:
-            snapshot = json.loads(DATA.read_text())
+            snapshot = json.loads(DATA.read_text(encoding="utf-8"))
             validate(snapshot)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             raise SystemExit(f"comets snapshot check failed: {exc}") from exc
