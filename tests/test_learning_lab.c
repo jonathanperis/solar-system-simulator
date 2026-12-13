@@ -1,4 +1,5 @@
 #include "require_assert.h"
+#include "test_helpers.h"
 
 #include <assert.h>
 #include <math.h>
@@ -47,7 +48,7 @@ static double circular_error(int steps, PhysicsIntegrator method, double *energy
     assert(lesson_create(LESSON_CIRCULAR, 1.0, &system));
     double initial_energy = physics_diagnostics(&system).total_energy_j;
     double omega = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG / pow(SOLAR_AU_METERS, 3));
-    double duration = 0.25 * 2.0 * acos(-1.0) / omega;
+    double duration = 0.25 * 2.0 * TEST_PI / omega;
     for (int i = 0; i < steps; ++i) physics_step_with_integrator(system.bodies, system.body_count, duration / steps, method);
     /* A quarter prograde orbit from +X reaches ecliptic +Y, simulation -Z. */
     Vec3d expected = {0, 0, -SOLAR_AU_METERS};

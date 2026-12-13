@@ -8,12 +8,17 @@
 _Static_assert(SOLAR_CORE_SCENE_BODY_COUNT == 36, "main scene has 36 bodies");
 _Static_assert(SOLAR_CORE_SCENE_BODY_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY, "main scene must fit the body array");
 _Static_assert(SOLAR_FAMILY_SCENE_PLANET_COUNT + SOLAR_JOVIAN_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY &&
+    SOLAR_FAMILY_SCENE_PLANET_COUNT + SOLAR_SATURNIAN_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY &&
     SOLAR_FAMILY_SCENE_PLANET_COUNT + SOLAR_URANIAN_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY &&
-    SOLAR_FAMILY_SCENE_PLANET_COUNT + SOLAR_NEPTUNIAN_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY,
+    SOLAR_FAMILY_SCENE_PLANET_COUNT + SOLAR_NEPTUNIAN_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY &&
+    SOLAR_FAMILY_SCENE_PLANET_COUNT + 1 + SOLAR_PLUTONIAN_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY &&
+    SOLAR_FAMILY_SCENE_PLANET_COUNT + 1 + SOLAR_DIDYMOS_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY &&
+    SOLAR_FAMILY_SCENE_PLANET_COUNT + 1 + SOLAR_PATROCLUS_MOON_COUNT <= SOLAR_SYSTEM_BODY_CAPACITY,
     "every family scene must fit the body array");
 
-/* Body is ~136 bytes, so it is passed by const pointer and copied once into
- * the array instead of being copied again into the parameter. */
+/* Body is ~168 bytes on 64-bit platforms (160 bytes on wasm32), so it is passed
+ * by const pointer and copied once into the array instead of being copied again
+ * into the parameter. */
 bool solar_system_append(SolarSystem *system, const Body *body)
 {
     if (system->body_count >= SOLAR_SYSTEM_BODY_CAPACITY) return false;
@@ -444,6 +449,7 @@ static void set_oblateness(Body *body)
         body->j2 = table[i].j2;
         body->j2_radius_m = table[i].radius_m;
         body->pole = orbit_icrf_direction(table[i].ra_deg, table[i].dec_deg);
+        break;
     }
 }
 
@@ -481,6 +487,7 @@ static Body small_body_at_epoch(Body (*factory)(void), int code)
 static void append_moons(SolarSystem *system, size_t planet_index, bool major_only)
 {
     const SatelliteCatalog *catalog = satellite_catalog_for(system->bodies[planet_index].id);
+    if (!catalog) return;
     /* Moons outside a binary companion's orbit circle the pair, not the
      * primary: they start around the pair's barycenter with its total mass.
      * The parent ID stays the primary's. Major moons come first, so the
@@ -488,21 +495,32 @@ static void append_moons(SolarSystem *system, size_t planet_index, bool major_on
     Body center = system->bodies[planet_index];
     for (int pass = 0; pass < 2; ++pass) {
         for (size_t i = 0; i < catalog->count; ++i) {
-            if (catalog->moons[i].major != (pass == 0)) continue;
+            const SatelliteDefinition *d = &catalog->moons[i];
+            if (d->major != (pass == 0)) continue;
             /* A dated moon takes its real state relative to the primary's
-             * centre (SPEC A92); only undated moons use mean elements. */
-            Vec3d r, v;
-            bool dated = scene_epoch_state(catalog->moons[i].code, &r, &v);
-            Body moon = satellite_create(&catalog->moons[i], pass == 0 || dated ? &system->bodies[planet_index] : &center);
-            if (dated) set_relative_state(&moon, &system->bodies[planet_index], r, v);
-            (void)solar_system_append(system, &moon);
+             * centre (SPEC A92); skip the redundant Kepler solve when a pinned
+             * epoch state is available, and use mean elements only for undated moons. */
             const Body *primary = &system->bodies[planet_index];
+            Vec3d r, v;
+            Body moon;
+            if (scene_epoch_state(d->code, &r, &v)) {
+                double mass = d->gm_km3_s2 * 1e9 / SOLAR_G;
+                moon = body_create_identified(d->name, BODY_KIND_MOON, (BodyId)d->code, primary->id,
+                    mass, d->radius_km * 1000.0,
+                    vec3d_add(primary->position_m, r), vec3d_add(primary->velocity_mps, v), false);
+                moon.mass_quality = d->mass_quality;
+                moon.radius_quality = d->radius_quality;
+                moon.group = d->group;
+            } else {
+                moon = satellite_create(d, pass == 0 ? primary : &center);
+            }
+            (void)solar_system_append(system, &moon);
             if (pass == 0 && moon.mass_kg > SOLAR_BINARY_MASS_RATIO * primary->mass_kg) {
                 double total = center.mass_kg + moon.mass_kg;
                 center.position_m = vec3d_scale(vec3d_add(vec3d_scale(center.position_m, center.mass_kg),
-                    vec3d_scale(moon.position_m, moon.mass_kg)), 1 / total);
+                    vec3d_scale(moon.position_m, moon.mass_kg)), 1.0 / total);
                 center.velocity_mps = vec3d_scale(vec3d_add(vec3d_scale(center.velocity_mps, center.mass_kg),
-                    vec3d_scale(moon.velocity_mps, moon.mass_kg)), 1 / total);
+                    vec3d_scale(moon.velocity_mps, moon.mass_kg)), 1.0 / total);
                 center.mass_kg = total;
             }
         }
@@ -532,14 +550,16 @@ SolarSystem solar_system_create_current(void)
         (void)solar_system_append(&system, &planet);
     }
     Body earth = planet_at_epoch(solar_system_create_earth_at_perihelion, 2);
+    size_t earth_index = system.body_count;
     (void)solar_system_append(&system, &earth);
-    append_dated_moon(&system, solar_system_create_moon_at_perigee_near_earth(&earth), 3);
-    place_family_barycenter(&system, 3);
+    append_dated_moon(&system, solar_system_create_moon_at_perigee_near_earth(&earth), earth_index);
+    place_family_barycenter(&system, earth_index);
     Body mars = planet_at_epoch(solar_system_create_mars_at_perihelion, 3);
+    size_t mars_index = system.body_count;
     (void)solar_system_append(&system, &mars);
-    append_dated_moon(&system, solar_system_create_phobos_at_periareion_near_mars(&mars), 5);
-    append_dated_moon(&system, solar_system_create_deimos_at_periareion_near_mars(&mars), 5);
-    place_family_barycenter(&system, 5);
+    append_dated_moon(&system, solar_system_create_phobos_at_periareion_near_mars(&mars), mars_index);
+    append_dated_moon(&system, solar_system_create_deimos_at_periareion_near_mars(&mars), mars_index);
+    place_family_barycenter(&system, mars_index);
     Body vesta = small_body_at_epoch(solar_system_create_vesta_at_perihelion, BODY_ID_VESTA);
     (void)solar_system_append(&system, &vesta);
     /* Each giant planet carries only its major moons here. */
@@ -660,7 +680,7 @@ Body solar_system_create_patroclus_at_perihelion(void)
      * prograde perihelion velocity (perpendicular to the radius). */
     double q = SOLAR_PATROCLUS_SEMI_MAJOR_AXIS_M * (1 - SOLAR_PATROCLUS_ECCENTRICITY);
     double v = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * (2 / q - 1 / SOLAR_PATROCLUS_SEMI_MAJOR_AXIS_M));
-    double longitude = acos(-1.0) * 2.0 / 3.0;
+    double longitude = SOLAR_PI * 2.0 / 3.0;
     Body patroclus = body_create_identified("Patroclus", BODY_KIND_ASTEROID, BODY_ID_PATROCLUS, BODY_ID_SUN,
         SOLAR_PATROCLUS_MASS_KG, SOLAR_PATROCLUS_RADIUS_M, ecliptic_plane(q * cos(longitude), q * sin(longitude)),
         ecliptic_plane(-v * sin(longitude), v * cos(longitude)), false);
@@ -688,8 +708,10 @@ bool solar_system_create_family(BodyId primary, SolarSystem *result)
     int planet_index = solar_system_family_planet_index(primary);
     if (planet_index < 0) return false;
     /* The same epoch states as the main scene, without the other planets'
-     * moons: their pull on a distant family is negligible and leaving them
-     * out keeps the largest scene affordable (SPEC A82). */
+     * moons: their pull on a distant family is negligible (~1e-12 m/s^2) and
+     * leaving them out keeps the largest scene affordable (SPEC A82).
+     * Non-primary planets keep their planet-only masses (unlike experiment.c's
+     * system GMs) so physical inspector masses remain uniform across scenes. */
     SolarSystem system = solar_system_create_sun_only();
     Body (*const planets[])(void) = {solar_system_create_mercury_at_perihelion, solar_system_create_venus_at_perihelion,
         solar_system_create_earth_at_perihelion, solar_system_create_mars_at_perihelion,

@@ -49,8 +49,13 @@ typedef bool (*SolarEventCallback)(const SolarEvent *event, void *user_data);
 const char *solar_event_type_name(SolarEventType type);
 
 /* Scans `days` forward from the 2026-06-09 core scene using fixed 15-second
- * Velocity-Verlet steps (matching solar-lab and the live simulator). Geometry
- * is sampled at every whole calendar minute (60 s).
+ * Velocity-Verlet steps (matching solar-lab and the live simulator). Lunar and
+ * Venus phases, Galilean shadow transits, and lunar eclipses are sampled every
+ * whole calendar minute (60 s); planetary oppositions and conjunctions are
+ * sampled every 15 minutes (900 s).
+ * Event timestamps are geometric (no light-time delay, ~35-53 min earlier than
+ * Earth-observed Jupiter transit tables) so they align with the simulator's
+ * instantaneous geometric sky.
  * Note (SPEC A93): this simulation integrates fixed-Sun Newtonian gravity
  * plus planetary J2 without relativity or tides, so event instants drift
  * gradually from JPL Horizons ephemerides over multi-year runs.
@@ -64,9 +69,10 @@ bool solar_events_collect(double days, SolarEvent *out, size_t capacity, size_t 
 bool solar_event_sky_geometry(const SolarSystem *system, size_t body_index, size_t earth_index,
     size_t star_index, SolarSkyGeometry *out);
 
-/* Tests whether `caster`'s umbra intersects `receiver`'s disc and is on the
- * hemisphere facing `observer`. Sets `*miss_ratio` = miss / receiver_radius
- * and `*observer_cosine` = dot(surface_normal, dir_to_observer). */
+/* Tests whether `caster`'s umbral cone (projected along `star -> caster`)
+ * intersects `receiver`'s disc. Sets `*miss_ratio` = miss / receiver_radius
+ * (distance of receiver centre from the shadow axis) and `*observer_cosine` =
+ * dot(surface_normal, dir_to_observer) at the eclipsed point on `receiver`. */
 bool solar_event_umbra_transit(const Body *receiver, const Body *caster, const Body *star,
     const Body *observer, double *miss_ratio, double *observer_cosine);
 

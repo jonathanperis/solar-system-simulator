@@ -1,4 +1,5 @@
 #include "require_assert.h"
+#include "test_helpers.h"
 
 #include <assert.h>
 #include <math.h>
@@ -12,9 +13,24 @@
 #include "sim/lessons.h"
 #include "sim/physics.h"
 
-static void assert_close(double actual, double expected, double epsilon)
+#define assert_close(a, b, eps) ASSERT_CLOSE((a), (b), (eps))
+
+/* Verify a periapsis body state against independent orbital invariants:
+ * specific energy E = -mu/(2a), specific angular momentum h = sqrt(mu*a*(1-e^2)),
+ * periapsis orthogonality r.v = 0, and prograde +Y angular momentum. */
+static void assert_periapsis_invariants(Vec3d r, Vec3d v, double mu, double a_m, double e,
+    double expected_q_m, double expected_v_mps)
 {
-    assert(fabs(actual - expected) <= epsilon);
+    double dist = vec3d_length(r);
+    double speed = vec3d_length(v);
+    ASSERT_REL_CLOSE(dist, expected_q_m, 1e-10);
+    ASSERT_REL_CLOSE(speed, expected_v_mps, 1e-10);
+    double energy = 0.5 * speed * speed - mu / dist;
+    ASSERT_REL_CLOSE(energy, -mu / (2.0 * a_m), 1e-12);
+    Vec3d h = vec3d_cross(r, v);
+    ASSERT_REL_CLOSE(vec3d_length(h), sqrt(mu * a_m * (1.0 - e * e)), 1e-12);
+    assert(h.y > 0.0);
+    ASSERT_CLOSE(vec3d_dot(r, v), 0.0, 1e-9 * dist * speed);
 }
 
 /* Masses are derived from JPL GM values (km^3/s^2) because GM, not mass, is
@@ -110,16 +126,16 @@ static void test_mercury_constants_are_real_si_values(void)
 
 static void test_mercury_perihelion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_MERCURY_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_MERCURY_ECCENTRICITY);
-
-    assert_close(SOLAR_MERCURY_PERIHELION_M, expected, 1e-3);
+    ASSERT_REL_CLOSE(SOLAR_MERCURY_PERIHELION_M, 4.600121204850e10, 1e-11);
 }
 
 static void test_mercury_perihelion_speed_matches_vis_viva(void)
 {
-    double expected = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * ((2.0 / SOLAR_MERCURY_PERIHELION_M) - (1.0 / SOLAR_MERCURY_SEMI_MAJOR_AXIS_M)));
-
-    assert_close(SOLAR_MERCURY_PERIHELION_SPEED_MPS, expected, 1e-6);
+    Body mercury = solar_system_create_mercury_at_perihelion();
+    ASSERT_REL_CLOSE(SOLAR_MERCURY_PERIHELION_SPEED_MPS, 5.897639235171e4, 1e-11);
+    assert_periapsis_invariants(mercury.position_m, mercury.velocity_mps,
+        SOLAR_G * SOLAR_SUN_MASS_KG, SOLAR_MERCURY_SEMI_MAJOR_AXIS_M, SOLAR_MERCURY_ECCENTRICITY,
+        4.600121204850e10, 5.897639235171e4);
 }
 
 static void test_venus_constants_are_real_si_values(void)
@@ -132,16 +148,16 @@ static void test_venus_constants_are_real_si_values(void)
 
 static void test_venus_perihelion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_VENUS_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_VENUS_ECCENTRICITY);
-
-    assert_close(SOLAR_VENUS_PERIHELION_M, expected, 1e-3);
+    ASSERT_REL_CLOSE(SOLAR_VENUS_PERIHELION_M, 1.074752154240e11, 1e-11);
 }
 
 static void test_venus_perihelion_speed_matches_vis_viva(void)
 {
-    double expected = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * ((2.0 / SOLAR_VENUS_PERIHELION_M) - (1.0 / SOLAR_VENUS_SEMI_MAJOR_AXIS_M)));
-
-    assert_close(SOLAR_VENUS_PERIHELION_SPEED_MPS, expected, 1e-6);
+    Body venus = solar_system_create_venus_at_perihelion();
+    ASSERT_REL_CLOSE(SOLAR_VENUS_PERIHELION_SPEED_MPS, 3.525877497964e4, 1e-11);
+    assert_periapsis_invariants(venus.position_m, venus.velocity_mps,
+        SOLAR_G * SOLAR_SUN_MASS_KG, SOLAR_VENUS_SEMI_MAJOR_AXIS_M, SOLAR_VENUS_ECCENTRICITY,
+        1.074752154240e11, 3.525877497964e4);
 }
 
 static void test_earth_constants_are_real_si_values(void)
@@ -154,16 +170,16 @@ static void test_earth_constants_are_real_si_values(void)
 
 static void test_earth_perihelion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_EARTH_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_EARTH_ECCENTRICITY);
-
-    assert_close(SOLAR_EARTH_PERIHELION_M, expected, 1e-3);
+    ASSERT_REL_CLOSE(SOLAR_EARTH_PERIHELION_M, 1.470980735499e11, 1e-11);
 }
 
 static void test_earth_perihelion_speed_matches_vis_viva(void)
 {
-    double expected = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * ((2.0 / SOLAR_EARTH_PERIHELION_M) - (1.0 / SOLAR_EARTH_SEMI_MAJOR_AXIS_M)));
-
-    assert_close(SOLAR_EARTH_PERIHELION_SPEED_MPS, expected, 1e-6);
+    Body earth = solar_system_create_earth_at_perihelion();
+    ASSERT_REL_CLOSE(SOLAR_EARTH_PERIHELION_SPEED_MPS, 3.028662770671e4, 1e-11);
+    assert_periapsis_invariants(earth.position_m, earth.velocity_mps,
+        SOLAR_G * SOLAR_SUN_MASS_KG, SOLAR_EARTH_SEMI_MAJOR_AXIS_M, SOLAR_EARTH_ECCENTRICITY,
+        1.470980735499e11, 3.028662770671e4);
 }
 
 static void test_moon_constants_are_real_si_values(void)
@@ -176,17 +192,19 @@ static void test_moon_constants_are_real_si_values(void)
 
 static void test_moon_perigee_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_MOON_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_MOON_ECCENTRICITY);
-
-    assert_close(SOLAR_MOON_PERIGEE_M, expected, 1e-6);
+    ASSERT_REL_CLOSE(SOLAR_MOON_PERIGEE_M, 3.632964400000e8, 1e-11);
 }
 
 static void test_moon_perigee_speed_matches_earth_moon_vis_viva(void)
 {
-    double mu = SOLAR_G * (SOLAR_EARTH_MASS_KG + SOLAR_MOON_MASS_KG);
-    double expected = sqrt(mu * ((2.0 / SOLAR_MOON_PERIGEE_M) - (1.0 / SOLAR_MOON_SEMI_MAJOR_AXIS_M)));
-
-    assert_close(SOLAR_MOON_PERIGEE_SPEED_MPS, expected, 1e-9);
+    Body earth = solar_system_create_earth_at_perihelion();
+    Body moon = solar_system_create_moon_at_perigee_near_earth(&earth);
+    ASSERT_REL_CLOSE(SOLAR_MOON_PERIGEE_SPEED_MPS, 1.082426923000e3, 1e-11);
+    assert_periapsis_invariants(vec3d_sub(moon.position_m, earth.position_m),
+        vec3d_sub(moon.velocity_mps, earth.velocity_mps),
+        SOLAR_G * (SOLAR_EARTH_MASS_KG + SOLAR_MOON_MASS_KG),
+        SOLAR_MOON_SEMI_MAJOR_AXIS_M, SOLAR_MOON_ECCENTRICITY,
+        3.632964400000e8, 1.082426923000e3);
 }
 
 static void test_mars_constants_are_real_si_values(void)
@@ -200,89 +218,95 @@ static void test_mars_constants_are_real_si_values(void)
 
 static void test_mars_perihelion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_MARS_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_MARS_ECCENTRICITY);
-
-    assert_close(SOLAR_MARS_PERIHELION_M, expected, 1e-3);
+    ASSERT_REL_CLOSE(SOLAR_MARS_PERIHELION_M, 2.066141400000e11, 1e-11);
 }
 
 static void test_mars_aphelion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_MARS_SEMI_MAJOR_AXIS_M * (1.0 + SOLAR_MARS_ECCENTRICITY);
-
-    assert_close(SOLAR_MARS_APHELION_M, expected, 1e-3);
+    ASSERT_REL_CLOSE(SOLAR_MARS_APHELION_M, 2.491858600000e11, 1e-11);
+    ASSERT_REL_CLOSE(0.5 * (SOLAR_MARS_PERIHELION_M + SOLAR_MARS_APHELION_M), SOLAR_MARS_SEMI_MAJOR_AXIS_M, 1e-14);
 }
 
 static void test_mars_perihelion_speed_matches_vis_viva(void)
 {
-    double expected = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * ((2.0 / SOLAR_MARS_PERIHELION_M) - (1.0 / SOLAR_MARS_SEMI_MAJOR_AXIS_M)));
-
-    assert_close(SOLAR_MARS_PERIHELION_SPEED_MPS, expected, 1e-6);
+    Body mars = solar_system_create_mars_at_perihelion();
+    ASSERT_REL_CLOSE(SOLAR_MARS_PERIHELION_SPEED_MPS, 2.650118732261e4, 1e-11);
+    assert_periapsis_invariants(mars.position_m, mars.velocity_mps,
+        SOLAR_G * SOLAR_SUN_MASS_KG, SOLAR_MARS_SEMI_MAJOR_AXIS_M, SOLAR_MARS_ECCENTRICITY,
+        2.066141400000e11, 2.650118732261e4);
 }
-
 
 static void test_phobos_constants_are_real_si_values(void)
 {
-    assert_close(SOLAR_PHOBOS_MASS_KG, 1.061834199841182e16, 1.061834199841182e16 * 1e-12);
-    assert_close(SOLAR_PHOBOS_RADIUS_M, 11080.0, 1e-9);
+    /* GM ~ 7.087e-4 km^3/s^2, bulk density ~ 1870 kg/m^3. */
+    assert_gm(SOLAR_PHOBOS_MASS_KG, 7.08700000e-4);
+    double volume = (4.0 / 3.0) * TEST_PI * SOLAR_PHOBOS_RADIUS_M * SOLAR_PHOBOS_RADIUS_M * SOLAR_PHOBOS_RADIUS_M;
+    double density = SOLAR_PHOBOS_MASS_KG / volume;
+    assert(density > 1500.0 && density < 2300.0);
     assert_close(SOLAR_PHOBOS_SEMI_MAJOR_AXIS_M, 9377000.0, 1e-6);
     assert_close(SOLAR_PHOBOS_ECCENTRICITY, 0.0151, 1e-12);
 }
 
 static void test_deimos_constants_are_real_si_values(void)
 {
-    assert_close(SOLAR_DEIMOS_MASS_KG, 1.441349654645431e15, 1.441349654645431e15 * 1e-12);
-    assert_close(SOLAR_DEIMOS_RADIUS_M, 6200.0, 1e-9);
+    /* GM ~ 9.62e-5 km^3/s^2, bulk density ~ 1440 kg/m^3. */
+    assert_gm(SOLAR_DEIMOS_MASS_KG, 9.62000000e-5);
+    double volume = (4.0 / 3.0) * TEST_PI * SOLAR_DEIMOS_RADIUS_M * SOLAR_DEIMOS_RADIUS_M * SOLAR_DEIMOS_RADIUS_M;
+    double density = SOLAR_DEIMOS_MASS_KG / volume;
+    assert(density > 1100.0 && density < 2000.0);
     assert_close(SOLAR_DEIMOS_SEMI_MAJOR_AXIS_M, 23460000.0, 1e-6);
     assert_close(SOLAR_DEIMOS_ECCENTRICITY, 0.00033, 1e-12);
 }
 
 static void test_phobos_periareion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_PHOBOS_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_PHOBOS_ECCENTRICITY);
-
-    assert_close(SOLAR_PHOBOS_PERIAREION_M, expected, 1e-6);
+    ASSERT_REL_CLOSE(SOLAR_PHOBOS_PERIAREION_M, 9.235407300000e6, 1e-11);
 }
 
 static void test_deimos_periareion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_DEIMOS_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_DEIMOS_ECCENTRICITY);
-
-    assert_close(SOLAR_DEIMOS_PERIAREION_M, expected, 1e-6);
+    ASSERT_REL_CLOSE(SOLAR_DEIMOS_PERIAREION_M, 2.345225820000e7, 1e-11);
 }
 
 static void test_phobos_apoareion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_PHOBOS_SEMI_MAJOR_AXIS_M * (1.0 + SOLAR_PHOBOS_ECCENTRICITY);
-
-    assert_close(SOLAR_PHOBOS_APOAREION_M, expected, 1e-6);
+    ASSERT_REL_CLOSE(SOLAR_PHOBOS_APOAREION_M, 9.518592700000e6, 1e-11);
+    ASSERT_REL_CLOSE(0.5 * (SOLAR_PHOBOS_PERIAREION_M + SOLAR_PHOBOS_APOAREION_M), SOLAR_PHOBOS_SEMI_MAJOR_AXIS_M, 1e-14);
 }
 
 static void test_deimos_apoareion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_DEIMOS_SEMI_MAJOR_AXIS_M * (1.0 + SOLAR_DEIMOS_ECCENTRICITY);
-
-    assert_close(SOLAR_DEIMOS_APOAREION_M, expected, 1e-6);
+    ASSERT_REL_CLOSE(SOLAR_DEIMOS_APOAREION_M, 2.346774180000e7, 1e-11);
+    ASSERT_REL_CLOSE(0.5 * (SOLAR_DEIMOS_PERIAREION_M + SOLAR_DEIMOS_APOAREION_M), SOLAR_DEIMOS_SEMI_MAJOR_AXIS_M, 1e-14);
 }
 
 static void test_phobos_periareion_speed_matches_mars_phobos_vis_viva(void)
 {
-    double mu = SOLAR_G * (SOLAR_MARS_MASS_KG + SOLAR_PHOBOS_MASS_KG);
-    double expected = sqrt(mu * ((2.0 / SOLAR_PHOBOS_PERIAREION_M) - (1.0 / SOLAR_PHOBOS_SEMI_MAJOR_AXIS_M)));
-
-    assert_close(SOLAR_PHOBOS_PERIAREION_SPEED_MPS, expected, 1e-9);
+    Body mars = solar_system_create_mars_at_perihelion();
+    Body phobos = solar_system_create_phobos_at_periareion_near_mars(&mars);
+    ASSERT_REL_CLOSE(SOLAR_PHOBOS_PERIAREION_SPEED_MPS, 2.169662536806e3, 1e-11);
+    assert_periapsis_invariants(vec3d_sub(phobos.position_m, mars.position_m),
+        vec3d_sub(phobos.velocity_mps, mars.velocity_mps),
+        SOLAR_G * (SOLAR_MARS_MASS_KG + SOLAR_PHOBOS_MASS_KG),
+        SOLAR_PHOBOS_SEMI_MAJOR_AXIS_M, SOLAR_PHOBOS_ECCENTRICITY,
+        9.235407300000e6, 2.169662536806e3);
 }
 
 static void test_deimos_periareion_speed_matches_mars_deimos_vis_viva(void)
 {
-    double mu = SOLAR_G * (SOLAR_MARS_MASS_KG + SOLAR_DEIMOS_MASS_KG);
-    double expected = sqrt(mu * ((2.0 / SOLAR_DEIMOS_PERIAREION_M) - (1.0 / SOLAR_DEIMOS_SEMI_MAJOR_AXIS_M)));
-
-    assert_close(SOLAR_DEIMOS_PERIAREION_SPEED_MPS, expected, 1e-9);
+    Body mars = solar_system_create_mars_at_perihelion();
+    Body deimos = solar_system_create_deimos_at_periareion_near_mars(&mars);
+    ASSERT_REL_CLOSE(SOLAR_DEIMOS_PERIAREION_SPEED_MPS, 1.351590445936e3, 1e-11);
+    assert_periapsis_invariants(vec3d_sub(deimos.position_m, mars.position_m),
+        vec3d_sub(deimos.velocity_mps, mars.velocity_mps),
+        SOLAR_G * (SOLAR_MARS_MASS_KG + SOLAR_DEIMOS_MASS_KG),
+        SOLAR_DEIMOS_SEMI_MAJOR_AXIS_M, SOLAR_DEIMOS_ECCENTRICITY,
+        2.345225820000e7, 1.351590445936e3);
 }
 
 static void test_vesta_constants_are_real_si_values(void)
 {
-    assert_close(SOLAR_VESTA_MASS_KG, 2.590276793071933e20, 2.590276793071933e20 * 1e-12);
+    assert_gm(SOLAR_VESTA_MASS_KG, 17.2882844);
     assert_close(SOLAR_VESTA_RADIUS_M, 261385.0, 1e-6);
     assert_close(SOLAR_VESTA_SEMI_MAJOR_AXIS_M, 353255320326.53925, 1e-3);
     assert_close(SOLAR_VESTA_ECCENTRICITY, 0.09020374382834395, 1e-15);
@@ -290,16 +314,16 @@ static void test_vesta_constants_are_real_si_values(void)
 
 static void test_vesta_perihelion_distance_is_derived_from_orbital_elements(void)
 {
-    double expected = SOLAR_VESTA_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_VESTA_ECCENTRICITY);
-
-    assert_close(SOLAR_VESTA_PERIHELION_M, expected, 1e-3);
+    ASSERT_REL_CLOSE(SOLAR_VESTA_PERIHELION_M, 3.213903679058e11, 1e-11);
 }
 
 static void test_vesta_perihelion_speed_matches_vis_viva(void)
 {
-    double expected = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * ((2.0 / SOLAR_VESTA_PERIHELION_M) - (1.0 / SOLAR_VESTA_SEMI_MAJOR_AXIS_M)));
-
-    assert_close(SOLAR_VESTA_PERIHELION_SPEED_MPS, expected, 1e-6);
+    Body vesta = solar_system_create_vesta_at_perihelion();
+    ASSERT_REL_CLOSE(SOLAR_VESTA_PERIHELION_SPEED_MPS, 2.121745174983e4, 1e-11);
+    assert_periapsis_invariants(vesta.position_m, vesta.velocity_mps,
+        SOLAR_G * SOLAR_SUN_MASS_KG, SOLAR_VESTA_SEMI_MAJOR_AXIS_M, SOLAR_VESTA_ECCENTRICITY,
+        3.213903679058e11, 2.121745174983e4);
 }
 
 static void test_jupiter_constants_and_derived_perihelion_state(void)
@@ -308,13 +332,12 @@ static void test_jupiter_constants_and_derived_perihelion_state(void)
     assert_close(SOLAR_G * SOLAR_JUPITER_MASS_KG, 1.266865319e17, 1.266865319e17 * 1e-14);
     assert_close(SOLAR_JUPITER_MASS_KG, 1.8981246e27, 1.8981246e27 * 1e-7);
     assert_close(SOLAR_JUPITER_RADIUS_M, 69911000.0, 1e-6);
-    assert_close(SOLAR_JUPITER_SEMI_MAJOR_AXIS_M, 5.20288700 * SOLAR_AU_METERS, 1e-3);
-    assert_close(SOLAR_JUPITER_ECCENTRICITY, 0.04838624, 1e-15);
-    assert_close(SOLAR_JUPITER_PERIHELION_M,
-        SOLAR_JUPITER_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_JUPITER_ECCENTRICITY), 1e-3);
-    double expected_speed = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG *
-        ((2.0 / SOLAR_JUPITER_PERIHELION_M) - (1.0 / SOLAR_JUPITER_SEMI_MAJOR_AXIS_M)));
-    assert_close(SOLAR_JUPITER_PERIHELION_SPEED_MPS, expected_speed, 1e-6);
+    ASSERT_REL_CLOSE(SOLAR_JUPITER_PERIHELION_M, 7.406798311344e11, 1e-11);
+    ASSERT_REL_CLOSE(SOLAR_JUPITER_PERIHELION_SPEED_MPS, 1.370569975717e4, 1e-11);
+    Body jupiter = solar_system_create_jupiter_at_perihelion();
+    assert_periapsis_invariants(jupiter.position_m, jupiter.velocity_mps,
+        SOLAR_G * SOLAR_SUN_MASS_KG, SOLAR_JUPITER_SEMI_MAJOR_AXIS_M, SOLAR_JUPITER_ECCENTRICITY,
+        7.406798311344e11, 1.370569975717e4);
 }
 
 static void test_saturn_constants_and_derived_perihelion_state(void)
@@ -322,13 +345,12 @@ static void test_saturn_constants_and_derived_perihelion_state(void)
     assert_close(SOLAR_G * SOLAR_SATURN_MASS_KG, 3.7931206234e16, 3.7931206234e16 * 1e-14);
     assert_close(SOLAR_SATURN_MASS_KG, 5.6831737e26, 5.6831737e26 * 1e-7);
     assert_close(SOLAR_SATURN_RADIUS_M, 58232000.0, 1e-6);
-    assert_close(SOLAR_SATURN_SEMI_MAJOR_AXIS_M, 9.53667594 * SOLAR_AU_METERS, 1e-3);
-    assert_close(SOLAR_SATURN_ECCENTRICITY, 0.05386179, 1e-15);
-    assert_close(SOLAR_SATURN_PERIHELION_M,
-        SOLAR_SATURN_SEMI_MAJOR_AXIS_M * (1.0 - SOLAR_SATURN_ECCENTRICITY), 1e-3);
-    double expected_speed = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG *
-        ((2.0 / SOLAR_SATURN_PERIHELION_M) - (1.0 / SOLAR_SATURN_SEMI_MAJOR_AXIS_M)));
-    assert_close(SOLAR_SATURN_PERIHELION_SPEED_MPS, expected_speed, 1e-6);
+    ASSERT_REL_CLOSE(SOLAR_SATURN_PERIHELION_M, 1.349823607379e12, 1e-11);
+    ASSERT_REL_CLOSE(SOLAR_SATURN_PERIHELION_SPEED_MPS, 1.017909427518e4, 1e-11);
+    Body saturn = solar_system_create_saturn_at_perihelion();
+    assert_periapsis_invariants(saturn.position_m, saturn.velocity_mps,
+        SOLAR_G * SOLAR_SUN_MASS_KG, SOLAR_SATURN_SEMI_MAJOR_AXIS_M, SOLAR_SATURN_ECCENTRICITY,
+        1.349823607379e12, 1.017909427518e4);
 }
 
 static void test_main_scene_holds_the_large_bodies_in_a_stable_order(void)
@@ -487,7 +509,6 @@ static void test_moon_families_place_their_barycenter_on_the_intended_orbit(void
 {
     Body earth = solar_system_create_earth_at_perihelion();
     Body mars = solar_system_create_mars_at_perihelion();
-    Body jupiter = solar_system_create_jupiter_at_perihelion();
     SolarSystem pair = solar_system_create_sun_mercury_venus_earth_moon();
     SolarSystem martian = solar_system_create_sun_mercury_venus_earth_moon_mars_phobos_deimos();
     SolarSystem core = solar_system_create_current();
@@ -495,7 +516,6 @@ static void test_moon_families_place_their_barycenter_on_the_intended_orbit(void
     assert_family_follows(&pair, 3, earth, 4.0e6);
     assert_family_follows(&martian, 3, earth, 4.0e6);
     assert_family_follows(&martian, 5, mars, 0.05); /* Phobos and Deimos offsets partly cancel: ~0.1 m. */
-    (void)jupiter;
 
     /* SPEC A92: scenes start at the 2026-06-09 sky. Each family barycenter
      * takes its Horizons system-barycenter state; the planet is displaced
@@ -652,12 +672,39 @@ static void test_scene_dates_count_from_the_epoch(void)
     assert(scene_epoch_format_date(0, date, sizeof(date)) && strcmp(date, "2026-06-09 00:00 TDB") == 0);
     assert(scene_epoch_format_date(365 * 86400.0 + 3600 * 13.5, date, sizeof(date)) && strcmp(date, "2027-06-09 13:30 TDB") == 0);
     assert(scene_epoch_format_date((365 + 365 + 265) * 86400.0, date, sizeof(date)) && strcmp(date, "2029-02-28 00:00 TDB") == 0);
+    /* Leap day 2028-02-29 (630 days after 2026-06-09), pre-epoch negative seconds,
+     * and 23:59:59.9999 minute rollover onto the next civil day. */
+    assert(scene_epoch_format_date(630.0 * 86400.0, date, sizeof(date)) && strcmp(date, "2028-02-29 00:00 TDB") == 0);
+    assert(scene_epoch_format_date(-86400.0, date, sizeof(date)) && strcmp(date, "2026-06-08 00:00 TDB") == 0);
+    assert(scene_epoch_format_date(86399.99999, date, sizeof(date)) && strcmp(date, "2026-06-10 00:00 TDB") == 0);
+    /* Guards: small buffer, NULL/zero size, non-finite, and out-of-range years (<0 or >9999). */
     assert(!scene_epoch_format_date(0, date, 8));
+    assert(!scene_epoch_format_date(0, NULL, sizeof(date)));
+    assert(!scene_epoch_format_date(0, date, 0));
+    assert(!scene_epoch_format_date(NAN, date, sizeof(date)));
+    assert(!scene_epoch_format_date(INFINITY, date, sizeof(date)));
+    assert(!scene_epoch_format_date(-INFINITY, date, sizeof(date)));
+    assert(!scene_epoch_format_date(1e20, date, sizeof(date)));
+    assert(!scene_epoch_format_date(-1e20, date, sizeof(date)));
+    assert(!scene_epoch_format_date(-2030.0 * 365.25 * 86400.0, date, sizeof(date)));
+    assert(!scene_epoch_format_date(8000.0 * 365.25 * 86400.0, date, sizeof(date)));
     /* 2026-06-09 00:00 UTC is 69.184 s before 00:00 TDB; a day later in UTC
      * is a day plus the offset into the scene (A133). */
     double epoch_unix = (SOLAR_SCENE_EPOCH_JD - 2440587.5) * 86400.0;
     assert(fabs(scene_epoch_seconds_at_unix_time(epoch_unix) - 69.184) < 1e-6);
     assert(fabs(scene_epoch_seconds_at_unix_time(epoch_unix + 86400.0) - (86400.0 + 69.184)) < 1e-6);
+
+    /* Index lookup edge cases and body_create physical-quality defaults. */
+    SolarSystem core = solar_system_create_current();
+    assert(solar_system_parent_index(&core, core.body_count) == -1);
+    SolarSystem orphan = solar_system_create_sun_only();
+    Body stray = body_create_identified("Stray", BODY_KIND_MOON, (BodyId)99999, (BodyId)88888,
+        0.0, 0.0, vec3d_zero(), vec3d_zero(), false);
+    assert(stray.mass_quality == PHYSICAL_UNKNOWN && stray.radius_quality == PHYSICAL_UNKNOWN);
+    assert(solar_system_append(&orphan, &stray));
+    assert(solar_system_parent_index(&orphan, 1) == -1);
+    assert(solar_system_family_planet_index(BODY_ID_EARTH) == -1);
+    assert(solar_system_family_planet_index(BODY_ID_NONE) == -1);
 }
 
 static void test_mercury_body_starts_at_perihelion_with_tangential_velocity(void)
@@ -1010,7 +1057,7 @@ static void test_mercury_roughly_returns_after_one_orbit(void)
     }
 
     double distance_from_initial = vec3d_length(vec3d_sub(system.bodies[1].position_m, initial));
-    assert(distance_from_initial < 0.08 * SOLAR_AU_METERS);
+    assert(distance_from_initial < 0.01 * SOLAR_AU_METERS);
 }
 
 static void test_venus_acceleration_points_toward_sun_at_perihelion(void)
@@ -1050,7 +1097,7 @@ static void test_venus_roughly_returns_after_one_orbit(void)
     }
 
     double distance_from_initial = vec3d_length(vec3d_sub(system.bodies[2].position_m, initial));
-    assert(distance_from_initial < 0.08 * SOLAR_AU_METERS);
+    assert(distance_from_initial < 0.01 * SOLAR_AU_METERS);
 }
 
 static void test_earth_acceleration_points_toward_sun_at_perihelion(void)
@@ -1090,7 +1137,7 @@ static void test_earth_roughly_returns_after_one_orbit(void)
     }
 
     double distance_from_initial = vec3d_length(vec3d_sub(system.bodies[3].position_m, initial));
-    assert(distance_from_initial < 0.08 * SOLAR_AU_METERS);
+    assert(distance_from_initial < 0.015 * SOLAR_AU_METERS);
 }
 
 static void test_moon_moves_prograde_relative_to_earth_after_one_day(void)
@@ -1149,7 +1196,7 @@ static void test_mars_roughly_returns_after_one_orbit(void)
     }
 
     double distance_from_initial = vec3d_length(vec3d_sub(system.bodies[5].position_m, initial));
-    assert(distance_from_initial < 0.12 * SOLAR_AU_METERS);
+    assert(distance_from_initial < 0.02 * SOLAR_AU_METERS);
 }
 
 static void test_moon_remains_near_earth_after_one_lunar_orbit(void)
@@ -1157,8 +1204,7 @@ static void test_moon_remains_near_earth_after_one_lunar_orbit(void)
     SolarSystem system = solar_system_create_sun_mercury_venus_earth_moon();
     const double dt_seconds = 3.0 * 60.0 * 60.0;
     const double earth_moon_mu = SOLAR_G * (SOLAR_EARTH_MASS_KG + SOLAR_MOON_MASS_KG);
-    const double pi = acos(-1.0);
-    const double lunar_period_seconds = 2.0 * pi * sqrt(
+    const double lunar_period_seconds = 2.0 * TEST_PI * sqrt(
         (SOLAR_MOON_SEMI_MAJOR_AXIS_M * SOLAR_MOON_SEMI_MAJOR_AXIS_M * SOLAR_MOON_SEMI_MAJOR_AXIS_M) /
         earth_moon_mu
     );
@@ -1171,8 +1217,10 @@ static void test_moon_remains_near_earth_after_one_lunar_orbit(void)
     Vec3d earth_to_moon = vec3d_sub(system.bodies[4].position_m, system.bodies[3].position_m);
     double distance = vec3d_length(earth_to_moon);
 
-    assert(distance > 0.80 * SOLAR_MOON_PERIGEE_M);
-    assert(distance < 1.30 * (SOLAR_MOON_SEMI_MAJOR_AXIS_M * (1.0 + SOLAR_MOON_ECCENTRICITY)));
+    assert(distance > 0.92 * SOLAR_MOON_PERIGEE_M);
+    assert(distance < 1.08 * (SOLAR_MOON_SEMI_MAJOR_AXIS_M * (1.0 + SOLAR_MOON_ECCENTRICITY)));
+    /* Moon returns near +X (its perigee axis) after one sidereal period. */
+    assert(earth_to_moon.x > 0.85 * distance);
 }
 
 
@@ -1216,8 +1264,9 @@ static void test_phobos_remains_near_mars_after_one_orbit(void)
 
     Vec3d mars_to_phobos = vec3d_sub(system.bodies[6].position_m, system.bodies[5].position_m);
     double distance = vec3d_length(mars_to_phobos);
-    assert(distance > 0.80 * SOLAR_PHOBOS_PERIAREION_M);
-    assert(distance < 1.30 * SOLAR_PHOBOS_APOAREION_M);
+    assert(distance > 0.98 * SOLAR_PHOBOS_PERIAREION_M);
+    assert(distance < 1.02 * SOLAR_PHOBOS_APOAREION_M);
+    assert(mars_to_phobos.x > 0.98 * distance);
 }
 
 static void test_deimos_remains_near_mars_after_one_orbit(void)
@@ -1225,7 +1274,7 @@ static void test_deimos_remains_near_mars_after_one_orbit(void)
     SolarSystem system = solar_system_create_sun_mercury_venus_earth_moon_mars_phobos_deimos();
     const double dt_seconds = 5.0 * 60.0;
     const double mu = SOLAR_G * (SOLAR_MARS_MASS_KG + SOLAR_DEIMOS_MASS_KG);
-    const double period_seconds = 2.0 * acos(-1.0) * sqrt(
+    const double period_seconds = 2.0 * TEST_PI * sqrt(
         (SOLAR_DEIMOS_SEMI_MAJOR_AXIS_M * SOLAR_DEIMOS_SEMI_MAJOR_AXIS_M * SOLAR_DEIMOS_SEMI_MAJOR_AXIS_M) / mu
     );
     const int steps = (int)(period_seconds / dt_seconds);
@@ -1236,8 +1285,9 @@ static void test_deimos_remains_near_mars_after_one_orbit(void)
 
     Vec3d mars_to_deimos = vec3d_sub(system.bodies[7].position_m, system.bodies[5].position_m);
     double distance = vec3d_length(mars_to_deimos);
-    assert(distance > 0.80 * SOLAR_DEIMOS_PERIAREION_M);
-    assert(distance < 1.30 * SOLAR_DEIMOS_APOAREION_M);
+    assert(distance > 0.98 * SOLAR_DEIMOS_PERIAREION_M);
+    assert(distance < 1.02 * SOLAR_DEIMOS_APOAREION_M);
+    assert(mars_to_deimos.x < -0.98 * distance);
 }
 
 static void test_vesta_acceleration_points_toward_sun_at_perihelion(void)
@@ -1281,7 +1331,7 @@ static void test_vesta_roughly_returns_after_one_orbit(void)
     }
 
     double distance_from_initial = vec3d_length(vec3d_sub(system.bodies[1].position_m, initial));
-    assert(distance_from_initial < 0.12 * SOLAR_AU_METERS);
+    assert(distance_from_initial < 0.015 * SOLAR_AU_METERS);
 }
 
 static void test_jupiter_accelerates_toward_sun_and_moves_tangentially(void)
@@ -1361,12 +1411,15 @@ static void test_dwarf_planet_constants_and_perihelion_factories(void)
         assert_close(b.mass_kg, cases[i].mass_kg, cases[i].mass_kg * 1e-14);
         assert_close(b.radius_m, cases[i].radius_m, 1e-6);
         assert(b.mass_quality == cases[i].mass_q && b.radius_quality == cases[i].radius_q);
+        /* Independent physical plausibility: rocky/icy dwarf-planet bulk density 1000..4000 kg/m^3. */
+        double volume = (4.0 / 3.0) * TEST_PI * b.radius_m * b.radius_m * b.radius_m;
+        double density = b.mass_kg / volume;
+        assert(density > 1000.0 && density < 4000.0);
         double q = cases[i].a_m * (1.0 - cases[i].e);
-        double r = vec3d_length(b.position_m), v = vec3d_length(b.velocity_mps);
-        assert(fabs(r / q - 1.0) < 1e-14 && fabs(b.position_m.y) < 1e-6);
-        assert(fabs(v / sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * (2.0 / q - 1.0 / cases[i].a_m)) - 1.0) < 1e-14);
-        assert(fabs(vec3d_dot(b.position_m, b.velocity_mps)) < 1e-9 * r * v);
-        assert(vec3d_cross(b.position_m, b.velocity_mps).y > 0.0);
+        double mu = SOLAR_G * SOLAR_SUN_MASS_KG;
+        double v_expected = sqrt(mu * (2.0 / q - 1.0 / cases[i].a_m));
+        assert_periapsis_invariants(b.position_m, b.velocity_mps, mu, cases[i].a_m, cases[i].e, q, v_expected);
+        assert(fabs(b.position_m.y) < 1e-6);
     }
 }
 

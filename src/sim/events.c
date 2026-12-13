@@ -14,7 +14,8 @@
 #define EVENT_STEP_SECONDS 15.0
 #define EVENT_TICKS_PER_MINUTE 4ULL
 #define EVENT_TICKS_PER_QUARTER_HOUR 60ULL
-#define EVENT_PENDING_CAPACITY 128
+#define EVENT_PENDING_INITIAL_CAPACITY 128
+#define EVENT_CONJUNCTION_HYSTERESIS_DEG 0.05
 
 static double clamp_unit(double value)
 {
@@ -88,7 +89,7 @@ bool solar_event_sky_geometry(const SolarSystem *system, size_t body_index, size
     const Body *body = &system->bodies[body_index];
     const Body *earth = &system->bodies[earth_index];
     const Body *star = &system->bodies[star_index];
-    const double degrees = 180.0 / acos(-1.0);
+    const double degrees = 180.0 / SOLAR_PI;
 
     Vec3d to_body = vec3d_sub(body->position_m, earth->position_m);
     Vec3d to_star = vec3d_sub(star->position_m, earth->position_m);
@@ -104,7 +105,7 @@ bool solar_event_sky_geometry(const SolarSystem *system, size_t body_index, size
     double c_phase = clamp_unit(vec3d_dot(b_to_star, vec3d_scale(to_body, -1.0)) / (d_bs * d_body));
 
     double disc = 0.0;
-    if (body->radius_quality != PHYSICAL_UNKNOWN && d_body > body->radius_m)
+    if (body->radius_quality != PHYSICAL_UNKNOWN && body->radius_m > 0.0 && d_body > body->radius_m)
         disc = 2.0 * asin(body->radius_m / d_body) * degrees * 3600.0;
 
     *out = (SolarSkyGeometry){
@@ -116,53 +117,98 @@ bool solar_event_sky_geometry(const SolarSystem *system, size_t body_index, size
     return isfinite(out->elongation_deg) && isfinite(out->illuminated_fraction);
 }
 
-bool solar_event_umbra_transit(const Body *receiver, const Body *caster, const Body *star,
-    const Body *observer, double *miss_ratio, double *observer_cosine)
+/* Computes umbral-cone geometry along the exact shadow axis (star -> caster).
+ * Returns true when caster lies between star and receiver along that axis, the
+ * umbral cone still has positive radius at the receiver, and the cone
+ * intersects receiver's disc (miss < umbra_radius + receiver_radius). */
+static bool umbra_cone_geometry(const Body *receiver, const Body *caster, const Body *star,
+    const Body *observer, double *miss_out, double *umbra_radius_out, double *observer_cosine)
 {
-    if (!receiver || !caster || !star || !observer || !miss_ratio || !observer_cosine) return false;
+    if (!receiver || !caster || !star || !observer || !miss_out || !umbra_radius_out || !observer_cosine)
+        return false;
     if (receiver->radius_quality == PHYSICAL_UNKNOWN || caster->radius_quality == PHYSICAL_UNKNOWN) return false;
     if (!(receiver->radius_m > 0.0) || !(caster->radius_m > 0.0) || !(star->radius_m > 0.0)) return false;
 
-    Vec3d to_sun = vec3d_sub(star->position_m, receiver->position_m);
-    double d_rs = vec3d_length(to_sun);
-    if (!(d_rs > 0.0)) return false;
-    Vec3d L = vec3d_scale(to_sun, 1.0 / d_rs);
+    Vec3d sc = vec3d_sub(caster->position_m, star->position_m);
+    double d_cs = vec3d_length(sc);
+    if (!(d_cs > 0.0)) return false;
+    /* Unit axis pointing anti-solar from star through caster. */
+    Vec3d axis = vec3d_scale(sc, 1.0 / d_cs);
 
-    Vec3d d = vec3d_sub(caster->position_m, receiver->position_m);
-    double along = vec3d_dot(d, L);
+    Vec3d cr = vec3d_sub(receiver->position_m, caster->position_m);
+    double along = vec3d_dot(cr, axis);
+    /* Receiver must lie strictly behind caster on the anti-solar side. */
     if (!(along > 0.0)) return false;
 
-    Vec3d p_perp = vec3d_sub(d, vec3d_scale(L, along));
-    double miss = vec3d_length(p_perp);
-    if (miss >= receiver->radius_m) return false;
+    Vec3d perp = vec3d_sub(cr, vec3d_scale(axis, along));
+    double miss = vec3d_length(perp);
+    double receiver_r = receiver->radius_m;
 
-    double h = sqrt(fmax(0.0, receiver->radius_m * receiver->radius_m - miss * miss));
-    double travel = along - h;
-    double d_cs = vec3d_length(vec3d_sub(star->position_m, caster->position_m));
-    if (!(travel > 0.0) || !(d_cs > 0.0)) return false;
+    double travel = along;
+    double h = 0.0;
+    if (miss < receiver_r) {
+        h = sqrt(fmax(0.0, receiver_r * receiver_r - miss * miss));
+        travel = along - h;
+    }
+    if (!(travel > 0.0)) return false;
 
-    /* Umbral cone radius where the shadow meets the receiver sphere. */
+    /* Umbral cone radius at the receiver: tapers from caster_r toward the apex. */
     double umbra_radius = caster->radius_m - travel * (star->radius_m - caster->radius_m) / d_cs;
     if (!(umbra_radius > 0.0)) return false;
+    if (miss >= umbra_radius + receiver_r) return false;
 
-    Vec3d surface_normal = vec3d_scale(vec3d_add(p_perp, vec3d_scale(L, h)), 1.0 / receiver->radius_m);
-    Vec3d surface_pos = vec3d_add(receiver->position_m, vec3d_scale(surface_normal, receiver->radius_m));
+    Vec3d surface_normal;
+    if (miss < receiver_r) {
+        /* Shadow centerline pierces receiver's sunward hemisphere at -perp - h*axis. */
+        surface_normal = vec3d_scale(vec3d_add(vec3d_scale(perp, -1.0), vec3d_scale(axis, -h)), 1.0 / receiver_r);
+    } else {
+        /* Receiver centre lies outside the shadow axis: pick the eclipsed point
+         * closest to the sub-solar centre (sub-solar itself when miss <= umbra_radius). */
+        double d_hit = fmax(0.0, miss - umbra_radius);
+        double h_hit = sqrt(fmax(0.0, receiver_r * receiver_r - d_hit * d_hit));
+        Vec3d radial = vec3d_scale(perp, -d_hit / miss);
+        surface_normal = vec3d_scale(vec3d_add(radial, vec3d_scale(axis, -h_hit)), 1.0 / receiver_r);
+    }
+
+    Vec3d surface_pos = vec3d_add(receiver->position_m, vec3d_scale(surface_normal, receiver_r));
     Vec3d to_obs = vec3d_sub(observer->position_m, surface_pos);
     double d_obs = vec3d_length(to_obs);
     if (!(d_obs > 0.0)) return false;
 
-    *miss_ratio = miss / receiver->radius_m;
+    *miss_out = miss;
+    *umbra_radius_out = umbra_radius;
     *observer_cosine = vec3d_dot(surface_normal, vec3d_scale(to_obs, 1.0 / d_obs));
     return true;
 }
 
+bool solar_event_umbra_transit(const Body *receiver, const Body *caster, const Body *star,
+    const Body *observer, double *miss_ratio, double *observer_cosine)
+{
+    if (!miss_ratio || !observer_cosine) return false;
+    double miss = 0.0, umbra_radius = 0.0, obs_cos = 0.0;
+    if (!umbra_cone_geometry(receiver, caster, star, observer, &miss, &umbra_radius, &obs_cos)) return false;
+    *miss_ratio = miss / receiver->radius_m;
+    *observer_cosine = obs_cos;
+    return true;
+}
+
 typedef struct PendingQueue {
-    SolarEvent items[EVENT_PENDING_CAPACITY];
+    SolarEvent *items;
     size_t count;
+    size_t capacity;
     SolarEventCallback callback;
     void *user_data;
     bool stopped;
+    bool oom;
 } PendingQueue;
+
+static void queue_destroy(PendingQueue *q)
+{
+    free(q->items);
+    q->items = NULL;
+    q->count = 0;
+    q->capacity = 0;
+}
 
 static bool queue_flush_one(PendingQueue *q)
 {
@@ -178,9 +224,20 @@ static bool queue_flush_one(PendingQueue *q)
 
 static bool queue_push(PendingQueue *q, const SolarEvent *event)
 {
-    if (q->stopped) return false;
-    if (q->count == EVENT_PENDING_CAPACITY) {
-        if (!queue_flush_one(q)) return false;
+    if (q->stopped || q->oom) return false;
+    if (q->count == q->capacity) {
+        size_t next_cap = q->capacity == 0 ? EVENT_PENDING_INITIAL_CAPACITY : q->capacity * 2;
+        if (next_cap < q->capacity || next_cap > SIZE_MAX / sizeof(q->items[0])) {
+            q->oom = true;
+            return false;
+        }
+        SolarEvent *grown = realloc(q->items, next_cap * sizeof(q->items[0]));
+        if (!grown) {
+            q->oom = true;
+            return false;
+        }
+        q->items = grown;
+        q->capacity = next_cap;
     }
     size_t pos = q->count;
     while (pos > 0 && q->items[pos - 1].elapsed_seconds > event->elapsed_seconds) {
@@ -202,7 +259,8 @@ static bool queue_flush_before(PendingQueue *q, double horizon_seconds)
 
 typedef struct WindowExtremum {
     bool active;
-    double start_seconds;
+    bool wait_for_descent;
+    double prev_score;
     double best_score;
     SolarEvent best_event;
 } WindowExtremum;
@@ -274,21 +332,25 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
 
     SolarSkyGeometry moon_prev = {0}, venus_prev = {0};
     bool have_prev_minute = false;
-    const double degrees = 180.0 / acos(-1.0);
+    const double degrees = 180.0 / SOLAR_PI;
 
     PendingQueue queue = {.callback = callback, .user_data = user_data};
+    bool ok = true;
 
-    for (uint64_t tick = 0; tick <= total_ticks && !queue.stopped; ++tick) {
+    for (uint64_t tick = 0; tick <= total_ticks && !queue.stopped && !queue.oom; ++tick) {
         if (tick > 0) {
             physics_step_from_accelerations(sys.bodies, sys.body_count, EVENT_STEP_SECONDS);
             sys.elapsed_seconds += EVENT_STEP_SECONDS;
             if (tick % EVENT_TICKS_PER_MINUTE == 0) {
                 for (size_t i = 0; i < sys.body_count; ++i) {
-                    if (!isfinite(vec3d_length(sys.bodies[i].position_m)) ||
-                        !isfinite(vec3d_length(sys.bodies[i].velocity_mps))) {
-                        return false;
+                    Vec3d p = sys.bodies[i].position_m;
+                    Vec3d v = sys.bodies[i].velocity_mps;
+                    if (!isfinite(p.x + p.y + p.z) || !isfinite(v.x + v.y + v.z)) {
+                        ok = false;
+                        break;
                     }
                 }
+                if (!ok) break;
             }
         }
 
@@ -296,9 +358,12 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
 
         const double t = sys.elapsed_seconds;
         SolarSkyGeometry moon_geo = {0}, venus_geo = {0}, jup_geo = {0};
-        if (!solar_event_sky_geometry(&sys, (size_t)moon, (size_t)earth, (size_t)sun, &moon_geo)) return false;
-        if (!solar_event_sky_geometry(&sys, (size_t)venus, (size_t)earth, (size_t)sun, &venus_geo)) return false;
-        if (!solar_event_sky_geometry(&sys, (size_t)jupiter, (size_t)earth, (size_t)sun, &jup_geo)) return false;
+        if (!solar_event_sky_geometry(&sys, (size_t)moon, (size_t)earth, (size_t)sun, &moon_geo) ||
+            !solar_event_sky_geometry(&sys, (size_t)venus, (size_t)earth, (size_t)sun, &venus_geo) ||
+            !solar_event_sky_geometry(&sys, (size_t)jupiter, (size_t)earth, (size_t)sun, &jup_geo)) {
+            ok = false;
+            break;
+        }
 
         if (have_prev_minute) {
             /* Moon quarter (50% lit) and crescent (28% lit) terminator relief. */
@@ -340,7 +405,6 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
             WindowExtremum *win = &transit_windows[k];
             if (active) {
                 if (!win->active || miss_ratio < win->best_score) {
-                    if (!win->active) win->start_seconds = t;
                     win->active = true;
                     win->best_score = miss_ratio;
                     win->best_event = make_base_event(SOLAR_EVENT_SHADOW_TRANSIT, t, &sys.bodies[jupiter],
@@ -354,41 +418,50 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
                 if (!queue_push(&queue, &win->best_event)) break;
             }
         }
-        if (queue.stopped) break;
+        if (queue.stopped || queue.oom) break;
 
-        /* Deep/total lunar eclipses (Moon entering Earth's umbra). */
+        /* Umbral lunar eclipses (Moon entering Earth's umbral cone).
+         * Total immersion occurs when miss <= umbra_radius - R_Moon (umbral
+         * magnitude >= 1.0); partial umbral contact when miss < umbra_radius + R_Moon. */
         {
-            double miss_ratio = 0.0, obs_cos = 0.0;
-            bool hit = solar_event_umbra_transit(&sys.bodies[moon], &sys.bodies[earth],
-                &sys.bodies[sun], &sys.bodies[earth], &miss_ratio, &obs_cos);
-            bool active = hit && miss_ratio <= 0.95;
+            double miss = 0.0, umbra_radius = 0.0, obs_cos = 0.0;
+            bool hit = umbra_cone_geometry(&sys.bodies[moon], &sys.bodies[earth],
+                &sys.bodies[sun], &sys.bodies[earth], &miss, &umbra_radius, &obs_cos);
+            const double moon_r = sys.bodies[moon].radius_m;
+            bool active = hit && miss < umbra_radius + moon_r;
             if (active) {
+                double miss_ratio = miss / moon_r;
                 if (!eclipse_window.active || miss_ratio < eclipse_window.best_score) {
-                    if (!eclipse_window.active) eclipse_window.start_seconds = t;
+                    double umbral_mag = (umbra_radius + moon_r - miss) / (2.0 * moon_r);
+                    bool is_total = miss <= umbra_radius - moon_r;
                     eclipse_window.active = true;
                     eclipse_window.best_score = miss_ratio;
                     eclipse_window.best_event = make_base_event(SOLAR_EVENT_LUNAR_ECLIPSE, t, &sys.bodies[moon],
                         &sys.bodies[earth], 1.0, &moon_geo, miss_ratio);
                     snprintf(eclipse_window.best_event.summary, sizeof(eclipse_window.best_event.summary),
-                        "Total lunar eclipse: umbra miss %.2f R_Moon, %.1f deg from Sun, disc %.1f arcsec",
-                        miss_ratio, moon_geo.elongation_deg, moon_geo.angular_diameter_arcsec);
+                        "%s lunar eclipse: mag %.2f, umbra miss %.2f R_Moon, %.1f deg from Sun, disc %.1f arcsec",
+                        is_total ? "Total" : "Partial", umbral_mag, miss_ratio,
+                        moon_geo.elongation_deg, moon_geo.angular_diameter_arcsec);
                 }
             } else if (eclipse_window.active) {
                 eclipse_window.active = false;
                 if (!queue_push(&queue, &eclipse_window.best_event)) break;
             }
         }
+        if (queue.stopped || queue.oom) break;
 
         /* Planetary oppositions and close planetary conjunctions sampled every 15 min. */
         if (tick % EVENT_TICKS_PER_QUARTER_HOUR == 0) {
             for (size_t p = 0; p < 5; ++p) {
                 const int idx = opp_planets[p];
                 SolarSkyGeometry geo = {0};
-                if (!solar_event_sky_geometry(&sys, (size_t)idx, (size_t)earth, (size_t)sun, &geo)) return false;
+                if (!solar_event_sky_geometry(&sys, (size_t)idx, (size_t)earth, (size_t)sun, &geo)) {
+                    ok = false;
+                    break;
+                }
                 WindowExtremum *win = &opp_windows[p];
                 if (geo.elongation_deg >= 155.0) {
                     if (!win->active || geo.elongation_deg > win->best_score) {
-                        if (!win->active) win->start_seconds = t;
                         win->active = true;
                         win->best_score = geo.elongation_deg;
                         double metric = geo.elongation_deg;
@@ -416,16 +489,20 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
                     if (win->best_score >= 165.0 && !queue_push(&queue, &win->best_event)) break;
                 }
             }
-            if (queue.stopped) break;
+            if (!ok || queue.stopped || queue.oom) break;
 
             SolarSkyGeometry conj_geo[5];
             Vec3d conj_dir[5];
             for (size_t i = 0; i < 5; ++i) {
                 const int idx = conj_planets[i];
-                if (!solar_event_sky_geometry(&sys, (size_t)idx, (size_t)earth, (size_t)sun, &conj_geo[i])) return false;
+                if (!solar_event_sky_geometry(&sys, (size_t)idx, (size_t)earth, (size_t)sun, &conj_geo[i])) {
+                    ok = false;
+                    break;
+                }
                 Vec3d v = vec3d_sub(sys.bodies[idx].position_m, sys.bodies[earth].position_m);
                 conj_dir[i] = vec3d_scale(v, 1.0 / conj_geo[i].distance_m);
             }
+            if (!ok) break;
             size_t pair_index = 0;
             for (size_t i = 0; i < 5; ++i) {
                 for (size_t j = i + 1; j < 5; ++j, ++pair_index) {
@@ -433,8 +510,17 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
                     double min_elong = fmin(conj_geo[i].elongation_deg, conj_geo[j].elongation_deg);
                     WindowExtremum *win = &conj_windows[pair_index];
                     if (sep_deg <= 3.0 && min_elong >= 12.0) {
+                        if (win->wait_for_descent) {
+                            /* After emitting a local minimum, wait until the
+                             * pair genuinely closes again (triple conjunction). */
+                            if (sep_deg < win->prev_score) {
+                                win->wait_for_descent = false;
+                            } else {
+                                win->prev_score = sep_deg;
+                                continue;
+                            }
+                        }
                         if (!win->active || sep_deg < win->best_score) {
-                            if (!win->active) win->start_seconds = t;
                             win->active = true;
                             win->best_score = sep_deg;
                             double fov = fmin(10.0, fmax(1.0, ceil(sep_deg * 3.0 * 10.0) / 10.0));
@@ -445,30 +531,59 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
                                 "%s-%s conjunction: %.2f deg separation, %.1f deg from Sun",
                                 sys.bodies[conj_planets[i]].name, sys.bodies[conj_planets[j]].name,
                                 sep_deg, conj_geo[i].elongation_deg);
+                        } else if (sep_deg >= win->best_score + EVENT_CONJUNCTION_HYSTERESIS_DEG) {
+                            /* Clear local minimum passed: emit promptly instead
+                             * of holding the pending queue open for months. */
+                            win->active = false;
+                            win->wait_for_descent = true;
+                            if (win->best_score <= 2.5 && !queue_push(&queue, &win->best_event)) break;
                         }
-                    } else if (win->active) {
-                        win->active = false;
-                        if (win->best_score <= 2.5 && !queue_push(&queue, &win->best_event)) break;
+                        win->prev_score = sep_deg;
+                    } else {
+                        win->wait_for_descent = false;
+                        if (win->active) {
+                            win->active = false;
+                            if (win->best_score <= 2.5 && !queue_push(&queue, &win->best_event)) break;
+                        }
                     }
                 }
-                if (queue.stopped) break;
+                if (queue.stopped || queue.oom) break;
             }
-            if (queue.stopped) break;
+            if (queue.stopped || queue.oom) break;
         }
 
+        /* No open window can ever emit an event earlier than its current best
+         * extremum timestamp, so flush everything strictly before oldest_open. */
         double oldest_open = t;
-        for (size_t k = 0; k < 4; ++k) if (transit_windows[k].active && transit_windows[k].start_seconds < oldest_open) oldest_open = transit_windows[k].start_seconds;
-        if (eclipse_window.active && eclipse_window.start_seconds < oldest_open) oldest_open = eclipse_window.start_seconds;
-        for (size_t k = 0; k < 5; ++k) if (opp_windows[k].active && opp_windows[k].start_seconds < oldest_open) oldest_open = opp_windows[k].start_seconds;
-        for (size_t k = 0; k < 10; ++k) if (conj_windows[k].active && conj_windows[k].start_seconds < oldest_open) oldest_open = conj_windows[k].start_seconds;
+        for (size_t k = 0; k < 4; ++k)
+            if (transit_windows[k].active && transit_windows[k].best_event.elapsed_seconds < oldest_open)
+                oldest_open = transit_windows[k].best_event.elapsed_seconds;
+        if (eclipse_window.active && eclipse_window.best_event.elapsed_seconds < oldest_open)
+            oldest_open = eclipse_window.best_event.elapsed_seconds;
+        for (size_t k = 0; k < 5; ++k)
+            if (opp_windows[k].active && opp_windows[k].best_event.elapsed_seconds < oldest_open)
+                oldest_open = opp_windows[k].best_event.elapsed_seconds;
+        for (size_t k = 0; k < 10; ++k)
+            if (conj_windows[k].active && conj_windows[k].best_event.elapsed_seconds < oldest_open)
+                oldest_open = conj_windows[k].best_event.elapsed_seconds;
         if (!queue_flush_before(&queue, oldest_open)) break;
     }
 
-    /* Emit any opposition/conjunction window whose clear extremum passed before scan end. */
-    if (!queue.stopped) {
+    /* Emit any open window whose clear extremum passed before scan end. */
+    if (ok && !queue.stopped && !queue.oom) {
+        for (size_t k = 0; k < 4; ++k) {
+            if (transit_windows[k].active &&
+                transit_windows[k].best_event.elapsed_seconds < sys.elapsed_seconds) {
+                (void)queue_push(&queue, &transit_windows[k].best_event);
+            }
+        }
+        if (eclipse_window.active &&
+            eclipse_window.best_event.elapsed_seconds < sys.elapsed_seconds) {
+            (void)queue_push(&queue, &eclipse_window.best_event);
+        }
         const double end_cutoff = sys.elapsed_seconds - 12.0 * 3600.0;
         for (size_t p = 0; p < 5; ++p) {
-            if (opp_windows[p].active && opp_windows[p].best_score >= 170.0 &&
+            if (opp_windows[p].active && opp_windows[p].best_score >= 165.0 &&
                 opp_windows[p].best_event.elapsed_seconds < end_cutoff) {
                 (void)queue_push(&queue, &opp_windows[p].best_event);
             }
@@ -479,10 +594,12 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
                 (void)queue_push(&queue, &conj_windows[c].best_event);
             }
         }
-        (void)queue_flush_before(&queue, sys.elapsed_seconds + 1.0);
+        if (!queue.oom) (void)queue_flush_before(&queue, sys.elapsed_seconds + 1.0);
     }
 
-    return true;
+    bool succeeded = ok && !queue.oom;
+    queue_destroy(&queue);
+    return succeeded;
 }
 
 typedef struct EventCollector {

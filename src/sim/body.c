@@ -42,6 +42,8 @@ Body body_create_identified(
         .parent_id = parent_id,
         .mass_kg = mass_kg,
         .radius_m = radius_m,
+        .mass_quality = mass_kg > 0.0 ? PHYSICAL_MEASURED : PHYSICAL_UNKNOWN,
+        .radius_quality = radius_m > 0.0 ? PHYSICAL_MEASURED : PHYSICAL_UNKNOWN,
         .position_m = position_m,
         .velocity_mps = velocity_mps,
         .acceleration_mps2 = vec3d_zero(),
