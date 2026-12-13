@@ -6,6 +6,7 @@
 #include "revision.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -32,10 +33,20 @@ static void close_preserving_errno(int descriptor)
 
 FILE *simulation_csv_create_new(const char *path)
 {
+    if (!path) {
+        errno = EINVAL;
+        return NULL;
+    }
 #ifdef _WIN32
     int descriptor = _open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_TEXT, _S_IREAD | _S_IWRITE);
     if (descriptor < 0) return NULL;
     FILE *stream = _fdopen(descriptor, "w");
+    if (!stream) {
+        close_preserving_errno(descriptor);
+        int error = errno;
+        _unlink(path);
+        errno = error;
+    }
 #else
     /* O_EXCL fails if anything at all already has this name, including a
      * symlink or FIFO, so this call can never write through or block on one. */
@@ -44,12 +55,19 @@ FILE *simulation_csv_create_new(const char *path)
     /* The creation mode is filtered by umask; set 0600 explicitly instead. */
     if (fchmod(descriptor, S_IRUSR | S_IWUSR) != 0) {
         close_preserving_errno(descriptor);
+        int error = errno;
         unlink(path);
+        errno = error;
         return NULL;
     }
     FILE *stream = fdopen(descriptor, "w");
+    if (!stream) {
+        close_preserving_errno(descriptor);
+        int error = errno;
+        unlink(path);
+        errno = error;
+    }
 #endif
-    if (!stream) close_preserving_errno(descriptor);
     return stream;
 }
 
@@ -210,6 +228,7 @@ void simulation_csv_output_abort(CsvOutputFile *output)
 
 static void csv_string(FILE *stream, const char *text)
 {
+    if (!text) text = "";
     fputc('"', stream);
     for (; *text; ++text) {
         if (*text == '"') fputc('"', stream);
@@ -240,19 +259,26 @@ bool simulation_csv_begin(FILE *stream, const SimulationSession *session)
 
 bool simulation_csv_sample(FILE *stream, const SimulationSession *session)
 {
-    const char *quality[] = {"measured", "estimated", "unknown", "published"};
+    static const char *const quality[] = {"measured", "estimated", "unknown", "published"};
+    _Static_assert(sizeof(quality) / sizeof(quality[0]) == PHYSICAL_PUBLISHED + 1,
+        "CSV quality table must cover every PhysicalQuality enumerator");
     PhysicsDiagnostics diagnostics = physics_diagnostics(&session->system);
     for (size_t i = 0; i < session->system.body_count; ++i) {
         const Body *body = &session->system.bodies[i];
-        fprintf(stream, "%.17g,%llu,%d,", session->system.elapsed_seconds, (unsigned long long)session->clock.ticks, body->id);
+        if (isfinite(session->system.elapsed_seconds)) fprintf(stream, "%.17g", session->system.elapsed_seconds);
+        fprintf(stream, ",%llu,%d,", (unsigned long long)session->clock.ticks, body->id);
         csv_string(stream, body->name);
         fprintf(stream, ",%d,", body->parent_id);
-        /* Empty physical fields represent unknown data; the internal zero mass
-         * of a tracer must not become a claimed measured zero in exported data. */
-        if (body->mass_quality != PHYSICAL_UNKNOWN) fprintf(stream, "%.17g", body->mass_kg);
+        /* Empty physical fields represent unknown or non-finite data; the
+         * internal zero mass of a tracer must not become a claimed measured zero. */
+        if (body->mass_quality != PHYSICAL_UNKNOWN && isfinite(body->mass_kg)) fprintf(stream, "%.17g", body->mass_kg);
         fputc(',', stream);
-        if (body->radius_quality != PHYSICAL_UNKNOWN) fprintf(stream, "%.17g", body->radius_m);
-        fprintf(stream, ",%s,%s", quality[body->mass_quality], quality[body->radius_quality]);
+        if (body->radius_quality != PHYSICAL_UNKNOWN && isfinite(body->radius_m)) fprintf(stream, "%.17g", body->radius_m);
+        const char *mass_q = body->mass_quality >= 0 && body->mass_quality <= PHYSICAL_PUBLISHED
+            ? quality[body->mass_quality] : "unknown";
+        const char *radius_q = body->radius_quality >= 0 && body->radius_quality <= PHYSICAL_PUBLISHED
+            ? quality[body->radius_quality] : "unknown";
+        fprintf(stream, ",%s,%s", mass_q, radius_q);
         const double values[] = {body->position_m.x, body->position_m.y, body->position_m.z,
             body->velocity_mps.x, body->velocity_mps.y, body->velocity_mps.z,
             body->fixed ? 0 : body->acceleration_mps2.x, body->fixed ? 0 : body->acceleration_mps2.y,
@@ -261,7 +287,10 @@ bool simulation_csv_sample(FILE *stream, const SimulationSession *session)
             diagnostics.momentum_kg_mps.x, diagnostics.momentum_kg_mps.y, diagnostics.momentum_kg_mps.z,
             diagnostics.angular_momentum_kg_m2ps.x, diagnostics.angular_momentum_kg_m2ps.y, diagnostics.angular_momentum_kg_m2ps.z,
             diagnostics.center_of_mass_m.x, diagnostics.center_of_mass_m.y, diagnostics.center_of_mass_m.z};
-        for (size_t j = 0; j < sizeof(values) / sizeof(values[0]); ++j) fprintf(stream, ",%.17g", values[j]);
+        for (size_t j = 0; j < sizeof(values) / sizeof(values[0]); ++j) {
+            fputc(',', stream);
+            if (isfinite(values[j])) fprintf(stream, "%.17g", values[j]);
+        }
         fprintf(stream, ",%d\n", session->clock.contact_tick != 0);
     }
     return !ferror(stream);

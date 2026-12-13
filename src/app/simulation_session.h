@@ -85,6 +85,9 @@ void simulation_session_destroy(SimulationSession *session);
 void simulation_session_reset(SimulationSession *session);
 void simulation_session_update(SimulationSession *session, double real_seconds);
 void simulation_session_single_step(SimulationSession *session);
+/* Pause or resume playback; pausing immediately cancels any active run-until
+ * target and restores its saved speed preset so UI readouts stay coherent. */
+void simulation_session_set_paused(SimulationSession *session, bool paused);
 void simulation_session_set_speed(SimulationSession *session, int preset);
 /* Play at the fastest preset to `target_seconds` of elapsed time and pause
  * within one tick of it (A133). Never skips time or enlarges a step: it is

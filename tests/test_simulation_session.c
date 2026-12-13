@@ -324,7 +324,37 @@ static void test_run_until_stops_on_the_target_within_one_tick(void)
     double now = session.system.elapsed_seconds;
     simulation_session_run_until(&session, now - 100);
     assert(session.paused && session.system.elapsed_seconds == now);
-    /* Pausing or resetting cancels a run. */
+    /* Pausing via simulation_session_set_paused cancels run_until immediately
+     * (without waiting for a later update) and restores the pre-run speed. */
+    simulation_session_set_speed(&session, 2);
+    simulation_session_run_until(&session, now + SOLAR_DAY_SECONDS);
+    assert(session.run_until_seconds >= 0 && session.speed_preset == SOLAR_SPEED_PRESET_COUNT - 1);
+    simulation_session_set_paused(&session, true);
+    assert(session.paused && session.run_until_seconds < 0 && session.speed_preset == 2);
+    /* Resuming afterward does not re-enter the cancelled run. */
+    simulation_session_set_paused(&session, false);
+    assert(!session.paused && session.run_until_seconds < 0 && session.speed_preset == 2);
+
+    /* Non-finite target pauses immediately and cancels any active run. */
+    simulation_session_run_until(&session, INFINITY);
+    assert(session.paused && session.run_until_seconds < 0);
+    simulation_session_run_until(&session, NAN);
+    assert(session.paused && session.run_until_seconds < 0);
+
+    /* Arrival zeros sub-step pending_seconds and pauses on the arrival frame
+     * itself, without a 1-frame lag. */
+    {
+        SimulationSession exact = simulation_session_create();
+        double goal = 10.0 * step + 7.0;
+        simulation_session_run_until(&exact, goal);
+        simulation_session_update(&exact, 1.0 / 60.0);
+        assert(exact.paused && exact.run_until_seconds < 0);
+        assert(exact.system.elapsed_seconds == 10.0 * step);
+        assert(exact.clock.pending_seconds == 0.0);
+        simulation_session_destroy(&exact);
+    }
+
+    /* Pausing directly or resetting still cancels a run on update. */
     simulation_session_run_until(&session, now + SOLAR_DAY_SECONDS);
     session.paused = true;
     simulation_session_update(&session, 1.0 / 60.0);
@@ -351,12 +381,18 @@ static void test_inspection_measures_the_distance_from_earth(void)
     assert(at_moon.earth_distance_m > 356e6 && at_moon.earth_distance_m < 407e6);
     assert(isnan(simulation_session_inspect_body(&session, (size_t)earth).earth_distance_m));
     simulation_session_destroy(&session);
-    /* A lesson without Earth has no such line. */
+    /* A genuinely Earthless lesson (Phobos around Mars) has NaN for all four
+     * from-Earth measurements. */
     SimulationSession lesson = simulation_session_create();
-    assert(simulation_session_start_lesson(&lesson, LESSON_CIRCULAR, 1.0, PHYSICS_VERLET, 15.0));
+    assert(simulation_session_start_lesson(&lesson, LESSON_PHOBOS, 1.0, PHYSICS_VERLET, 15.0));
     bool has_earth = false;
     for (size_t i = 0; i < lesson.system.body_count; ++i) has_earth = has_earth || lesson.system.bodies[i].id == BODY_ID_EARTH;
-    if (!has_earth) assert(isnan(simulation_session_inspect_body(&lesson, 0).earth_distance_m));
+    assert(!has_earth);
+    BodyInspection phobos_seen = simulation_session_inspect_body(&lesson, 1);
+    assert(isnan(phobos_seen.earth_distance_m));
+    assert(isnan(phobos_seen.angular_diameter_arcsec));
+    assert(isnan(phobos_seen.elongation_deg));
+    assert(isnan(phobos_seen.illuminated_fraction));
     simulation_session_destroy(&lesson);
 }
 
@@ -403,8 +439,50 @@ static void test_inspection_measures_disc_and_elongation_from_earth(void)
     simulation_session_destroy(&session);
 }
 
+static void test_energy_change_unknown_radius_unbound_and_validation_boundaries(void)
+{
+    SimulationSession session = simulation_session_create();
+    /* Validation boundaries: dt in [0.01, 3600], collision dt <= 0.25, policy match. */
+    assert(!lesson_configuration_valid(LESSON_CIRCULAR, 1.0, PHYSICS_VERLET, 0.009, COLLISION_NONE));
+    assert(lesson_configuration_valid(LESSON_CIRCULAR, 1.0, PHYSICS_VERLET, 0.01, COLLISION_NONE));
+    assert(lesson_configuration_valid(LESSON_CIRCULAR, 1.0, PHYSICS_VERLET, 3600.0, COLLISION_NONE));
+    assert(!lesson_configuration_valid(LESSON_CIRCULAR, 1.0, PHYSICS_VERLET, 3601.0, COLLISION_NONE));
+    assert(!lesson_configuration_valid(LESSON_CIRCULAR, 1.0, PHYSICS_VERLET, 15.0, COLLISION_BOUNCE));
+    assert(lesson_configuration_valid(LESSON_COLLISION, 1.0, PHYSICS_VERLET, 0.25, COLLISION_MERGE));
+    assert(!lesson_configuration_valid(LESSON_COLLISION, 1.0, PHYSICS_VERLET, 0.26, COLLISION_MERGE));
+    assert(!lesson_configuration_valid(LESSON_COLLISION, 1.0, PHYSICS_VERLET, 0.1, COLLISION_NONE));
+    assert(!simulation_session_start_experiment(&session, NULL));
+
+    /* Trail cadence for 0.3 s step aligns cleanly to 300.0 s (1000 ticks), not 300.3 s. */
+    assert(simulation_session_start_lesson(&session, LESSON_CIRCULAR, 1.0, PHYSICS_VERLET, 0.3));
+    assert(fabs(session.trails.sample_interval_seconds - 300.0) < 1e-9);
+
+    /* Unbound escape trajectory reports NAN orbital_period_s and well-conditioned energy change. */
+    assert(simulation_session_start_lesson(&session, LESSON_ESCAPE, 1.05, PHYSICS_VERLET, 15.0));
+    BodyInspection escaping = simulation_session_inspect(&session);
+    assert(escaping.has_parent && escaping.specific_energy_jpkg > 0.0 && isnan(escaping.orbital_period_s));
+    PhysicsDiagnostics diag = physics_diagnostics(&session.system);
+    assert(isfinite(simulation_session_energy_change(&session, &diag)));
+    assert(fabs(simulation_session_energy_change(&session, &diag)) < 1e-12);
+    /* Zero energy scale returns 0 safely instead of dividing by zero. */
+    session.energy_scale_j = 0.0;
+    assert(simulation_session_energy_change(&session, &diag) == 0.0);
+
+    /* Unknown-radius body in a scene with Earth leaves angular_diameter_arcsec NAN. */
+    assert(simulation_session_start_lesson(&session, LESSON_JUPITER_SYSTEM, 1.0, PHYSICS_VERLET, 15.0));
+    int unknown_moon = simulation_session_find_body(&session, "s/2021 j 8", 0);
+    assert(unknown_moon >= 0);
+    BodyInspection moon_info = simulation_session_inspect_body(&session, (size_t)unknown_moon);
+    assert(moon_info.radius_quality == PHYSICAL_UNKNOWN);
+    assert(isfinite(moon_info.earth_distance_m));
+    assert(isnan(moon_info.angular_diameter_arcsec));
+
+    simulation_session_destroy(&session);
+}
+
 int main(void)
 {
+    test_energy_change_unknown_radius_unbound_and_validation_boundaries();
     test_inspection_measures_disc_and_elongation_from_earth();
     test_inspection_measures_the_distance_from_earth();
     test_run_until_stops_on_the_target_within_one_tick();

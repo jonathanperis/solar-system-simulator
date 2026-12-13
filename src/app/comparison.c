@@ -5,10 +5,12 @@
 
 const char *comparison_field_name(LabField field)
 {
-    const char *names[] = {"radius_m", "speed_mps", "energy_change", "total_energy_j", "phase_error_deg",
+    static const char *const names[] = {"radius_m", "speed_mps", "energy_change", "total_energy_j", "phase_error_deg",
         "reference_error_m", "specific_energy_jpkg", "linear_momentum_kg_mps", "angular_momentum_kg_m2ps",
         "resonant_angle_deg", "minimum_distance_m", "collision_count", "kinetic_loss_j", "body_count",
         "x_m", "y_m", "z_m", "subject_present", "ticks", "contact_sphere_crossed"};
+    _Static_assert(sizeof(names) / sizeof(names[0]) == LAB_FIELD_COUNT,
+        "comparison field names must match LabField");
     return field >= 0 && field < LAB_FIELD_COUNT ? names[field] : "";
 }
 
@@ -63,7 +65,11 @@ static void measure(ComparisonRun *run, size_t side)
      * Otherwise evaluate the reference at this side's own clock (ticks * dt),
      * the instant its state actually describes; it equals the published
      * checkpoint time up to the alignment tolerance of lab_ticks_for. */
-    if (!session->clock.contact_tick && lesson_reference_position(&session->initial_system, lesson_subject_index(run->config.lesson), system->elapsed_seconds, &expected)) {
+    /* Non-Keplerian runs (1PN Schwarzschild) have no closed-form two-body
+     * Kepler reference, so withhold reference/phase errors just like contact
+     * crossings do. */
+    if (!session->clock.contact_tick && !session->clock.relativistic_1pn
+        && lesson_reference_position(&session->initial_system, lesson_subject_index(run->config.lesson), system->elapsed_seconds, &expected)) {
         values[LAB_REFERENCE_ERROR_M] = vec3d_length(vec3d_sub(position, expected));
         values[LAB_PHASE_ERROR_DEG] = atan2(vec3d_length(vec3d_cross(position, expected)), vec3d_dot(position, expected)) * 180 / acos(-1.0);
         run->maximum_phase_error[side] = fmax(run->maximum_phase_error[side], values[LAB_PHASE_ERROR_DEG]);
@@ -79,7 +85,7 @@ static void record_checkpoint(ComparisonRun *run)
     run->latest.time_seconds = (double)run->sample_index * run->config.sample_seconds;
     measure(run, 0); measure(run, 1);
     run->latest.position_difference_m = NAN;
-    if (run->latest.run[0][LAB_SUBJECT_PRESENT] && run->latest.run[1][LAB_SUBJECT_PRESENT]) {
+    if (run->latest.run[0][LAB_SUBJECT_PRESENT] != 0.0 && run->latest.run[1][LAB_SUBJECT_PRESENT] != 0.0) {
         double *a = run->latest.run[0], *b = run->latest.run[1];
         run->latest.position_difference_m = vec3d_length((Vec3d){a[LAB_X_M]-b[LAB_X_M], a[LAB_Y_M]-b[LAB_Y_M], a[LAB_Z_M]-b[LAB_Z_M]});
     }
@@ -109,6 +115,8 @@ bool comparison_start(ComparisonRun *run, const LabConfiguration *config)
     run->config = next;
     run->initialized = run->configured = true;
     run->stride = 1;
+    run->maximum_phase_error[0] = NAN;
+    run->maximum_phase_error[1] = NAN;
     lab_ticks_for(next.duration_seconds, next.sample_seconds, &run->total_samples);
     for (size_t side = 0; side < 2; ++side) {
         run->runs[side] = simulation_session_create();

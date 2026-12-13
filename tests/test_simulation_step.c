@@ -179,9 +179,12 @@ static void test_clock_1pn_flag_and_contact_monitoring_paths(void)
 {
     SolarSystem newtonian = solar_system_create_sun_mercury();
     SolarSystem relativistic = newtonian;
+    SolarSystem stepped_gr = newtonian;
     BodyTrails trails = body_trails_create();
-    SimulationClock clock_n = {.step_seconds = 300.0, .integrator = PHYSICS_YOSHIDA4};
-    SimulationClock clock_gr = {.step_seconds = 300.0, .integrator = PHYSICS_YOSHIDA4, .relativistic_1pn = true};
+    BodyTrails stepped_trails = body_trails_create();
+    SimulationClock clock_n = {.step_seconds = 300.0, .integrator = PHYSICS_YOSHIDA4, .monitor_contact = true};
+    SimulationClock clock_gr = {.step_seconds = 300.0, .integrator = PHYSICS_YOSHIDA4, .monitor_contact = true, .relativistic_1pn = true};
+    SimulationClock clock_stepped = {.step_seconds = 300.0, .integrator = PHYSICS_YOSHIDA4, .monitor_contact = true, .relativistic_1pn = true};
     assert(!clock_n.relativistic_1pn);
 
     physics_compute_accelerations(newtonian.bodies, newtonian.body_count);
@@ -193,7 +196,58 @@ static void test_clock_1pn_flag_and_contact_monitoring_paths(void)
     }
     assert(clock_n.contact_tick == 0 && clock_gr.contact_tick == 0);
     assert(vec3d_length(vec3d_sub(relativistic.bodies[1].position_m, newtonian.bodies[1].position_m)) > 1.0);
+    /* solar_app_step_system_with_trails primes 1PN accelerations identically. */
+    solar_app_step_system_with_trails(&stepped_gr, &stepped_trails, &clock_stepped, 100.0 * 300.0, 200);
+    assert(clock_stepped.ticks == 100 && clock_stepped.contact_tick == 0);
+    assert(vec3d_length(vec3d_sub(stepped_gr.bodies[1].position_m, relativistic.bodies[1].position_m)) == 0.0);
+
+    /* A plunging trajectory with monitor_contact = true records contact_tick > 0. */
+    SolarSystem plunge = solar_system_create_sun_mercury();
+    plunge.bodies[1].position_m = (Vec3d){plunge.bodies[0].radius_m + plunge.bodies[1].radius_m + 1000.0, 0.0, 0.0};
+    plunge.bodies[1].velocity_mps = (Vec3d){-5000.0, 0.0, 0.0};
+    SimulationClock plunge_clock = {.step_seconds = 1.0, .integrator = PHYSICS_VERLET, .monitor_contact = true};
+    physics_compute_accelerations(plunge.bodies, plunge.body_count);
+    simulation_clock_tick(&plunge, NULL, &plunge_clock);
+    assert(plunge_clock.contact_tick == 1);
+
     body_trails_destroy(&trails);
+    body_trails_destroy(&stepped_trails);
+}
+
+static void test_non_finite_dt_step_guards_and_post_merge_trail_reset(void)
+{
+    SolarSystem system = solar_system_create_sun_mercury();
+    BodyTrails trails = body_trails_create();
+    SimulationClock clock = {.step_seconds = NAN};
+    assert(simulation_clock_step_seconds(&clock) == SOLAR_APP_MAX_PHYSICS_STEP_SECONDS);
+    clock.step_seconds = INFINITY;
+    assert(simulation_clock_step_seconds(&clock) == SOLAR_APP_MAX_PHYSICS_STEP_SECONDS);
+    clock.step_seconds = 15.0;
+    clock.pending_seconds = 3.0;
+
+    /* NaN, +Inf, and negative dt_seconds must never poison pending_seconds. */
+    solar_app_step_system_with_trails(&system, &trails, &clock, NAN, 100);
+    solar_app_step_system_with_trails(&system, &trails, &clock, INFINITY, 100);
+    solar_app_step_system_with_trails(&system, &trails, &clock, -10.0, 100);
+    assert(clock.ticks == 0 && clock.pending_seconds == 3.0);
+    body_trails_destroy(&trails);
+
+    /* Merging two colliding spheres resets trails cleanly while preserving cadence. */
+    SolarSystem pair = {0};
+    pair.bodies[0] = body_create("A", BODY_KIND_ASTEROID, 1e10, 10.0, (Vec3d){-12.0, 0.0, 0.0}, (Vec3d){5.0, 0.0, 0.0}, false);
+    pair.bodies[1] = body_create("B", BODY_KIND_ASTEROID, 1e10, 10.0, (Vec3d){12.0, 0.0, 0.0}, (Vec3d){-5.0, 0.0, 0.0}, false);
+    pair.body_count = 2;
+    BodyTrails merge_trails = body_trails_create();
+    merge_trails.sample_interval_seconds = 0.1;
+    SimulationClock merge_clock = {.step_seconds = 0.1, .integrator = PHYSICS_VERLET, .collision_mode = COLLISION_MERGE};
+    body_trails_record_system(&merge_trails, &pair);
+    assert(body_trails_point_count(&merge_trails, 0) == 1 && body_trails_point_count(&merge_trails, 1) == 1);
+    solar_app_step_system_with_trails(&pair, &merge_trails, &merge_clock, 1.0, 50);
+    assert(pair.body_count == 1 && merge_clock.collision_count == 1);
+    assert(merge_trails.sample_interval_seconds == 0.1);
+    assert(body_trails_point_count(&merge_trails, 1) == 0);
+    assert(body_trails_point_count(&merge_trails, 0) >= 1);
+    body_trails_destroy(&merge_trails);
 }
 
 int main(void)
@@ -205,6 +259,7 @@ int main(void)
     test_trail_sampling_is_independent_of_physics_step_size();
     test_frame_partitioning_preserves_state_and_pending_time();
     test_clock_1pn_flag_and_contact_monitoring_paths();
+    test_non_finite_dt_step_guards_and_post_merge_trail_reset();
     puts("test_simulation_step passed");
     return 0;
 }
