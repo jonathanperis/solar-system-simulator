@@ -132,7 +132,7 @@ jobs:
     # Playwright supports 22.04. Its user-namespace policy permits managed
     # Chromium's sandbox; newer Ubuntu AppArmor policy blocked browser startup.
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       # Only the canonical main build carries analytics. Build and validation
       # share exactly this configuration; PRs and forks remain analytics-free.

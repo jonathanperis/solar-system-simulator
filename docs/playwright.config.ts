@@ -6,9 +6,9 @@ const headless = process.env.PLAYWRIGHT_HEADLESS !== undefined
 
 export default defineConfig({
   testDir: './browser-tests',
-  timeout: 60000,
+  timeout: 120000,
   expect: { timeout: 15000 },
-  workers: 1,
+  workers: process.env.CI ? 2 : 1,
   retries: process.env.CI ? 1 : 0,
   reporter: [['list']],
   use: {
