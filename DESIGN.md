@@ -47,7 +47,7 @@ sentence about accuracy. Numbers carry units.
 - Find, Keys and Data open as modal sheets; View and Date open as non-modal
   popovers so the scene stays visible and usable while settings change (bottom
   sheets on phones). View holds Scale (Illustrative / Real), Trails around
-  (Parent / Sun), Show switches (Orbits, Asteroids, Constellations, Labels,
+  (Parent / Sun / Co-rotating), Show switches (Orbits, Asteroids, Constellations, Labels,
   Grid, Vectors) and Camera controls (Rotate, Follow, zoom −/+, From Earth).
   Lessons add a one-line strip over the canvas.
 - Under 150 words of visible copy. Loading, errors and status changes are
@@ -80,7 +80,7 @@ opaque, not translucent.
 ## Interaction
 
 - Keyboard first: every dock control is reachable by Tab; canvas shortcuts
-  (`Space`, `N`, `R`, `P`, `V`, `F`, `B`, `A`, `G`, `H`, `C`, `1`–`0`, `O`, `T`, `X`, `Q`, `S`, `W`, `Y`, `E`, `M`, `[ ]`, `/`, arrows, `Esc`, `Backspace`) work when the canvas has focus; `?` toggles Keys.
+  (`Space`, `N`, `R`, `P`, `V`, `F`, `B`, `A`, `G`, `H`, `C`, `1`–`0`, `O`, `T`, `X`, `Q`, `S`, `U`, `W`, `Y`, `E`, `M`, `[ ]`, `/`, arrows, `Esc`, `Backspace`) work when the canvas has focus; `?` toggles Keys.
 - Visible focus rings in amber. Minimum target 24 px (44 px on touch).
 - `prefers-reduced-motion` stops camera auto-rotation and UI transitions.
 - Popovers and sheets close with Escape and return focus to their opener.

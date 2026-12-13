@@ -1,5 +1,9 @@
 import { defineConfig } from '@playwright/test';
 
+const headless = process.env.PLAYWRIGHT_HEADLESS !== undefined
+  ? process.env.PLAYWRIGHT_HEADLESS !== 'false' && process.env.PLAYWRIGHT_HEADLESS !== '0'
+  : Boolean(process.env.CI);
+
 export default defineConfig({
   testDir: './browser-tests',
   timeout: 60000,
@@ -11,11 +15,11 @@ export default defineConfig({
     baseURL: 'http://127.0.0.1:4318',
     browserName: 'chromium',
     channel: process.env.PLAYWRIGHT_CHANNEL,
-    headless: Boolean(process.env.CI),
+    headless,
     ignoreHTTPSErrors: false,
     launchOptions: { chromiumSandbox: true },
     screenshot: 'only-on-failure',
-    trace: 'off',
+    trace: 'retain-on-failure',
     video: 'off'
   },
   webServer: {

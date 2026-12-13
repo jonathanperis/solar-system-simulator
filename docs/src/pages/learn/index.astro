@@ -38,7 +38,7 @@ const lessons = [
 ] as const;
 ---
 <BaseLayout title="Learn" description="Short orbital-mechanics lessons that run in the C simulator, and a two-run comparison lab.">
-  <div class="page">
+  <div class="page wide">
     <h1>Learn</h1>
     <p class="lede">Each lesson is a small, isolated setup in the same C physics. Run one, watch, then change one number.</p>
     <ul class="lessons">
@@ -51,8 +51,8 @@ const lessons = [
             <strong>{question}</strong>
             <p>{watch}</p>
             <div class="lesson-actions">
-              <a class="button" href={`${base}?lesson=${name}`}>Run</a>
-              {labPreset && <a class="lesson-compare" href={`${base}learn/compare/?lab=${encodeURIComponent(labPreset)}`}>Compare</a>}
+              <a class="button" href={`${base}?lesson=${name}`} aria-label={`Run: ${question}`}>Run</a>
+              {labPreset && <a class="lesson-compare" href={`${base}learn/compare/?lab=${encodeURIComponent(labPreset)}`} aria-label={`Compare: ${question}`}>Compare</a>}
             </div>
           </li>
         );
@@ -95,7 +95,7 @@ const lessons = [
                 <td class="num">{body.e.toFixed(4)}</td>
                 <td class="num">{body.i_deg.toFixed(2)}</td>
                 <td>{formatCometProvenance(body)}</td>
-                <td><button type="button" class="button" data-comet-launch={String(body.spkid)}>Launch in simulator</button></td>
+                <td><button type="button" class="button" data-comet-launch={String(body.spkid)} aria-label={`Launch in simulator: ${body.name}`}>Launch in simulator</button></td>
               </tr>
             ))}
           </tbody>
@@ -114,18 +114,16 @@ const lessons = [
   if (launcher) mountCometLauncher(launcher);
 </script>
 <style>
+  .lessons { max-width: var(--measure); }
   .lesson-actions { grid-column: 3; grid-row: 1 / span 2; display: flex; align-items: center; gap: 0.65rem; }
   .lessons .lesson-actions .button { grid-column: auto; grid-row: auto; }
   .lesson-compare { display: inline-flex; align-items: center; min-height: 2.25rem; padding: 0.25rem 0.35rem; font: 600 0.8125rem var(--mono); color: var(--ink-2); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
   .lesson-compare:hover { color: var(--amber-ink); }
   .comets .actions { margin: 0.75rem 0; }
   .comets .actions p { margin: 0; }
-  .comets .table-wrap { max-width: none; }
+  .comets .table-wrap { width: 100%; max-width: 68rem; }
   .comets table { font-size: 0.8125rem; }
   .comets td .button { white-space: nowrap; }
-  @media (min-width: 900px) {
-    .comets .table-wrap { width: min(68rem, calc(100vw - 2.5rem)); }
-  }
   @media (max-width: 760px) {
     .lesson-actions { grid-column: 2; grid-row: auto; justify-self: start; flex-wrap: wrap; gap: 0.5rem 0.75rem; }
     .lesson-compare { min-height: 2.75rem; }

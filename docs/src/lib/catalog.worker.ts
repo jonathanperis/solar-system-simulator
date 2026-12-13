@@ -27,22 +27,59 @@ const shardCacheSize = 3;  // small LRU for routed index shards and record data 
 type SearchMessage = SearchFilter & { type: 'search'; base: string; manifest: Manifest; page: number; request: number; allowFullScan: boolean };
 type RecordMessage = { type: 'record'; base: string; manifest: Manifest; id: number; group: string; request: number };
 
-/** Least-recently-used promise cache keyed by snapshot and file name. */
+interface CachedShard<T> {
+  promise: Promise<T>;
+  controller?: AbortController;
+  waiters: number;
+  settled: boolean;
+}
+
+/** Least-recently-used promise cache keyed by snapshot and file name.
+ * Tracks active waiters so a superseded fetch aborts once no waiter remains,
+ * while completed shards stay cached for subsequent lookups. */
 class ShardCache<T> {
-  private readonly entries = new Map<string, Promise<T>>();
+  private readonly entries = new Map<string, CachedShard<T>>();
   private readonly limit: number;
   constructor(limit: number) { this.limit = limit; }
-  get(key: string, load: () => Promise<T>): Promise<T> {
+  get(key: string, load: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
     let entry = this.entries.get(key);
-    if (entry) this.entries.delete(key);
-    else {
-      const loading = load();
-      loading.catch(() => { if (this.entries.get(key) === loading) this.entries.delete(key); });
-      entry = loading;
+    if (entry) {
+      this.entries.delete(key);
+      if (!entry.settled) entry.waiters++;
+    } else {
+      const controller = new AbortController();
+      const created: CachedShard<T> = { promise: null!, controller, waiters: 1, settled: false };
+      const loading = load(controller.signal);
+      created.promise = loading;
+      loading.then(
+        () => { created.settled = true; created.controller = undefined; },
+        () => { created.settled = true; created.controller = undefined; if (this.entries.get(key) === created) this.entries.delete(key); }
+      );
+      entry = created;
     }
     this.entries.set(key, entry);
     while (this.entries.size > this.limit) this.entries.delete(this.entries.keys().next().value!);
-    return entry;
+    if (!signal || entry.settled) return entry.promise;
+    const current = entry;
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        if (!current.settled) {
+          current.waiters = Math.max(0, current.waiters - 1);
+          if (current.waiters === 0) {
+            current.controller?.abort();
+            if (this.entries.get(key) === current) this.entries.delete(key);
+          }
+        }
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+      current.promise.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); }
+      );
+    });
   }
 }
 
@@ -50,6 +87,8 @@ const indexShards = new ShardCache<IndexRow[]>(shardCacheSize);
 const dataShards = new ShardCache<CatalogRecord[]>(shardCacheSize);
 let columnar: { snapshot: string; index: ColumnarIndex } | undefined;
 let build: { snapshot: string; controller: AbortController; done: Promise<ColumnarIndex> } | undefined;
+let searchController: AbortController | undefined;
+let recordController: AbortController | undefined;
 // Each download carries an increasing ID so the page can ignore a late
 // terminal reply from a cancelled download after a replacement has started.
 let buildSequence = 0;
@@ -59,8 +98,9 @@ const post = (message: unknown): void => { self.postMessage(message); };
 const failure = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const aborted = (error: unknown): boolean => error instanceof DOMException && error.name === 'AbortError';
 
-const fetchIndex = (base: string, manifest: Manifest, shard: Shard): Promise<IndexRow[]> =>
-  indexShards.get(`${manifest.sourceSha256}/${shard.index.file}`, () => fetchPacked<IndexRow[]>(base, shard.index, manifest.sourceSha256));
+const fetchIndex = (base: string, manifest: Manifest, shard: Shard, signal: AbortSignal): Promise<IndexRow[]> =>
+  indexShards.get(`${manifest.sourceSha256}/${shard.index.file}`,
+    shardSignal => fetchPacked<IndexRow[]>(base, shard.index, manifest.sourceSha256, shardSignal), signal);
 
 function startBuild(base: string, manifest: Manifest): Promise<ColumnarIndex> {
   if (build?.snapshot === manifest.sourceSha256) return build.done;
@@ -116,6 +156,9 @@ function startBuild(base: string, manifest: Manifest): Promise<ColumnarIndex> {
 
 async function search(message: SearchMessage): Promise<void> {
   const token = ++searchGeneration;
+  searchController?.abort();
+  const controller = new AbortController();
+  searchController = controller;
   const { base, manifest, page, request } = message;
   const filter: SearchFilter = { query: message.query, qmax: message.qmax, size: message.size, group: message.group };
   const current = () => token === searchGeneration;
@@ -130,7 +173,7 @@ async function search(message: SearchMessage): Promise<void> {
       const wanted = new Set(ids), accepts = indexFilter('', filter.qmax, filter.size), hits: CatalogHit[] = [];
       let total = 0;
       for (const shard of routeShards(manifest, ids, filter.group)) {
-        const rows = await fetchIndex(base, manifest, shard);
+        const rows = await fetchIndex(base, manifest, shard, controller.signal);
         if (!current()) return;
         for (const row of rows) {
           if (!wanted.has(row[0]) || !accepts(row)) continue;
@@ -148,7 +191,7 @@ async function search(message: SearchMessage): Promise<void> {
       for (const shard of shards) {
         if (hits.length === pageSize) break;
         if (offset >= shard.count) { offset -= shard.count; continue; }
-        const rows = await fetchIndex(base, manifest, shard);
+        const rows = await fetchIndex(base, manifest, shard, controller.signal);
         if (!current()) return;
         for (const row of rows.slice(offset, offset + pageSize - hits.length)) hits.push(hitFromRow(row, shard.class));
         offset = 0;
@@ -173,10 +216,13 @@ async function search(message: SearchMessage): Promise<void> {
 
 async function lookup(message: RecordMessage): Promise<void> {
   const token = ++recordGeneration;
+  recordController?.abort();
+  const controller = new AbortController();
+  recordController = controller;
   const { base, manifest, id, group, request } = message;
   try {
     const record = await loadRecord(manifest, id, shard => dataShards.get(`${manifest.sourceSha256}/${shard.data.file}`,
-      () => fetchPacked<CatalogRecord[]>(base, shard.data, manifest.sourceSha256)), group || undefined);
+      shardSignal => fetchPacked<CatalogRecord[]>(base, shard.data, manifest.sourceSha256, shardSignal), controller.signal), group || undefined);
     if (token === recordGeneration) post({ type: 'record', request, record });
   } catch (error) {
     if (token === recordGeneration) post({ type: 'record', request, error: failure(error) });

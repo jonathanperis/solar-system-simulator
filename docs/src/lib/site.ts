@@ -2,7 +2,7 @@ export const siteName = 'Solar System Simulator';
 export const authorName = 'Jonathan Peris';
 export const repoUrl = 'https://github.com/jonathanperis/solar-system-simulator';
 export const liveUrl = 'https://jonathanperis.dev/solar-system-simulator/';
-export const buildRevision = import.meta.env.PUBLIC_BUILD_SHA || 'local build';
+export const buildRevision = import.meta.env?.PUBLIC_BUILD_SHA || 'local build';
 
 /** The four routes of the site (DESIGN.md, SPEC A99). The simulator is home. */
 export const primaryRoutes = [
@@ -33,6 +33,6 @@ export const legacyRedirects: { from: string; to: string; label: string }[] = [
 ];
 
 export function withBase(base: string, href: string): string {
-  if (href.startsWith('http') || href.startsWith('#')) return href;
+  if (/^https?:\/\//i.test(href) || href.startsWith('#')) return href;
   return `${base}${href}`;
 }

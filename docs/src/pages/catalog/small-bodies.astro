@@ -46,7 +46,7 @@ const indexMegabytes = Math.round(manifest.shards.reduce((bytes, shard) => bytes
     <section class="search-panel" aria-labelledby="search-heading">
       <h2 id="search-heading">Find any cataloged body</h2>
       <form data-catalog-search>
-        <label>Name, designation, or SPK ID<input name="query" type="search" placeholder="Vesta, 1930 BM, 20134340…" aria-describedby="query-hint" /><small id="query-hint">Digits alone look up an asteroid number or SPK ID directly.</small></label>
+        <label>Name, designation, or SPK ID<input name="query" type="search" maxlength="200" placeholder="Vesta, 1930 BM, 20134340…" aria-describedby="query-hint" /><small id="query-hint">Digits alone look up an asteroid number or SPK ID directly.</small></label>
         <label>Orbital class<select name="group"><option value="">All classes</option>
           {Object.entries(manifest.classes).map(([key,count]) => <option value={key}>{manifest.classNames[key as keyof typeof manifest.classNames] ?? key} · {count.toLocaleString('en-US')}</option>)}
         </select></label>
@@ -134,7 +134,6 @@ const indexMegabytes = Math.round(manifest.shards.reduce((bytes, shard) => bytes
   .scan-consent { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.75rem 0; padding: 0.85rem; border: 1px solid var(--amber-ink); background: var(--paper); }
   .scan-consent p { flex: 1 0 100%; margin: 0 0 0.25rem; }
   .scan-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin: 0.75rem 0; }
-  .scan-progress[hidden] { display: none; }
   .scan-progress progress { flex: 1 1 10rem; min-width: 0; height: 0.75rem; accent-color: var(--amber-ink); }
   .scan-progress span { font: 0.875rem var(--mono); font-variant-numeric: tabular-nums; }
   .result-pages { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; margin: 1rem 0 0; }

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_PLOT_READOUT,
   challengeFeedbackText,
   comparisonInputIssue,
+  formatForceShare,
   formatPlotReadout,
   nearestPlotIndex,
   plotBounds,
@@ -37,6 +39,15 @@ test('rejected comparison settings identify the responsible field without unrela
   assert.equal(comparisonInputIssue({ ...values, scene: 'core', sample: '3600' }).field, 'dtA');
   assert.equal(comparisonInputIssue({ ...values, scene: 'core', dtA: '15', dtB: '15', methodB: 'yoshida4', sample: '3600' }).field, 'methodB');
   assert.equal(comparisonInputIssue({ ...values, scene: 'lagrange', methodA: 'verlet', methodB: 'yoshida4', dtA: '3600', dtB: '3600', sample: '864000', duration: '315360000' }), undefined);
+  // Zero/negative steps, samples, durations, factors, barycentric-core factor, and collision policy mismatches.
+  assert.equal(comparisonInputIssue({ ...values, dtA: '0' }).field, 'dtA');
+  assert.equal(comparisonInputIssue({ ...values, dtB: '-5' }).field, 'dtB');
+  assert.equal(comparisonInputIssue({ ...values, sample: '0' }).field, 'sample');
+  assert.equal(comparisonInputIssue({ ...values, sample: '3600', duration: '0' }).field, 'duration');
+  assert.equal(comparisonInputIssue({ ...values, sample: '3600', factor: '0' }).field, 'factor');
+  assert.equal(comparisonInputIssue({ ...values, scene: 'barycentric-core', factor: '1.1', sample: '3600' }).field, 'factor');
+  assert.equal(comparisonInputIssue({ ...values, scene: 'collision', dtA: '0.1', dtB: '0.1', collisionA: 'none', collisionB: 'merge', sample: '1', duration: '10' }).field, 'collisionA');
+  assert.equal(comparisonInputIssue({ ...values, sample: '3600', collisionB: 'bounce' }).field, 'collisionB');
 });
 
 test('shared-link revisions are shown only when they look like a commit hash', () => {
@@ -137,6 +148,57 @@ test('guidedChallenges exposes all 13 presets with valid comparison descriptors 
     challengeId: 'gr', activeDefinition: comparisonPresets['gr-precession'], time: 31536000, difference: 2,
     values: [{ ...emptySide, energy_change: 1e-9 }, { ...emptySide, phase_error_deg: 1.2e-4, energy_change: 1e-14 }], maxPhaseError: [1.2e-4, 1.2e-4]
   }), /Departure from Newtonian Kepler reference:.*energy change/);
+
+  // Remaining challenge handlers, scene-mismatch fallbacks, Phobos branches, non-finite collision counts, and Object.hasOwn safety.
+  assert.match(challengeFeedbackText({
+    challengeId: 'timestep', activeDefinition: comparisonPresets.circular, time: 86400, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [0.002, 0.001]
+  }), /Analytical phase error: A 2\.0000e-3°/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'timestep', activeDefinition: comparisonPresets.escape, time: 86400, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [NaN, NaN]
+  }), /Load the circular-orbit question/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'escape', activeDefinition: comparisonPresets.escape, time: 86400, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [NaN, NaN]
+  }), /Specific energy A:/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'escape', activeDefinition: comparisonPresets.circular, time: 86400, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [NaN, NaN]
+  }), /Load the escape challenge/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'momentum', activeDefinition: comparisonPresets['barycentric-core'], time: 86400, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [NaN, NaN]
+  }), /Linear momentum magnitude A:/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'momentum', activeDefinition: comparisonPresets.circular, time: 86400, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [NaN, NaN]
+  }), /Load the moving-Sun challenge/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'scale', activeDefinition: comparisonPresets.circular, time: 86400, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [NaN, NaN]
+  }), /export CSV/i);
+  assert.match(challengeFeedbackText({
+    challengeId: 'phase', activeDefinition: comparisonPresets.phobos, time: 8640000, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [0.25, 0.05]
+  }), /Budget met: below 1°/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'phase', activeDefinition: comparisonPresets.phobos, time: 8640000, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [1.5, 0.05]
+  }), /Budget exceeded/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'phase', activeDefinition: comparisonPresets.phobos, time: 86400, difference: 1,
+    values: [emptySide, emptySide], maxPhaseError: [0.1, 0.05]
+  }), /Complete 100 simulated days/);
+  assert.match(challengeFeedbackText({
+    challengeId: 'collision', activeDefinition: comparisonPresets.collision, time: 20, difference: NaN,
+    values: [{ ...emptySide, collision_count: NaN, body_count: NaN }, { ...emptySide, body_count: Infinity }], maxPhaseError: [NaN, NaN]
+  }), /Collisions: A Unavailable \(.*bodies Unavailable\).*bodies Unavailable/);
+  // Prototype keys must not crash handler dispatch.
+  assert.match(challengeFeedbackText({
+    challengeId: 'toString', activeDefinition: comparisonPresets.circular, time: 86400, difference: 0,
+    values: [emptySide, emptySide], maxPhaseError: [NaN, NaN]
+  }), /export CSV/i);
 });
 
 test('plot crosshair helpers find nearest checkpoints, step cleanly, and format readouts', () => {
@@ -170,4 +232,8 @@ test('plot crosshair helpers find nearest checkpoints, step cleanly, and format 
     't = 3600 s · A–B: 4.2000e+1 m');
   assert.equal(formatPlotReadout('trajectory', trajPoints[1], 'au'),
     't = 10 s · A: (0.0000e+0, 1.0000e+2) AU · B: (0.0000e+0, 9.0000e+1) AU');
+  assert.match(DEFAULT_PLOT_READOUT, /←\/→/);
+  assert.equal(formatForceShare(0.5), '50.000%');
+  assert.equal(formatForceShare(NaN), 'Unavailable');
+  assert.equal(formatForceShare(Infinity), 'Unavailable');
 });

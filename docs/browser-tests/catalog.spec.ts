@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { test, expect } from './fixtures';
+import { test, expect, assertReadableFontSizes } from './fixtures';
 
 const base = '/solar-system-simulator/';
 type Shard = { index: { file: string }; minId: number; maxId: number };
@@ -21,56 +21,61 @@ test('full-index journey: consent, superseding search mid-download, Stop, restar
     if (holding && (order.get(file) ?? 0) >= 20 && !identityFiles.has(file)) await gate;
     try { await route.continue(); } catch { /* the request was aborted by Stop */ }
   });
-  await page.goto(`${base}catalog/small-bodies/`);
-  await expect(page.locator('[data-search-status]')).toContainText('matches');
-  await page.evaluate(() => {
-    const region = document.querySelector('[data-scan-announce]')!;
-    (window as unknown as { spoken: string[] }).spoken = [];
-    new MutationObserver(() => (window as unknown as { spoken: string[] }).spoken.push(region.textContent ?? ''))
-      .observe(region, { childList: true, characterData: true, subtree: true });
-  });
-  const search = async (query: string) => {
-    await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill(query);
+  try {
+    await page.goto(`${base}catalog/small-bodies/`);
+    await expect(page.locator('[data-search-status]')).toContainText('matches');
+    await page.evaluate(() => {
+      const region = document.querySelector('[data-scan-announce]')!;
+      (window as unknown as { spoken: string[] }).spoken = [];
+      new MutationObserver(() => (window as unknown as { spoken: string[] }).spoken.push(region.textContent ?? ''))
+        .observe(region, { childList: true, characterData: true, subtree: true });
+    });
+    const search = async (query: string) => {
+      await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill(query);
+      await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
+    };
+    const progress = page.locator('[data-scan-progress]');
+    const stop = page.getByRole('button', { name: 'Stop index download', exact: true });
+
+    await search('Vesta');
+    await page.getByRole('button', { name: 'Download index and search', exact: true }).click();
+    await expect(progress).toBeVisible();
+    await expect(page.locator('[data-scan-progress-text]')).toContainText(`of ${manifest.shards.length} files`);
+    await expect(page.locator('[data-search-status]')).toContainText('Waiting for the catalog index download');
+
+    // A number search mid-download answers from its own shards; the download keeps running visibly.
+    await search('433');
+    await expect(page.getByRole('button', { name: '433 Eros (A898 PA)', exact: true })).toBeVisible();
+    await expect(progress).toBeVisible();
+    await expect(stop).toBeVisible();
+
+    await stop.click();
+    await expect(progress).toBeHidden();
+    await expect(page.locator('[data-scan-announce]')).toHaveText('Catalog index download stopped.');
+    holding = false; release();
+
+    // After Stop, a name search asks again before downloading.
+    await search('Vesta');
+    await expect(page.getByRole('button', { name: 'Download index and search', exact: true })).toBeFocused();
+    await page.getByRole('button', { name: 'Download index and search', exact: true }).click();
+    await expect(page.getByRole('button', { name: '4 Vesta (A807 FA)', exact: true })).toBeVisible({ timeout: 120000 });
+    await expect(progress).toBeHidden();
+    await expect(page.locator('[data-scan-announce]')).toHaveText('Catalog index ready; searches now run from memory.');
+    const spoken = await page.evaluate(() => (window as unknown as { spoken: string[] }).spoken);
+    expect(spoken.length, spoken.join(' | ')).toBeLessThanOrEqual(16);
+
+    const downloaded = indexRequests.length;
+    await search('Pallas');
+    await expect(page.getByRole('button', { name: '2 Pallas (A802 FA)', exact: true })).toBeVisible();
+    await page.getByLabel('Physical size').selectOption('known');
     await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
-  };
-  const progress = page.locator('[data-scan-progress]');
-  const stop = page.getByRole('button', { name: 'Stop index download', exact: true });
-
-  await search('Vesta');
-  await page.getByRole('button', { name: 'Download index and search', exact: true }).click();
-  await expect(progress).toBeVisible();
-  await expect(page.locator('[data-scan-progress-text]')).toContainText(`of ${manifest.shards.length} files`);
-  await expect(page.locator('[data-search-status]')).toContainText('Waiting for the catalog index download');
-
-  // A number search mid-download answers from its own shards; the download keeps running visibly.
-  await search('433');
-  await expect(page.getByRole('button', { name: '433 Eros (A898 PA)', exact: true })).toBeVisible();
-  await expect(progress).toBeVisible();
-  await expect(stop).toBeVisible();
-
-  await stop.click();
-  await expect(progress).toBeHidden();
-  await expect(page.locator('[data-scan-announce]')).toHaveText('Catalog index download stopped.');
-  holding = false; release();
-
-  // After Stop, a name search asks again before downloading.
-  await search('Vesta');
-  await expect(page.getByRole('button', { name: 'Download index and search', exact: true })).toBeFocused();
-  await page.getByRole('button', { name: 'Download index and search', exact: true }).click();
-  await expect(page.getByRole('button', { name: '4 Vesta (A807 FA)', exact: true })).toBeVisible({ timeout: 120000 });
-  await expect(progress).toBeHidden();
-  await expect(page.locator('[data-scan-announce]')).toHaveText('Catalog index ready; searches now run from memory.');
-  const spoken = await page.evaluate(() => (window as unknown as { spoken: string[] }).spoken);
-  expect(spoken.length, spoken.join(' | ')).toBeLessThanOrEqual(16);
-
-  const downloaded = indexRequests.length;
-  await search('Pallas');
-  await expect(page.getByRole('button', { name: '2 Pallas (A802 FA)', exact: true })).toBeVisible();
-  await page.getByLabel('Physical size').selectOption('known');
-  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
-  await expect(page.locator('[data-search-status]')).toHaveText(/^\d+ match(es)?; /);
-  await expect(page.getByRole('button', { name: '2 Pallas (A802 FA)', exact: true })).toBeVisible();
-  expect(indexRequests.length).toBe(downloaded);
+    await expect(page.locator('[data-search-status]')).toHaveText(/^\d+ match(es)?; /);
+    await expect(page.getByRole('button', { name: '2 Pallas (A802 FA)', exact: true })).toBeVisible();
+    expect(indexRequests.length).toBe(downloaded);
+  } finally {
+    holding = false;
+    release();
+  }
 });
 
 test('on a phone every catalog table fits without sideways scrolling (SPEC A140)', async ({ page }) => {
@@ -78,6 +83,7 @@ test('on a phone every catalog table fits without sideways scrolling (SPEC A140)
   await page.goto(`${base}catalog/`);
   await page.evaluate(() => document.querySelectorAll('details').forEach(details => { details.open = true; }));
   const overflow = await page.evaluate(() => [...document.querySelectorAll('.table-wrap')].map(wrap => wrap.scrollWidth - wrap.clientWidth));
+  expect(overflow.length).toBeGreaterThan(0);
   expect(overflow.every(pixels => pixels <= 0), `overflowing tables: ${overflow}`).toBe(true);
   // Group stays: it is the moon's family (Galilean, Norse, Inuit...).
   await expect(page.locator('[data-moon-section] th', { hasText: 'Group' }).first()).toBeVisible();
@@ -179,10 +185,7 @@ test('small-body explorer uses modal dialog on mobile, transitions across 900px,
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto(`${base}catalog/small-bodies/`);
   const checkLayout = async (label: string) => {
-    const smallest = await page.evaluate(() => Math.min(...[...document.querySelectorAll('body *')]
-      .filter(element => element.checkVisibility() && [...element.childNodes].some(node => node.nodeType === 3 && node.textContent!.trim()))
-      .map(element => parseFloat(getComputedStyle(element).fontSize))));
-    expect(smallest, `smallest visible text (${label})`).toBeGreaterThanOrEqual(12);
+    await assertReadableFontSizes(page, label);
     expect(await page.evaluate(() => document.documentElement.scrollWidth), `scrollWidth at 320px (${label})`).toBeLessThanOrEqual(320);
   };
   await checkLayout('initial');
@@ -197,4 +200,67 @@ test('small-body explorer uses modal dialog on mobile, transitions across 900px,
   await expect(page.locator('[data-object-title]')).toHaveText('4 Vesta (A807 FA)');
   expect(await dialog.evaluate(el => getComputedStyle(el).borderTopLeftRadius)).toBe('0px');
   await checkLayout('modal details');
+});
+
+test('small-body validation, error handling, pagination, consent dismiss, malformed catalog hash, and basket handoff', async ({ page }) => {
+  // 1. Malformed percent-encoded hash on /catalog/ never throws an uncaught URIError.
+  await page.goto(`${base}catalog/#%E0%A4%A`);
+  await expect(page.locator('[data-body-count]')).toContainText('bodies.');
+
+  // 2. Invalid qmax=0 + group change is blocked by form validation instead of triggering worker error.
+  await page.goto(`${base}catalog/small-bodies/`);
+  await expect(page.locator('[data-search-status]')).toContainText('matches');
+  const qmax = page.getByLabel('Closest approach to Sun (AU)');
+  await qmax.fill('0');
+  await page.getByLabel('Orbital class').selectOption('TNO');
+  await expect(page.locator('[data-search-status]')).not.toContainText('Invalid catalog request');
+  await qmax.fill('');
+
+  // 3. Pagination (Next 50 / Previous 50) and Not now consent dismiss.
+  await page.getByLabel('Orbital class').selectOption('');
+  await expect(page.locator('[data-search-status]')).toContainText('matches');
+  await page.getByRole('button', { name: 'Next 50', exact: true }).click();
+  await expect(page.locator('[data-page]')).toHaveText('Page 2');
+  await page.getByRole('button', { name: 'Previous 50', exact: true }).click();
+  await expect(page.locator('[data-page]')).toHaveText('Page 1');
+
+  await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill('Vesta');
+  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
+  await page.getByRole('button', { name: 'Not now', exact: true }).click();
+  await expect(page.locator('[data-scan-consent]')).toBeHidden();
+  await expect(page.locator('[data-search-status]')).toContainText('Search not run');
+
+  // 4. Basket add, remove, and Prepare live experiment handoff to the 3D simulator.
+  await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill('4');
+  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
+  await page.getByRole('button', { name: '4 Vesta (A807 FA)', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Add to experiment', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Add to experiment', exact: true }).click();
+  await expect(page.locator('[data-basket-count]')).toHaveText('1 / 16');
+  await page.locator('[data-basket-summary]').click();
+  await page.getByRole('button', { name: 'Remove 4 Vesta (A807 FA)', exact: true }).click();
+  await expect(page.locator('[data-basket-count]')).toHaveText('0 / 16');
+  await page.getByRole('button', { name: 'Add to experiment', exact: true }).click();
+  await expect(page.locator('[data-basket-count]')).toHaveText('1 / 16');
+  await page.getByRole('button', { name: 'Prepare live experiment', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`${base}\\?experiment=1$`));
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running', { timeout: 30000 });
+  await expect(page.locator('[data-experiment-status]')).toContainText('Prepared: 1 catalog bodies');
+  await page.getByRole('button', { name: 'Start prepared experiment', exact: true }).click();
+  await expect(page.locator('[data-experiment-status]')).toContainText('Catalog experiment started with 10 active bodies');
+
+  // 5. Worker shard HTTP 500 and tampered-shard SHA-256 errors display cleanly.
+  let mode: 'ok' | '500' | 'tamper' = '500';
+  await page.route(/\/catalog\/TNO-\d{4}-index\.json\.gz/, route => {
+    if (mode === '500') return route.fulfill({ status: 500, body: '' });
+    if (mode === 'tamper') return route.fulfill({ status: 200, body: '[]', contentType: 'application/json' });
+    return route.continue();
+  });
+  await page.goto(`${base}catalog/small-bodies/`);
+  await expect(page.locator('[data-search-status]')).toContainText('matches');
+  await page.getByLabel('Orbital class').selectOption('TNO');
+  await expect(page.locator('[data-search-status]')).toContainText('500');
+  mode = 'tamper';
+  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
+  await expect(page.locator('[data-search-status]')).toContainText('snapshot mismatch');
 });

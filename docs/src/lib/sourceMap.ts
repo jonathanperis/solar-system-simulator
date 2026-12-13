@@ -27,7 +27,7 @@ export const sourceSections: SourceSection[] = [
   {
     label: 'Simulation core',
     path: 'src/sim/',
-    responsibility: 'raylib-independent SI bodies, Newtonian forces, planetary J2 oblateness, Verlet/Euler stepping, diagnostics, lessons, opt-in head-on contact, conic propagation, dated epoch states, and scene factories.',
+    responsibility: 'raylib-independent SI bodies, Newtonian forces, planetary J2 oblateness, Verlet/Yoshida-4/Euler stepping, opt-in 1PN Schwarzschild correction (Mercury GR lesson), diagnostics, lessons, opt-in head-on contact, conic propagation, dated epoch states, and scene factories.',
     verification: 'make test-core covers initial states, orbital references, J2 nodal precession, convergence, conservation, collisions, and source-catalog contracts without raylib.'
   },
   {

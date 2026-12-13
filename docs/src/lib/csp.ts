@@ -2,9 +2,9 @@
  * Content-Security-Policy for every generated page.
  *
  * The site ships no inline scripts, inline style elements or style attributes:
- * Astro emits bundled modules/stylesheets as files (see astro.config.mjs), the
- * atlas positions come from a generated stylesheet, and analytics bootstraps
- * from a static file. That keeps the policy free of hashes and 'unsafe-inline'.
+ * Astro emits bundled modules/stylesheets as files (see astro.config.mjs), and
+ * analytics bootstraps from a static file. That keeps the policy free of hashes
+ * and 'unsafe-inline'.
  *
  * - 'wasm-unsafe-eval' permits WebAssembly compilation (simulator, comparison
  *   lab, catalog orbit kernel) without allowing JavaScript eval.
@@ -23,6 +23,11 @@ export const analyticsHosts = {
   img: ['https://*.google-analytics.com', 'https://*.googletagmanager.com']
 } as const;
 
+/** Shared GA4 measurement-ID validator (matches public/scripts/analytics.js). */
+export function isValidGaId(id: unknown): id is string {
+  return typeof id === 'string' && /^G-[A-Z0-9]+$/.test(id);
+}
+
 export function contentSecurityPolicy(analytics: boolean): string {
   const extra = (hosts: readonly string[]) => analytics ? hosts : [];
   const directives: [string, ...string[]][] = [
@@ -33,6 +38,8 @@ export function contentSecurityPolicy(analytics: boolean): string {
     ['font-src', "'self'"],
     ['connect-src', "'self'", ...extra(analyticsHosts.connect)],
     ['worker-src', "'self'"],
+    ['frame-src', "'none'"],
+    ['media-src', "'none'"],
     ['object-src', "'none'"],
     ['base-uri', "'self'"],
     ['form-action', "'self'"]

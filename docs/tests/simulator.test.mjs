@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { createSimulatorModule, firstWaveTextures, loadRuntimeBelt, loadRuntimeFaintStars, loadRuntimeTextures, filterRuntimeBodies, runtimeBodyFilterStatus, moveSelectByKey, routeSimulatorKeyboard, isEditableTarget, toggleHelpPanel, parseSceneLink, resolveStartupPlan, buildDateCopyUrl, parsePreparedExperiment, experimentTextLimitBytes, sceneDate, sceneSecondsAt, sceneSecondsAtDate, dateRunNote, dateRunArrived, sceneSecondsAtLink, linkForSceneSeconds, skyFieldAtLink, linkForSkyField, skyReadout, clockNote, speedLabels, findMatches, formatSpacing, formatDistance, formatSpeed, formatMass, formatRadius, formatPeriod, formatFromEarth, runtimeCommands } from '../src/lib/simulator.ts';
+import { createSimulatorModule, firstWaveTextures, loadRuntimeBelt, loadRuntimeFaintStars, loadRuntimeTextures, filterRuntimeBodies, runtimeBodyFilterStatus, moveSelectByKey, routeSimulatorKeyboard, isEditableTarget, toggleHelpPanel, parseSceneLink, resolveStartupPlan, buildDateCopyUrl, parsePreparedExperiment, experimentTextLimitBytes, sceneDate, sceneSecondsAt, sceneSecondsAtDate, clampDateRunSeconds, dateRunMaxSeconds, dateRunNote, dateRunArrived, sceneSecondsAtLink, linkForSceneSeconds, skyFieldAtLink, linkForSkyField, skyReadout, clockNote, speedLabels, findMatches, formatSpacing, formatDistance, formatSpeed, formatMass, formatRadius, formatPeriod, formatFromEarth, runtimeCommands } from '../src/lib/simulator.ts';
 import { cometExperimentText, curatedComets, formatCometProvenance, launchCometExperiment } from '../src/lib/comets.ts';
 import { errorMessage, downloadText } from '../src/lib/browser.ts';
 import { implementedBodies } from '../src/lib/bodies.ts';
@@ -10,7 +10,7 @@ import { findSkyEvent, skyEventHref, skyEvents } from '../src/lib/skyEvents.ts';
 test('browser form keys and Tab bypass GLFW; canvas Space pauses without scrolling', () => {
   for (const [key, focused, reachesGlfw, cancelled] of [
     ['Tab', true, false, false], ['Tab', false, false, false],
-    ['Backspace', false, false, false], [' ', false, true, false],
+    ['Backspace', false, false, false], ['Backspace', true, false, false], [' ', false, true, false],
     ['v', false, true, false], ['v', true, true, false], [' ', true, true, true]
   ]) {
     const target = new EventTarget();
@@ -236,7 +236,7 @@ test('user-facing messages omit raw error prefixes and downloads revoke their UR
   assert.deepEqual(revoked, ['blob:fixture']);
 });
 
-test('texture loader keeps fallbacks for failed downloads, bad names and exhausted memory', async () => {
+test('texture loader keeps fallbacks for failed downloads, bad names and exhausted memory', async t => {
   const files = ['sun.jpg', 'mars.jpg', '../evil.jpg', 'moon.jpg'];
   const writes = [], loads = [];
   let nextPointer = 1024, mallocs = 0;
@@ -250,26 +250,22 @@ test('texture loader keeps fallbacks for failed downloads, bad names and exhaust
     _solar_web_load_texture: (slot, pointer, length) => { loads.push([slot, length]); return 1; }
   };
   const realFetch = globalThis.fetch, realWarn = console.warn;
+  t.after(() => { globalThis.fetch = realFetch; console.warn = realWarn; });
   const warnings = [];
   globalThis.fetch = async url => String(url).endsWith('mars.jpg')
     ? new Response('', { status: 404 }) : new Response(new Uint8Array([1, 2, 3]));
   console.warn = message => warnings.push(message);
-  try {
-    const canvas = { dataset: {} };
-    await loadRuntimeTextures(runtime, canvas, new URL('https://example.test/solar/wasm/runtime.js'));
-    assert.equal(canvas.dataset.textures, '1/4');
-    assert.deepEqual(loads.map(([slot]) => slot), [0]);
-    assert.ok(!writes.includes(0), 'never writes texture bytes at address 0');
-    assert.ok(warnings.some(w => w.includes('mars.jpg') && w.includes('404')));
-    assert.ok(warnings.some(w => w.includes('unexpected texture name')));
-    assert.ok(warnings.some(w => w.includes('moon.jpg') && w.includes('out of WebAssembly memory')));
-  } finally {
-    globalThis.fetch = realFetch;
-    console.warn = realWarn;
-  }
+  const canvas = { dataset: {} };
+  await loadRuntimeTextures(runtime, canvas, new URL('https://example.test/solar/wasm/runtime.js'));
+  assert.equal(canvas.dataset.textures, '1/4');
+  assert.deepEqual(loads.map(([slot]) => slot), [0]);
+  assert.ok(!writes.includes(0), 'never writes texture bytes at address 0');
+  assert.ok(warnings.some(w => w.includes('mars.jpg') && w.includes('404')));
+  assert.ok(warnings.some(w => w.includes('unexpected texture name')));
+  assert.ok(warnings.some(w => w.includes('moon.jpg') && w.includes('out of WebAssembly memory')));
 });
 
-test('the belt loads once whether texture setup succeeds or gives up early (SPEC A131)', async () => {
+test('the belt loads once whether texture setup succeeds or gives up early (SPEC A131)', async t => {
   const canvas = { dataset: {} };
   let calls = 0;
   const belt = async () => { calls++; };
@@ -279,20 +275,17 @@ test('the belt loads once whether texture setup succeeds or gives up early (SPEC
   // A normal run starts it exactly once, between the waves; a failing
   // callback never breaks the loader.
   const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
   globalThis.fetch = async () => new Response(new Uint8Array([1, 2, 3]));
-  try {
-    const runtime = {
-      _solar_web_texture_count: () => 2, ccall: (name, result, types, [slot]) => ['sun.jpg', 'mercury.jpg'][slot],
-      _malloc: bytes => bytes, _free: () => {}, HEAPU8: { set: () => {} }, _solar_web_load_texture: () => 1,
-    };
-    calls = 0;
-    await loadRuntimeTextures(runtime, canvas, new URL('https://example.test/wasm/runtime.js'), belt);
-    assert.equal(calls, 1);
-    await loadRuntimeTextures(runtime, canvas, new URL('https://example.test/wasm/runtime.js'), async () => { throw new Error('belt failed'); });
-    assert.equal(canvas.dataset.textures, '2/2');
-  } finally {
-    globalThis.fetch = realFetch;
-  }
+  const runtime = {
+    _solar_web_texture_count: () => 2, ccall: (name, result, types, [slot]) => ['sun.jpg', 'mercury.jpg'][slot],
+    _malloc: bytes => bytes, _free: () => {}, HEAPU8: { set: () => {} }, _solar_web_load_texture: () => 1,
+  };
+  calls = 0;
+  await loadRuntimeTextures(runtime, canvas, new URL('https://example.test/wasm/runtime.js'), belt);
+  assert.equal(calls, 1);
+  await loadRuntimeTextures(runtime, canvas, new URL('https://example.test/wasm/runtime.js'), async () => { throw new Error('belt failed'); });
+  assert.equal(canvas.dataset.textures, '2/2');
 });
 
 test('faint-star loader fetches ../sky/stars_faint.bin after Wave 2 and handles load, invalid, 404, and OOM fallbacks', async t => {
@@ -517,6 +510,27 @@ test('Go to date reads a TDB instant and says how the run will go (SPEC A134)', 
   assert.ok(Number.isNaN(sceneSecondsAtDate('2076-06-09', '00:00')));
   assert.ok(sceneSecondsAtDate('2076-06-08', '23:59') < 2 ** 31);
   assert.ok(Number.isNaN(sceneSecondsAtDate('', '00:00')));
+  // Calendar rollover and trailing time garbage must be rejected, not silently shifted.
+  assert.ok(Number.isFinite(sceneSecondsAtDate('2028-02-29', '12:00')), '2028 is a leap year');
+  for (const [date, time] of [
+    ['2026-06-31', '00:00'],
+    ['2026-02-29', '00:00'],
+    ['2026-02-31', '00:00'],
+    ['2026-13-01', '00:00'],
+    ['2026-00-10', '00:00'],
+    ['2026-06-10', '25:99'],
+    ['2026-06-10', '24:00'],
+    ['2026-06-10', '12:60'],
+    ['2026-06-10', '12:00junk'],
+    ['2026-06-10', '12:00:00']
+  ]) {
+    assert.ok(Number.isNaN(sceneSecondsAtDate(date, time)), `should reject ${date} ${time}`);
+  }
+  assert.equal(clampDateRunSeconds(-500), 0);
+  assert.equal(clampDateRunSeconds(NaN), 0);
+  assert.equal(clampDateRunSeconds(Infinity), 0);
+  assert.equal(clampDateRunSeconds(12345), 12345);
+  assert.equal(clampDateRunSeconds(dateRunMaxSeconds + 999999), dateRunMaxSeconds);
   assert.equal(dateRunNote(135 * 86400, 0), 'Plays forward about 9 s at 15 d/s.');
   assert.equal(dateRunNote(10 * 365.25 * 86400, 0), 'Plays forward about 4 min at 15 d/s.');
   assert.equal(dateRunNote(86400, 2 * 86400), 'Restarts at 2026-06-09, then plays under a second.');
@@ -790,4 +804,138 @@ test('curated comets & interstellar visitors format SOLAR_EXPERIMENT_V1 TSV matc
   assert.throws(() => cometExperimentText([curatedComets[0], curatedComets[0]]), /Duplicate/);
   assert.throws(() => launchCometExperiment([curatedComets[0]], 'bad-hash!', '/'), /snapshot/i);
   assert.equal(runtimeCommands.trails, 10);
+});
+
+test('runtime module defers #advanced-panel diagnostics while closed, flushes on open, and aborts cleanly on failure', async t => {
+  const keys = ['status', 'controls', 'elapsed', 'interval', 'parent', 'distance', 'speed', 'period', 'mass', 'radius',
+    'camera', 'achieved', 'pending', 'scene', 'acceleration', 'specificEnergy', 'energy', 'energyChange',
+    'momentum', 'angularMomentum', 'integration', 'magnification', 'position', 'velocity'];
+  const readouts = Object.fromEntries(keys.map(key => [key, { textContent: '' }]));
+  let closedExtra = false, failNotified = false;
+  const forceTimeEl = { textContent: '' };
+  const forceBodyEl = { children: [], replaceChildren(...nodes) { this.children = nodes; }, append(node) { this.children.push(node); } };
+  const origDoc = globalThis.document;
+  t.after(() => { globalThis.document = origDoc; });
+  globalThis.document = {
+    createElement: tag => ({ tag, textContent: '', colSpan: 1, children: [], append(node) { this.children.push(node); } })
+  };
+  const fakeRoot = {
+    querySelector: sel => sel === '[data-forces-time]' ? forceTimeEl : sel === '[data-runtime-forces]' ? forceBodyEl : null,
+    querySelectorAll: sel => sel === 'dialog[open]' ? [{ close: () => { closedExtra = true; } }] : []
+  };
+  const advancedPanel = { open: false };
+  const controls = {
+    panels: [{ disabled: true, closest: () => null }],
+    advancedPanel,
+    onFail: () => { failNotified = true; },
+    onState: () => {},
+    filterStatus: { textContent: '' }, pause: { textContent: '' }, step: { disabled: true, textContent: '' },
+    rotate: { attrs: {}, setAttribute(n, v) { this.attrs[n] = v; }, getAttribute(n) { return this.attrs[n] ?? null; } },
+    body: { value: '', replaceChildren() {} }, speed: { value: '' }, search: { value: '' }, group: { value: '' },
+    lesson: { value: '' }, scene: { value: '' }, method: { value: '' }, dt: { value: '' }, factor: { value: '', min: '' },
+    vectors: { attrs: {}, setAttribute() {}, getAttribute() { return null; } },
+    grid: { attrs: {}, setAttribute() {}, getAttribute() { return null; } },
+    labels: { attrs: {}, setAttribute() {}, getAttribute() { return null; } },
+    orbits: { attrs: {}, setAttribute() {}, getAttribute() { return null; } },
+    contact: { textContent: '', hidden: true }
+  };
+  const runtime = createSimulatorModule({ closest: () => fakeRoot }, readouts, new URL('https://example.test/runtime.js'), controls);
+  const state = {
+    body: 'Comet', parent: 'Sun', view: 'Illustrative', cameraTarget: 'Comet', selected: 1,
+    paused: false, speedPreset: 1, autoRotate: false, elapsedSeconds: 30, intervalSeconds: 300,
+    trailsFailed: true, hasParent: true, distanceM: 1e11, speedMps: 50000, massKg: 1e14,
+    radiusM: 5000, zoom: 2, massQuality: 3, radiusQuality: 3, achievedTimeScale: 25,
+    pendingSeconds: 0, shortTimescale: true, periodS: NaN
+  };
+  runtime.reportState(state);
+  assert.equal(readouts.status.textContent, 'Trail recording paused: memory unavailable.');
+  assert.equal(readouts.period.textContent, 'Unbound (no closed orbit)');
+  assert.match(readouts.mass.textContent, /published; quality unclassified/);
+  assert.match(readouts.radius.textContent, /published; quality unclassified/);
+  assert.equal(readouts.achieved.textContent, '25.00 seconds / second');
+
+  const labState = {
+    lesson: 1, method: 2, dt: 15, ticks: 10, factor: 1, acceleration: 0.006,
+    specificEnergy: -4e8, energy: -1e33, energyChange: 1e-12, isolated: false,
+    momentum: 1e29, angularMomentum: 2e40, magnification: 5, trailFrame: 1,
+    vectors: false, position: [1, 2, 3], velocity: [4, 5, 6], contactMode: 0
+  };
+  runtime.reportLabState(labState);
+  runtime.reportForces({ time: 30, rows: [{ name: 'Sun', magnitude: 0.006, fraction: 1, vector: [-0.006, 0, 0] }] });
+  // While #advanced-panel is closed, diagnostic DOM text and force rows stay untouched.
+  assert.equal(readouts.energy.textContent, '');
+  assert.equal(forceBodyEl.children.length, 0);
+
+  // Opening #advanced-panel flushes cached lab diagnostics and force table immediately.
+  advancedPanel.open = true;
+  runtime.flushAdvancedPanel();
+  assert.match(readouts.energy.textContent, /-1\.000000e\+33 J/);
+  assert.equal(forceTimeEl.textContent, '30 simulated seconds');
+  assert.equal(forceBodyEl.children.length, 1);
+
+  // Failure aborts signal, clears onState, runs onFail, and closes all open dialogs.
+  assert.equal(runtime.isFailed(), false);
+  runtime.onAbort('WebGL context lost');
+  assert.equal(runtime.isFailed(), true);
+  assert.equal(runtime.abortSignal.aborted, true);
+  assert.equal(controls.onState, undefined);
+  assert.equal(failNotified, true);
+  assert.equal(closedExtra, true);
+});
+
+test('asset loaders stop cleanly when runtime fails or signal aborts, and handle decode=0 / inventory throws', async t => {
+  const realFetch = globalThis.fetch, realWarn = console.warn;
+  t.after(() => { globalThis.fetch = realFetch; console.warn = realWarn; });
+  const warnings = [];
+  console.warn = message => warnings.push(message);
+
+  // Aborted controller skips fetches, malloc, and warnings completely.
+  const controller = new AbortController();
+  controller.abort();
+  let mallocCalls = 0, fetchCalls = 0;
+  globalThis.fetch = async () => { fetchCalls++; return new Response(new Uint8Array([1, 2])); };
+  const abortedRuntime = {
+    _solar_web_texture_count: () => 2,
+    ccall: () => 'sun.jpg',
+    _malloc: () => { mallocCalls++; return 64; },
+    _free: () => {},
+    HEAPU8: new Uint8Array(128),
+    _solar_web_load_texture: () => 1,
+    _solar_web_load_belt: () => 1,
+    isFailed: () => true
+  };
+  const canvas = { dataset: {} };
+  await loadRuntimeTextures(abortedRuntime, canvas, new URL('https://example.test/wasm/app.js'),
+    () => loadRuntimeBelt(abortedRuntime, canvas, new URL('https://example.test/wasm/app.js'), controller.signal),
+    undefined, controller.signal);
+  assert.equal(fetchCalls, 0);
+  assert.equal(mallocCalls, 0);
+  assert.deepEqual(warnings, []);
+
+  // Texture decode returning 0 warns and does not increment loaded count; inventory throw warns cleanly.
+  globalThis.fetch = async () => new Response(new Uint8Array([9, 8, 7]));
+  const decodeZeroRuntime = {
+    _solar_web_texture_count: () => 1,
+    ccall: () => 'sun.jpg',
+    _malloc: () => 16,
+    _free: () => {},
+    HEAPU8: new Uint8Array(64),
+    _solar_web_load_texture: () => 0
+  };
+  await loadRuntimeTextures(decodeZeroRuntime, canvas, new URL('https://example.test/wasm/app.js'));
+  assert.equal(canvas.dataset.textures, '0/1');
+  assert.ok(warnings.some(w => w.includes('could not be decoded')));
+
+  const throwingInventory = { _solar_web_texture_count: () => { throw new Error('boom'); } };
+  await loadRuntimeTextures(throwingInventory, canvas, new URL('https://example.test/wasm/app.js'));
+  assert.ok(warnings.some(w => w.includes('Texture inventory unavailable')));
+
+  // Invalid / conflicting resolveStartupPlan queries.
+  assert.deepEqual(resolveStartupPlan('?scene=invalid&body=unknown&lesson=nope'), {
+    requestedBody: undefined,
+    requestedLesson: undefined,
+    requestedScene: undefined
+  });
+  assert.equal(resolveStartupPlan('?lesson=saturn-system').requestedLesson, undefined);
+  assert.equal(resolveStartupPlan('?lesson=collision').requestedLesson?.dt, 0.1);
 });

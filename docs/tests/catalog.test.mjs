@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
-import { matchesIndex, experimentText, fetchPacked, physicalValues, numericIdentityCandidates, routeShards, ColumnarIndex, columnarRowLimit, integrityUnavailableMessage, catalogAssetUrl, parseWorkerMessage, createProgressAnnouncer } from '../src/lib/catalog.ts';
+import { matchesIndex, experimentText, fetchPacked, physicalValues, numericIdentityCandidates, routeShards, ColumnarIndex, columnarRowLimit, integrityUnavailableMessage, catalogAssetUrl, parseWorkerMessage, createProgressAnnouncer, dwarfPlanetSpkIds } from '../src/lib/catalog.ts';
 import { computeRingLabels, desktopDetailsBreakpoint, detailsPresentationMode, formatMapStatus, shouldAutoOpenMapOnInspect } from '../src/lib/catalogExplorer.ts';
 
 test('catalog filters retain provisional designations, missing size, and explicit physical supplements', () => {
@@ -19,6 +19,13 @@ test('catalog filters retain provisional designations, missing size, and explici
   assert.throws(() => experimentText(Array(17).fill(record),2461200.5),/16/);
   const missing = [...record]; missing[5]=null;
   assert.throws(() => experimentText([missing],2461200.5),/orbit/i);
+  const dirty = [...record]; dirty[1] = '134340\tPluto\n\r\x00(1930 BM)';
+  const cleaned = experimentText([dirty], 2461200.5).split('\n')[1].split('\t')[1];
+  assert.equal(cleaned, '134340 Pluto   (1930 BM)');
+  for (const id of [20000001, 20134340, 20136199, 20136472, 20136108]) {
+    assert.equal(dwarfPlanetSpkIds.has(id), true, String(id));
+  }
+  assert.equal(dwarfPlanetSpkIds.has(20000004), false);
 });
 
 test('digits-only queries are identity lookups routed by manifest ID ranges', () => {
@@ -57,6 +64,17 @@ test('the columnar index searches case-insensitively, filters, paginates and res
   assert.deepEqual(index.search(all, 0, 50).hits.find(h => h.id === 54000001), { id: 54000001, name: '(2020 AB)', perihelion: null, orbit: false, group: 'AMO' });
   assert.throws(() => new ColumnarIndex(columnarRowLimit + 1), /bound/);
   assert.throws(() => index.append([[1,'x','x',1,null,true]], 'MBA'), /more rows/);
+
+  // Extra designation search merge and ensureCaseBits buffer growth for long ASCII names.
+  const longName = 'A'.repeat(40) + ' LongBodyName ' + 'Z'.repeat(40);
+  const extraIdx = new ColumnarIndex(2);
+  extraIdx.append([
+    [1, longName, '1', 2.0, 10, true],
+    [2, 'Nameless Rock', '2026 ZZ99', 1.5, null, true]
+  ], 'MBA');
+  extraIdx.finish();
+  assert.equal(extraIdx.displayName(0), longName);
+  assert.deepEqual(extraIdx.search({ ...all, query: 'zz99' }, 0, 50).hits.map(h => h.id), [2]);
 });
 
 test('download progress reaches the live region at most every 10% or 5 s', () => {
@@ -99,8 +117,9 @@ test('worker messages are validated strictly before any request is built', () =>
   assert.equal(parseWorkerMessage(search, origin)?.type, 'search');
   assert.equal(parseWorkerMessage({ type: 'record', base: `${origin}/catalog/`, manifest, id: 1, group: 'MBA', request: 2 }, origin)?.type, 'record');
   assert.deepEqual(parseWorkerMessage({ type: 'cancel' }, origin), { type: 'cancel' });
+  assert.equal(parseWorkerMessage({ ...search, query: 'x'.repeat(200) }, origin)?.type, 'search');
   for (const bad of [null, 'search', { type: 'other' }, { ...search, base: 'https://evil.test/catalog/' }, { ...search, page: -1 }, { ...search, request: 1.5 },
-    { ...search, query: 7 }, { ...search, size: 'huge' }, { ...search, qmax: 'x' }, { ...search, query: 'x'.repeat(300) },
+    { ...search, query: 7 }, { ...search, size: 'huge' }, { ...search, qmax: 'x' }, { ...search, qmax: 0 }, { ...search, qmax: -1 }, { ...search, qmax: NaN }, { ...search, query: 'x'.repeat(201) },
     { ...search, manifest: { ...manifest, schema: 1 } }, { ...search, manifest: { ...manifest, sourceSha256: '../x' } },
     { ...search, manifest: { ...manifest, shards: [{ ...manifest.shards[0], index: { ...manifest.shards[0].index, file: '../secret' } }] } },
     { type: 'record', base: `${origin}/catalog/`, manifest, id: 'x', group: 'MBA', request: 2 }])
@@ -120,6 +139,17 @@ test('packed assets verify before decoding with or without transparent HTTP deco
   assert.deepEqual(await fetchPacked('https://site.test/catalog/',asset,'ab'.repeat(32)),{bodies:1564244});
   globalThis.fetch=async()=>new Response(Buffer.from('{"bodies":0}'));
   await assert.rejects(fetchPacked('https://site.test/catalog/',asset,'ab'.repeat(32)),/snapshot mismatch/);
+  // Tampered gzipped payload also fails SHA-256 verification before decompression.
+  globalThis.fetch=async()=>new Response(gzipSync(Buffer.from('{"bodies":0}'),{mtime:0}));
+  await assert.rejects(fetchPacked('https://site.test/catalog/',asset,'ab'.repeat(32)),/snapshot mismatch/);
+  // Non-200 HTTP status fails cleanly with status code.
+  globalThis.fetch=async()=>new Response('',{status:503});
+  await assert.rejects(fetchPacked('https://site.test/catalog/',asset,'ab'.repeat(32)),/503/);
+  // AbortSignal propagates to fetch.
+  const controller=new AbortController();
+  controller.abort();
+  globalThis.fetch=async(_url,{signal})=>{signal?.throwIfAborted();return new Response(compressed);};
+  await assert.rejects(fetchPacked('https://site.test/catalog/',asset,'ab'.repeat(32),controller.signal),{name:'AbortError'});
 });
 
 test('density map AU ring labels stagger cleanly so 1 AU and 3 AU never overlap', () => {

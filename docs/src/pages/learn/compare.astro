@@ -4,6 +4,7 @@ import { normalizeBase } from '../../lib/base';
 import { buildRevision } from '../../lib/site';
 import { guidedChallenges, guidedLessons } from '../../lib/lessonCatalog';
 const base = normalizeBase(import.meta.env.BASE_URL);
+const labSrc = `${base}wasm/learning-lab.mjs?revision=${encodeURIComponent(buildRevision)}`;
 const defaultChallenge = guidedChallenges[0];
 const plots = [
   ['trajectory', 'Overlaid trajectories', 'Physical ecliptic-plane projection seen from north'],
@@ -16,7 +17,10 @@ const plots = [
 ];
 ---
 <BaseLayout title="Compare" description="Run matched C physics experiments, compare live measurements, and share reproducible orbital lessons.">
-  <section class="comparison" data-comparison data-lab-src={`${base}wasm/learning-lab.mjs?revision=${encodeURIComponent(buildRevision)}`}>
+  <Fragment slot="head">
+    <link rel="preload" as="script" href={labSrc} crossorigin />
+  </Fragment>
+  <section class="comparison" data-comparison data-lab-src={labSrc}>
     <header class="compare-header">
       <p class="eyebrow"><a href={`${base}learn/`}>Learn</a> / compare</p>
       <h1>Compare two runs</h1>
@@ -102,7 +106,7 @@ const plots = [
       {plots.map(([field, title, description]) => <figure>
         <h2>{title}</h2>
         <svg viewBox="0 0 500 210" role="img" tabindex="0" aria-label={`${title}: matched C measurements for runs A and B`} aria-describedby={`plot-readout-${field}`} data-plot={field}></svg>
-        <p class="plot-readout" id={`plot-readout-${field}`} data-plot-readout aria-live="polite">Hover or focus chart to inspect (t, A, B) values.</p>
+        <p class="plot-readout" id={`plot-readout-${field}`} data-plot-readout aria-live="polite">Hover or focus chart (←/→, Home/End) to inspect (t, A, B) values.</p>
         <p class="plot-range" data-plot-range>Run a comparison to read axis values.</p>
         <figcaption {...(field === 'trajectory' ? { 'data-trajectory-units': '' } : {})}>{description}</figcaption>
       </figure>)}
@@ -176,7 +180,6 @@ const plots = [
   .runs h2, figure h2 { font-size: 1.15rem; margin: 0 0 .2rem; padding-top: 0; border-top: 0; }
   figure { margin: 0; }
   svg { display: block; width: 100%; height: auto; cursor: crosshair; }
-  svg :global(text) { font: 12px var(--mono); fill: var(--ink); }
   figcaption { font-size: .875rem; color: var(--ink-2); margin-top: 0.25rem; }
   .plot-readout, .plot-range { font: .8125rem/1.4 var(--mono); overflow-wrap: anywhere; margin: 0.25rem 0 0; max-width: none; }
   .plot-range { color: var(--ink-2); }

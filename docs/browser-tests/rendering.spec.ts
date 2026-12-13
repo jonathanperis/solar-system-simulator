@@ -1,4 +1,4 @@
-import { test, expect } from './fixtures';
+import { test, expect, waitFrames } from './fixtures';
 
 const base = '/solar-system-simulator/';
 
@@ -15,6 +15,24 @@ test('the cinematic renderer loads every texture without console errors', async 
   const [loaded, total] = (await canvas.getAttribute('data-textures'))!.split('/').map(Number);
   expect(loaded).toBe(total);
   expect(total).toBe(32); // 14 Solar System Scope maps + 14 USGS moon maps (A109) + 4 relief maps (A164, C9)
+  // Verify the WebGL canvas actually rendered non-blank pixels.
+  const shot = await canvas.screenshot();
+  const nonBlackPixels = await page.evaluate(async rawBytes => {
+    const bitmap = await createImageBitmap(new Blob([new Uint8Array(rawBytes)], { type: 'image/png' }));
+    const offscreen = document.createElement('canvas');
+    offscreen.width = bitmap.width;
+    offscreen.height = bitmap.height;
+    const ctx = offscreen.getContext('2d')!;
+    ctx.drawImage(bitmap, 0, 0);
+    const { data } = ctx.getImageData(0, 0, offscreen.width, offscreen.height);
+    let lit = 0;
+    for (let i = 0; i < data.length; i += 16) {
+      if (data[i] > 16 || data[i + 1] > 16 || data[i + 2] > 16) lit++;
+    }
+    bitmap.close();
+    return lit;
+  }, [...shot]);
+  expect(nonBlackPixels, 'rendered WebGL canvas should contain non-black pixels').toBeGreaterThan(20);
   expect(problems).toEqual([]);
 });
 
@@ -36,9 +54,7 @@ test('the reference grid can be hidden and shown again through C', async ({ page
   await page.getByRole('button', { name: 'View', exact: true }).click();
   const grid = page.getByRole('switch', { name: 'Grid', exact: true });
   await expect(grid).toBeChecked();
-  await expect(grid).toBeChecked();
   await grid.click();
-  await expect(grid).not.toBeChecked();
   await expect(grid).not.toBeChecked();
   await grid.click();
   await expect(grid).toBeChecked();
@@ -46,7 +62,10 @@ test('the reference grid can be hidden and shown again through C', async ({ page
   await expect(labels).toBeChecked();
   await labels.click();
   await expect(labels).not.toBeChecked();
-  await expect(labels).not.toBeChecked();
+  const vectors = page.getByRole('switch', { name: 'Vectors', exact: true });
+  await expect(vectors).not.toBeChecked();
+  await vectors.click();
+  await expect(vectors).toBeChecked();
 });
 
 test('orbit guides start on with parent-relative trails and toggle through C', async ({ page }) => {
@@ -56,15 +75,13 @@ test('orbit guides start on with parent-relative trails and toggle through C', a
   await expect(page.getByRole('button', { name: 'Parent', exact: true })).toHaveAttribute('aria-pressed', 'true');
   const orbits = page.getByRole('switch', { name: 'Orbits', exact: true });
   await expect(orbits).toBeChecked();
-  await expect(orbits).toBeChecked();
   await orbits.click();
-  await expect(orbits).not.toBeChecked();
   await expect(orbits).not.toBeChecked();
   await page.keyboard.press('Escape');
   await page.locator('canvas').focus();
-  // raylib polls keys once a frame: hold the key across a few frames.
+  // raylib polls keys once a frame: hold the key across real animation frames.
   await page.keyboard.down('o');
-  await page.waitForTimeout(150);
+  await waitFrames(page, 4);
   await page.keyboard.up('o');
   await page.getByRole('button', { name: 'View', exact: true }).click();
   await expect(orbits).toBeChecked();
@@ -83,19 +100,19 @@ test('reduced motion starts still, and a drag turns the paused view', async ({ p
   await expect(page.locator('[data-runtime-status]')).toHaveText('Paused');
   const canvas = page.locator('canvas').first();
   await expect(canvas).toHaveAttribute('data-textures', /^(\d+)\/\1$/, { timeout: 45000 }); // no late texture changes the frame
-  await page.waitForTimeout(300);
+  await waitFrames(page, 4);
   const still = await canvas.screenshot();
-  await page.waitForTimeout(300);
+  await waitFrames(page, 4);
   expect((await canvas.screenshot()).equals(still)).toBe(true); // nothing moves on its own
   const box = (await canvas.boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
   for (let step = 1; step <= 10; step++) {
     await page.mouse.move(box.x + box.width / 2 + step * 12, box.y + box.height / 2 + step * 4);
-    await page.waitForTimeout(20);
+    await waitFrames(page, 1);
   }
   await page.mouse.up();
-  await page.waitForTimeout(200);
+  await waitFrames(page, 4);
   expect((await canvas.screenshot()).equals(still)).toBe(false);
 });
 
@@ -115,7 +132,7 @@ test('hovering a body shows the pointer and clicking the selection zooms in', as
   const zoom = page.locator('[data-runtime-camera]');
   const before = await zoom.textContent();
   await page.mouse.down();
-  await page.waitForTimeout(150); // a real click spans frames; raylib polls once per frame
+  await waitFrames(page, 4); // a real click spans frames; raylib polls once per frame
   await page.mouse.up();
   await expect(page.locator('[data-inspector-name]')).toHaveText('Jupiter');
   await expect.poll(() => zoom.textContent(), { timeout: 20000 }).not.toBe(before); // framed closer
@@ -136,27 +153,26 @@ test('edge markers navigate between planets and Escape steps back out', async ({
   let hit: [number, number] | null = null;
   // Walk the left and right edges, where markers for off-screen planets sit.
   // Each step waits two real frames: CI renders slowly, so fixed delays miss.
-  const frames = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(null)))));
   for (const x of [box.x + 38, box.x + box.width - 38]) {
     for (let y = box.y + 20; y < box.y + box.height - 20 && !hit; y += 10) {
       await page.mouse.move(x, y);
-      await frames();
+      await waitFrames(page, 2);
       if (await hovering()) hit = [x, y];
     }
     if (hit) break;
   }
   expect(hit).not.toBeNull();
   await page.mouse.down();
-  await page.waitForTimeout(80);
+  await waitFrames(page, 3);
   await page.mouse.up();
   const name = page.locator('[data-inspector-name]');
   await expect(name).not.toHaveText('Venus');
   await canvas.focus();
   for (let step = 0; step < 2; step++) {
     await page.keyboard.down('Escape');
-    await page.waitForTimeout(80);
+    await waitFrames(page, 3);
     await page.keyboard.up('Escape');
-    await page.waitForTimeout(150);
+    await waitFrames(page, 4);
   }
   await expect(name).toHaveText('Sun');
 });
@@ -174,7 +190,7 @@ test('arrows, address, Back, search, tour and follow drive navigation', async ({
   const press = async (key: string) => {
     await canvas.focus();
     await page.keyboard.down(key);
-    await page.waitForTimeout(80);
+    await waitFrames(page, 3);
     await page.keyboard.up(key);
   };
   await press('ArrowRight');
@@ -208,7 +224,6 @@ test('arrows, address, Back, search, tour and follow drive navigation', async ({
   await page.getByRole('button', { name: 'View', exact: true }).click();
   const follow = page.getByRole('switch', { name: 'Follow', exact: true });
   await follow.click();
-  await expect(follow).toBeChecked();
   await expect(follow).toBeChecked();
 });
 
@@ -247,7 +262,6 @@ test('the small-body cloud loads and toggles', async ({ page }) => {
   await expect(belt).toBeChecked();
   await belt.click();
   await expect(belt).not.toBeChecked();
-  await expect(belt).not.toBeChecked();
 });
 
 // SPEC A124: constellation lines start off and toggle through C.
@@ -258,7 +272,6 @@ test('constellation lines toggle through C', async ({ page }) => {
   const lines = page.getByRole('switch', { name: 'Constellations', exact: true });
   await expect(lines).not.toBeChecked();
   await lines.click();
-  await expect(lines).toBeChecked();
   await expect(lines).toBeChecked();
 });
 
@@ -306,4 +319,43 @@ test('the View panel is a bottom sheet on a short landscape screen', async ({ pa
   const box = (await page.locator('#view-panel').boundingBox())!;
   expect(box.width).toBeGreaterThan(880);
   expect(Math.abs(box.y + box.height - 420)).toBeLessThan(2);
+});
+
+test('WebGL unavailability and webglcontextlost fail visibly, close open dialogs, and disable controls', async ({ page }) => {
+  // 1. Missing WebGL fails visibly before loading the WASM script.
+  await page.addInitScript(() => {
+    const orig = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...args: unknown[]) {
+      if (type === 'webgl' || type === 'webgl2') return null;
+      return (orig as (...a: unknown[]) => unknown).call(this, type, ...args);
+    } as typeof orig;
+  });
+  await page.goto(base);
+  await expect(page.locator('[data-runtime-status]')).toContainText('WebGL is unavailable');
+  const unavailablePanels = await page.locator('[data-runtime-panel]').all();
+  expect(unavailablePanels.length).toBeGreaterThan(0);
+  for (const panel of unavailablePanels) await expect(panel).toHaveAttribute('disabled', '');
+
+  // 2. webglcontextlost on a running canvas calls preventDefault, closes #date-panel, and disables controls.
+  const freshContext = await page.context().browser()!.newContext();
+  const freshPage = await freshContext.newPage();
+  try {
+    await freshPage.goto(base);
+    await expect(freshPage.locator('[data-runtime-status]')).toHaveText('Running');
+    await freshPage.getByRole('button', { name: 'Date', exact: true }).click();
+    await expect(freshPage.locator('#date-panel')).toBeVisible();
+    const prevented = await freshPage.locator('#canvas').evaluate(canvas => {
+      const event = new Event('webglcontextlost', { cancelable: true });
+      canvas.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+    expect(prevented).toBe(true);
+    await expect(freshPage.locator('[data-runtime-status]')).toContainText('WebGL context lost');
+    await expect(freshPage.locator('#date-panel')).toBeHidden();
+    const panels = await freshPage.locator('[data-runtime-panel]').all();
+    expect(panels.length).toBeGreaterThan(0);
+    for (const panel of panels) await expect(panel).toHaveAttribute('disabled', '');
+  } finally {
+    await freshContext.close();
+  }
 });

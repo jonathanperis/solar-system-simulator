@@ -9,6 +9,7 @@ import { coreBodyCount, jovianMoonCount, saturnianMoonCount, uranianMoonCount, n
 // The simulator is the homepage (DESIGN.md, SPEC A100). Every control talks to
 // the C runtime through src/lib/simulator.ts; this page only lays them out.
 const base = normalizeBase(import.meta.env.BASE_URL);
+const runtimeSrc = `${base}wasm/solar-system-simulator.js?revision=${encodeURIComponent(buildRevision)}`;
 const sceneIndex = (scene: string) => lessonOptions.findIndex(([name]) => name === scene);
 const sceneChoices = [
   { index: sceneIndex('core'), label: `Solar system (${coreBodyCount})` },
@@ -25,14 +26,17 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
   .filter(({ name }) => name === 'core' || !sceneNames.includes(name));
 ---
 <BaseLayout variant="instrument" description="Live C11 and raylib solar system in the browser: SI-unit N-body physics starting from the real sky of 2026-06-09.">
-  <section class="instrument" data-simulator data-catalog-manifest={`${base}catalog/manifest.json`} data-runtime-src={`${base}wasm/solar-system-simulator.js?revision=${encodeURIComponent(buildRevision)}`} aria-label="Solar system simulator">
+  <Fragment slot="head">
+    <link rel="preload" as="script" href={runtimeSrc} />
+  </Fragment>
+  <section class="instrument" data-simulator data-catalog-manifest={`${base}catalog/manifest.json`} data-runtime-src={runtimeSrc} aria-label="Solar system simulator">
     <div class="canvas-wrap">
       {/* role="application": the focused canvas consumes single-key shortcuts. */}
       <canvas id="canvas" tabindex="0" role="application" aria-roledescription="3D simulation view"
-        aria-label="Live solar system simulation" aria-describedby="canvas-keys runtime-control-state">
+        aria-label="Live solar system simulation" aria-describedby="canvas-keys runtime-control-state sky-readout">
         Your browser needs canvas and WebGL to display the simulation.
       </canvas>
-      <p id="canvas-keys" class="sr-only">View keys: Space pauses, N steps, R restarts, P today, V scale, F system, B body, A rotation, G grid, H labels, C cycle, O orbits, W from Earth, brackets speed. Tab leaves the view.</p>
+      <p id="canvas-keys" class="sr-only">View keys: Space pauses, N steps, R restarts, P today, V scale, F system, B body, A rotation, G grid, H labels, C cycle, O orbits, W from Earth, brackets speed, ? keys. Tab leaves the view.</p>
     </div>
 
     {/* The sky clock leads the view: the date is the one reading that always
@@ -49,7 +53,7 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
       <p class="hud-line"><span data-active-scene>—</span> · <span data-runtime-status role="status" aria-live="polite">Downloading simulator…</span></p>
       <p id="runtime-control-state" class="sr-only" data-runtime-controls role="status" aria-live="polite">Waiting for simulation state.</p>
       {/* A154: the view from Earth's canvas captions as text; empty otherwise. */}
-      <p class="sr-only" data-sky-readout></p>
+      <p id="sky-readout" class="sr-only" data-sky-readout role="status" aria-live="polite"></p>
       <p data-scene-status role="status"></p>
     </div>
 
@@ -131,7 +135,8 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
     {/* Go to a date (A134): plays forward like Today, to a chosen instant. */}
     <dialog id="date-panel" class="sheet popover date-popover" aria-labelledby="date-heading">
       <header><h2 id="date-heading">Go to date</h2><button type="button" data-close-panel aria-label="Close date">Close</button></header>
-      <div class="body">
+      <fieldset class="body" data-runtime-panel disabled>
+        <legend class="sr-only">Go to date</legend>
         <label class="view-group">Sky event <select data-date-event>
           <option value="">Custom date &amp; time</option>
           {skyEvents.map(event => <option value={event.id}>{event.label}</option>)}
@@ -143,7 +148,7 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
           <button type="submit">Go</button>
           <button type="button" data-date-copy>Copy link</button>
         </form>
-      </div>
+      </fieldset>
     </dialog>
 
     <dialog id="view-panel" class="sheet popover" aria-labelledby="view-heading">
@@ -159,8 +164,8 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
           </div>
         </div>
         <div class="view-group">
-          <span class="group-label">Show</span>
-          <div class="switches">
+          <span class="group-label" id="show-label">Show</span>
+          <div class="switches" role="group" aria-labelledby="show-label">
             <button type="button" role="switch" aria-checked="true" data-command="orbits">Orbits</button>
             <button type="button" role="switch" aria-checked="true" data-command="belt">Asteroids</button>
             <button type="button" role="switch" aria-checked="false" data-command="constellations">Constellations</button>
@@ -178,8 +183,8 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
           </div>
         </div>
         <div class="view-group">
-          <span class="group-label">Camera</span>
-          <div class="camera-row">
+          <span class="group-label" id="camera-label">Camera</span>
+          <div class="camera-row" role="group" aria-labelledby="camera-label">
             <button type="button" role="switch" aria-checked="true" data-command="rotate" data-runtime-rotate>Rotate</button>
             <button type="button" role="switch" aria-checked="false" data-command="follow">Follow</button>
             <div class="segmented" role="group" aria-label="Zoom">
@@ -215,7 +220,9 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
           <dt><kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>next body, parent, moons</dd>
           <dt><kbd>/</kbd> <kbd>Y</kbd></dt><dd>search, follow orbit</dd>
           <dt><kbd>Q</kbd> <kbd>S</kbd></dt><dd>asteroid belt, constellations</dd>
+          <dt><kbd>U</kbd></dt><dd>tour the planets</dd>
           <dt><kbd>E</kbd> <kbd>M</kbd></dt><dd>export CSV, bounce/merge</dd>
+          <dt><kbd>?</kbd></dt><dd>toggle this key list</dd>
           <dt>Double-click</dt><dd>whole family</dd>
         </dl>
         <p>Keys work while the view has focus. Tab moves through the controls.</p>
