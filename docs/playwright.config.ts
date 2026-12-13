@@ -8,7 +8,7 @@ export default defineConfig({
   testDir: './browser-tests',
   timeout: 120000,
   expect: { timeout: 15000 },
-  workers: process.env.CI ? 2 : 1,
+  workers: 1,
   retries: process.env.CI ? 1 : 0,
   reporter: [['list']],
   use: {

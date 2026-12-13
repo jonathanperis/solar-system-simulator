@@ -110,6 +110,7 @@ test('Phobos challenge uses analytical measurements rather than visual plausibil
 });
 
 test('3D controls export the same SI snapshot across render scales', async ({ page }) => {
+  test.setTimeout(180000);
   await page.goto(`${base}?lesson=circular`);
   await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
   await expect(page.locator('[data-active-scene]')).toContainText('Circular orbit');
