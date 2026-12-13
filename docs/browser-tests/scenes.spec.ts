@@ -88,8 +88,12 @@ test('keyboard browsing of the scene list loads only the scene it stops on', asy
   });
   const scene = page.getByRole('combobox', { name: 'Scene', exact: true });
   await scene.focus();
-  await page.keyboard.press('ArrowDown');
-  await page.keyboard.press('ArrowDown');
+  // Dispatch both ArrowDown presses inside the page so slow CI software-WebGL
+  // frame gaps cannot stretch the IPC round-trip past the 700 ms debounce.
+  await scene.evaluate(element => {
+    element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  });
   await expect(scene).toHaveValue(/\d+/);
   await expect(page.locator('[data-scene-status]')).toContainText('Saturn (291 moons) loaded', { timeout: 15000 });
   await expect(page.locator('[data-active-scene]')).toContainText('Saturn system');
