@@ -157,7 +157,7 @@ test('edge markers navigate between planets and Escape steps back out', async ({
   // markers for off-screen planets cluster, so CI finds one in a few frames.
   const midY = box.y + box.height / 2;
   const ys: number[] = [midY];
-  for (let delta = 24; delta < box.height / 2 - 20; delta += 24) {
+  for (let delta = 18; delta < box.height / 2 - 20; delta += 18) {
     ys.push(midY - delta, midY + delta);
   }
   for (const y of ys) {
