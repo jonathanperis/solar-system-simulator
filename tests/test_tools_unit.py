@@ -357,6 +357,7 @@ class ReliefAndMoonMapsTests(unittest.TestCase):
             from PIL import Image
         except ImportError:
             self.skipTest("Pillow not installed")
+            return
         # Flat height field yields neutral (128, 128, 255) tangent-space normal.
         # _subtract_ellipsoid subsamples every 4 pixels (9 basis functions), so use 32x16 (>= 32 samples).
         flat = Image.new("F", (32, 16), 100.0)

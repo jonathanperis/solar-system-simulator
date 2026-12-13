@@ -57,6 +57,7 @@ typedef struct AppViewState {
     size_t sky_selected;
     AppScaleMode sky_return_mode;
     bool sky_return_rotate;
+    bool sky_return_follow;
     bool sky_return_system_framed;
     bool sky_return_body_framed;
 } AppViewState;

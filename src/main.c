@@ -194,7 +194,7 @@ typedef struct SolarDiagCache {
     bool valid;
     uint64_t generation;
     uint64_t ticks;
-    double elapsed_seconds;
+    uint64_t elapsed_bits;
     size_t body_count;
     size_t selected_body_index;
     PhysicsDiagnostics diagnostics;
@@ -293,16 +293,18 @@ static const SolarDiagCache *cached_diag_forces(SolarApp *state)
 {
     const SimulationSession *session = &state->session;
     SolarDiagCache *cache = &state->diag_cache;
+    uint64_t elapsed_bits = 0;
+    memcpy(&elapsed_bits, &session->system.elapsed_seconds, sizeof(elapsed_bits));
     if (!cache->valid || cache->generation != state->diag_generation
         || cache->ticks != session->clock.ticks
-        || cache->elapsed_seconds != session->system.elapsed_seconds
+        || cache->elapsed_bits != elapsed_bits
         || cache->body_count != session->system.body_count
         || cache->selected_body_index != session->selected_body_index) {
         cache->diagnostics = physics_diagnostics(&session->system);
         cache->force_count = physics_force_breakdown(&session->system, session->selected_body_index, cache->forces, 6);
         cache->generation = state->diag_generation;
         cache->ticks = session->clock.ticks;
-        cache->elapsed_seconds = session->system.elapsed_seconds;
+        cache->elapsed_bits = elapsed_bits;
         cache->body_count = session->system.body_count;
         cache->selected_body_index = session->selected_body_index;
         cache->valid = true;
@@ -1423,7 +1425,7 @@ static void solar_app_update_draw(void *user_data)
     char date[32] = "";
     if (simulation_session_is_dated(&state->session))
         scene_epoch_format_date(state->session.system.elapsed_seconds, date, sizeof(date));
-    char earth_line[96] = "";
+    char earth_line[128] = "";
     if (isfinite(body.earth_distance_m))
         format_from_earth(earth_line, sizeof(earth_line), body.earth_distance_m);
     const char *today_label = state->session.run_until_seconds >= 0 && !state->session.paused ? "stop today" : "today";

@@ -77,6 +77,7 @@ bool app_view_sky_enter(AppViewState *view, const SimulationSession *session)
     view->sky_selected = session->selected_body_index;
     view->sky_return_mode = view->render_mode;
     view->sky_return_rotate = view->auto_rotate;
+    view->sky_return_follow = view->follow;
     view->sky_return_system_framed = view->system_framed;
     view->sky_return_body_framed = view->body_framed;
     /* Clear orbit framing flags while in sky mode so reset, resize, or stray
@@ -99,6 +100,7 @@ bool app_view_sky_leave(AppViewState *view)
     view->sky = false;
     view->render_mode = view->sky_return_mode;
     view->auto_rotate = view->sky_return_rotate;
+    view->follow = view->sky_return_follow;
     view->system_framed = view->sky_return_system_framed;
     view->body_framed = view->sky_return_body_framed;
     view->camera_fovy = SOLAR_APP_DEFAULT_FOVY;
