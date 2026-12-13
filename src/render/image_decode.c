@@ -3,22 +3,14 @@
 #include <limits.h>
 #include <stdlib.h>
 
-/* Vendored stb_image (see src/render/third_party/README.md). STB_IMAGE_STATIC
- * gives every decoder function internal linkage, so this private copy cannot
- * collide with the stb_image that raylib compiles into itself. Only the two
- * formats the bundled textures use are compiled, and only from memory. */
-#define STB_IMAGE_STATIC
+#include "third_party/stb_image_config.h"
+
+#ifndef SOLAR_EXTERNAL_STB_IMAGE_IMPL
+/* Vendored stb_image (see src/render/third_party/README.md). Compiled inline
+ * by default so standalone targets need only image_decode.c; define
+ * SOLAR_EXTERNAL_STB_IMAGE_IMPL and link third_party/stb_image_impl.c when
+ * static analysis should inspect this file separately from stb_image.h. */
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_JPEG
-#define STBI_ONLY_PNG
-/* STBI_ONLY_* drops the other decoders, but the GIF entry point is declared
- * before that switch takes effect; GCC then warns about a static function that
- * is declared and never defined. Disabling GIF up front removes it. */
-#define STBI_NO_GIF
-#define STBI_NO_STDIO
-#define STBI_NO_LINEAR
-#define STBI_NO_HDR
-#define STBI_NO_FAILURE_STRINGS
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
@@ -41,26 +33,55 @@
 #pragma GCC diagnostic pop
 #endif
 
+static int solar_stbi_info_from_memory(const unsigned char *buffer, int len, int *x, int *y, int *comp)
+{
+    return stbi_info_from_memory(buffer, len, x, y, comp);
+}
+
+static unsigned char *solar_stbi_load_from_memory(const unsigned char *buffer, int len, int *x, int *y, int *comp, int req_comp)
+{
+    return stbi_load_from_memory(buffer, len, x, y, comp, req_comp);
+}
+
+static void solar_stbi_image_free(void *pixels)
+{
+    stbi_image_free(pixels);
+}
+#endif
+
+static bool dimensions_allowed(int width, int height)
+{
+    if (width <= 0 || height <= 0 || width > RENDER_IMAGE_MAX_EDGE || height > RENDER_IMAGE_MAX_EDGE) return false;
+    return (size_t)width * (size_t)height <= (size_t)RENDER_IMAGE_MAX_PIXELS;
+}
+
 bool render_decode_image(const unsigned char *bytes, size_t length, DecodedImage *out)
 {
+    if (!out) return false;
     *out = (DecodedImage){0};
     /* stb_image takes an int length; anything larger is not one of our maps. */
-    if (!bytes || length == 0 || length > INT_MAX) return false;
-    int width, height, channels;
+    if (!bytes || length == 0 || length > (size_t)INT_MAX) return false;
+    int width = 0, height = 0, channels = 0;
     /* Read the header first so an oversized image is refused before stb
      * allocates width * height * channels bytes for it. */
-    if (!stbi_info_from_memory(bytes, (int)length, &width, &height, &channels)) return false;
-    if (width <= 0 || height <= 0 || width > RENDER_IMAGE_MAX_EDGE || height > RENDER_IMAGE_MAX_EDGE) return false;
+    if (!solar_stbi_info_from_memory(bytes, (int)length, &width, &height, &channels)) return false;
+    if (!dimensions_allowed(width, height)) return false;
     /* Keep alpha only where the file has it (ring opacity); JPEGs stay RGB. */
     int wanted = channels == 2 || channels == 4 ? 4 : 3;
-    unsigned char *pixels = stbi_load_from_memory(bytes, (int)length, &width, &height, &channels, wanted);
+    int decoded_w = 0, decoded_h = 0, decoded_ch = 0;
+    unsigned char *pixels = solar_stbi_load_from_memory(bytes, (int)length, &decoded_w, &decoded_h, &decoded_ch, wanted);
     if (!pixels) return false;
-    *out = (DecodedImage){pixels, width, height, wanted};
+    if (!dimensions_allowed(decoded_w, decoded_h)) {
+        solar_stbi_image_free(pixels);
+        return false;
+    }
+    *out = (DecodedImage){pixels, decoded_w, decoded_h, wanted};
     return true;
 }
 
 void render_free_image(DecodedImage *image)
 {
-    if (image->pixels) stbi_image_free(image->pixels);
+    if (!image) return;
+    if (image->pixels) solar_stbi_image_free(image->pixels);
     *image = (DecodedImage){0};
 }

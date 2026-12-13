@@ -38,7 +38,10 @@ static double css_viewport_height(void)
 
 static double render_aspect(void)
 {
-    return (double)GetRenderWidth() / (double)GetRenderHeight();
+    int height = GetRenderHeight();
+    if (height <= 0) return 1.0;
+    int width = GetRenderWidth();
+    return width > 0 ? (double)width / (double)height : 1.0;
 }
 
 Vector3 renderer_relative_vector(Vec3d position, Vec3d origin)
@@ -163,7 +166,24 @@ static Vec3d visible_satellite_position(const Body *body, const Body *parent, Ve
     return vec3d_add(parent_position, vec3d_scale(relative_position, (current_distance * spread + required_distance) / current_distance));
 }
 
-static Vec3d body_position_raw(const SolarSystem *system, size_t body_index, RenderScaleMode mode)
+/* Fast parent lookup with a 1-entry cache: in moon family scenes hundreds of
+ * consecutive moons share one parent, turning O(N^2) scans into O(N). */
+static int resolve_parent_hint(const SolarSystem *system, size_t index, BodyId *last_id, int *last_index)
+{
+    BodyId pid = system->bodies[index].parent_id;
+    if (pid == BODY_ID_NONE) return -1;
+    if (*last_index >= 0 && (size_t)*last_index < system->body_count && pid == *last_id
+        && system->bodies[*last_index].id == pid)
+        return *last_index;
+    int found = solar_system_parent_index(system, index);
+    if (found >= 0) {
+        *last_id = pid;
+        *last_index = found;
+    }
+    return found;
+}
+
+static Vec3d body_position_raw_with_parent(const SolarSystem *system, size_t body_index, RenderScaleMode mode, int parent_index)
 {
     if (system->body_count == 0 || body_index >= system->body_count) {
         return vec3d_zero();
@@ -171,12 +191,7 @@ static Vec3d body_position_raw(const SolarSystem *system, size_t body_index, Ren
 
     const Body *body = &system->bodies[body_index];
     Vec3d position = meters_vec_to_render_vec3d(body->position_m);
-    if (mode == RENDER_SCALE_REAL) {
-        return position;
-    }
-
-    int parent_index = solar_system_parent_index(system, body_index);
-    if (parent_index < 0) {
+    if (mode == RENDER_SCALE_REAL || parent_index < 0) {
         return position;
     }
 
@@ -184,6 +199,15 @@ static Vec3d body_position_raw(const SolarSystem *system, size_t body_index, Ren
     if (body->kind != BODY_KIND_MOON && parent->kind == BODY_KIND_STAR) return position;
     Vec3d parent_position = meters_vec_to_render_vec3d(parent->position_m);
     return visible_satellite_position(body, parent, position, parent_position, mode);
+}
+
+static Vec3d body_position_raw(const SolarSystem *system, size_t body_index, RenderScaleMode mode)
+{
+    if (system->body_count == 0 || body_index >= system->body_count) {
+        return vec3d_zero();
+    }
+    int parent_index = mode == RENDER_SCALE_REAL ? -1 : solar_system_parent_index(system, body_index);
+    return body_position_raw_with_parent(system, body_index, mode, parent_index);
 }
 
 /* Trail sample position with the parent already resolved (-1 = none). */
@@ -243,12 +267,19 @@ float renderer_body_radius(const Body *body, RenderScaleMode mode)
     return from > 0 && to > 0 ? expf(logf(from) + (logf(to) - logf(from)) * morph_progress) : to;
 }
 
+static Vec3d body_position_with_parent(const SolarSystem *system, size_t body_index, RenderScaleMode mode, int parent_index)
+{
+    Vec3d to = body_position_raw_with_parent(system, body_index, mode, parent_index);
+    if (!morphing(mode)) return to;
+    Vec3d from = body_position_raw_with_parent(system, body_index, morph_from, parent_index);
+    return morph_progress <= 0.0f ? from : blend_place(from, to);
+}
+
 Vec3d renderer_body_position(const SolarSystem *system, size_t body_index, RenderScaleMode mode)
 {
-    Vec3d to = body_position_raw(system, body_index, mode);
-    if (!morphing(mode)) return to;
-    Vec3d from = body_position_raw(system, body_index, morph_from);
-    return morph_progress <= 0.0f ? from : blend_place(from, to);
+    if (system->body_count == 0 || body_index >= system->body_count) return vec3d_zero();
+    int parent_index = mode == RENDER_SCALE_REAL && !morphing(mode) ? -1 : solar_system_parent_index(system, body_index);
+    return body_position_with_parent(system, body_index, mode, parent_index);
 }
 
 static inline Vec3d trail_point_with_parent(const SolarSystem *system, const BodyTrails *trails, size_t body_index,
@@ -343,9 +374,11 @@ void renderer_frame_cache_build(RenderFrameCache *cache, const SolarSystem *syst
     int heaviest_body = -1, second_heaviest_body = -1;
     double heaviest_mass = -1.0, second_heaviest_mass = -1.0;
 
+    BodyId last_pid = BODY_ID_NONE;
+    int last_pidx = -1;
     for (size_t i = 0; i < count; ++i) {
-        cache->parent[i] = solar_system_parent_index(system, i);
-        cache->position[i] = renderer_body_position(system, i, mode);
+        cache->parent[i] = resolve_parent_hint(system, i, &last_pid, &last_pidx);
+        cache->position[i] = body_position_with_parent(system, i, mode, cache->parent[i]);
         heaviest_child[i] = -1;
         heaviest_child_mass[i] = -1.0;
         double m = system->bodies[i].mass_kg;
@@ -448,6 +481,7 @@ Vec3d renderer_vector_tip(const SolarSystem *system, size_t body_index, RenderSc
 
 void renderer_draw_vectors(const SolarSystem *system, size_t selected, RenderScaleMode mode, Vec3d origin)
 {
+    if (!system || selected >= system->body_count || (int)selected == observer_body) return;
     Vector3 start = renderer_relative_vector(renderer_body_position(system, selected, mode), origin);
     for (int acceleration = 0; acceleration < 2; ++acceleration) {
         Vector3 end = renderer_relative_vector(renderer_vector_tip(system, selected, mode, acceleration != 0), origin);
@@ -585,13 +619,13 @@ static Matrix body_matrix(RenderOrientation orientation, Vector3 position, float
 /* Saturn and its rings shadow each other (computed analytically in the
  * shader). Every other draw passes NULL and the shader skips the test. */
 typedef struct RingShadow {
-    Vector3 center, ring_normal;
+    Vector3 ring_normal;
     float radius, ring_inner, ring_outer; /* ring edges in planet radii */
     Texture2D ring_opacity;
     float dust; /* forward-scattering dust fraction (A127); Saturn's icy main rings 0.05 */
-    /* Earth's cloud shadows (A161) reuse this geometry: centre, pole as
-     * `ring_normal`, radius, and the cloud map as `ring_opacity`. Relief
-     * maps (A164) need only the pole; the map travels as `night`. */
+    /* Earth's cloud shadows (A161) reuse this geometry: pole as `ring_normal`,
+     * radius, and the cloud map as `ring_opacity`. Relief maps (A164) need
+     * only the pole; the map travels as `night`. */
     bool clouds, relief;
 } RingShadow;
 
@@ -604,8 +638,8 @@ typedef enum ShadeMode { SHADE_LIT = 0, SHADE_STAR = 1, SHADE_CLOUDS = 2, SHADE_
 /* Set this draw's uniforms and maps, then issue it. DrawMesh draws at once
  * (it is not batched), so per-body uniforms take effect immediately. */
 static void draw_shaded(const RenderResources *resources, const Mesh *mesh, const Matrix *transform, ShadeMode mode,
-    Texture2D surface, Color tint, Vector3 light_direction, RenderAtmosphere atmosphere, const Texture2D *night,
-    const RingShadow *rings, float ice_sheen)
+    Texture2D surface, Color tint, Vector3 light_direction, Vector3 view_local, RenderAtmosphere atmosphere,
+    const Texture2D *night, const RingShadow *rings, float ice_sheen)
 {
     float ring_flag = rings && !rings->clouds && !rings->relief ? 1.0f : 0.0f, cloud_flag = rings && rings->clouds ? 1.0f : 0.0f;
     float relief_flag = rings && rings->relief ? 1.0f : 0.0f;
@@ -615,21 +649,21 @@ static void draw_shaded(const RenderResources *resources, const Mesh *mesh, cons
     if (resources->loc_cloud_shadow >= 0)
         SetShaderValue(resources->shader, resources->loc_cloud_shadow, &cloud_flag, SHADER_UNIFORM_FLOAT);
     if (rings) {
-        float center[3] = {rings->center.x, rings->center.y, rings->center.z};
         float normal[3] = {rings->ring_normal.x, rings->ring_normal.y, rings->ring_normal.z};
         float radii[2] = {rings->ring_inner, rings->ring_outer};
-        SetShaderValue(resources->shader, resources->loc_body_center, center, SHADER_UNIFORM_VEC3);
         SetShaderValue(resources->shader, resources->loc_body_radius, &rings->radius, SHADER_UNIFORM_FLOAT);
         SetShaderValue(resources->shader, resources->loc_ring_normal, normal, SHADER_UNIFORM_VEC3);
         SetShaderValue(resources->shader, resources->loc_ring_radii, radii, SHADER_UNIFORM_VEC2);
         if (resources->loc_ring_dust >= 0)
             SetShaderValue(resources->shader, resources->loc_ring_dust, &rings->dust, SHADER_UNIFORM_FLOAT);
     }
-    float mode_value = (float)mode, night_value = night && !relief_flag ? 1.0f : 0.0f;
+    float mode_value = (float)mode, night_value = night && relief_flag < 0.5f ? 1.0f : 0.0f;
     float light[3] = {light_direction.x, light_direction.y, light_direction.z};
+    float view_loc[3] = {view_local.x, view_local.y, view_local.z};
     float air[4] = {atmosphere.r, atmosphere.g, atmosphere.b, atmosphere.strength};
     SetShaderValue(resources->shader, resources->loc_mode, &mode_value, SHADER_UNIFORM_FLOAT);
     SetShaderValue(resources->shader, resources->loc_light_dir, light, SHADER_UNIFORM_VEC3);
+    SetShaderValue(resources->shader, resources->loc_view_local, view_loc, SHADER_UNIFORM_VEC3);
     SetShaderValue(resources->shader, resources->loc_atmosphere, air, SHADER_UNIFORM_VEC4);
     SetShaderValue(resources->shader, resources->loc_night_lights, &night_value, SHADER_UNIFORM_FLOAT);
     /* Work on a private copy of the map array so the shared material in
@@ -660,14 +694,13 @@ static Texture2D ring_strip(const RenderResources *resources, int system, Render
     return mode == RENDER_SCALE_REAL ? resources->ring_strips[system] : resources->ring_strips_illustrative[system];
 }
 
-static bool planet_ring_shadow(const RenderResources *resources, BodyId id, RenderOrientation orientation, Vector3 position,
+static bool planet_ring_shadow(const RenderResources *resources, BodyId id, RenderOrientation orientation,
     float radius, RenderScaleMode mode, RingShadow *out)
 {
     int faint = ring_system_index(id);
     const RenderRingSystem *table = faint >= 0 ? render_ring_system_at((size_t)faint) : NULL;
     bool ring_map = table ? ring_strip(resources, faint, mode).id != 0 : resources->texture_loaded[RENDER_TEXTURE_SATURN_RING];
     *out = (RingShadow){
-        .center = position,
         .ring_normal = {(float)orientation.pole.x, (float)orientation.pole.y, (float)orientation.pole.z},
         .radius = radius,
         .ring_inner = table ? (float)(table->inner_m / table->planet_radius_m) : (float)SOLAR_SATURN_RING_VISUAL_INNER_RATIO,
@@ -727,25 +760,41 @@ static void draw_reference_grid(Vec3d origin, double camera_distance, const Came
         double strength = level ? 1.0 : grid.minor_alpha;
         if (strength < 0.03) continue;
         Color color = level ? major_color : minor_color;
-        long count = (long)ceil(grid.radius / spacing);
+        /* Cutoff radius beyond which every grid vertex rounds to alpha 0:
+         * avoids scanning thousands of invisible lines near decade fades. */
+        if (strength * (double)color.a < 1.0) continue;
+        double cutoff = grid.radius;
+        double lo = 0.2 * grid.radius, hi = grid.radius;
+        for (int iter = 0; iter < 8; ++iter) {
+            double mid = 0.5 * (lo + hi);
+            float a_mid = (float)(strength * render_grid_alpha(mid, grid.radius) * 2.0);
+            if (line_alpha_byte(color, a_mid)) lo = mid; else hi = mid;
+        }
+        cutoff = hi;
+        long count = (long)ceil(cutoff / spacing) + 1;
+        if (count > 2048) count = 2048;
         double center_x = floor(origin.x / spacing) * spacing, center_z = floor(origin.z / spacing) * spacing;
+        double base_ix = floor(center_x / spacing + 0.5), base_iz = floor(center_z / spacing + 0.5);
         /* Slightly below the orbital plane so trails never share its depth. */
         double plane_y = -0.002 * grid.minor_spacing;
         for (long k = -count; k <= count; ++k) {
             for (int axis = 0; axis < 2; ++axis) {
                 /* Minor lines that coincide with a major line are drawn once;
-                 * x lines sit at center_x + k s, z lines at center_z + k s. */
-                double center = axis == 0 ? center_x : center_z;
-                if (!level && (llabs((long long)floor(center / spacing + 0.5) + k) % 10) == 0) continue;
+                 * use fmod rather than long long cast so huge coordinates
+                 * cannot overflow. */
+                if (!level) {
+                    double mod10 = fabs(fmod((axis == 0 ? base_ix : base_iz) + (double)k, 10.0));
+                    if (mod10 < 0.5 || mod10 > 9.5) continue;
+                }
                 for (int piece = 0; piece < pieces; ++piece) {
-                    double t0 = -grid.radius + 2 * grid.radius * piece / pieces;
-                    double t1 = -grid.radius + 2 * grid.radius * (piece + 1) / pieces;
+                    double t0 = -cutoff + 2.0 * cutoff * (double)piece / (double)pieces;
+                    double t1 = -cutoff + 2.0 * cutoff * (double)(piece + 1) / (double)pieces;
                     Vec3d a, b;
                     if (axis == 0) {
-                        double x = center_x + k * spacing;
+                        double x = center_x + (double)k * spacing;
                         a = (Vec3d){x, plane_y, origin.z + t0}; b = (Vec3d){x, plane_y, origin.z + t1};
                     } else {
-                        double z = center_z + k * spacing;
+                        double z = center_z + (double)k * spacing;
                         a = (Vec3d){origin.x + t0, plane_y, z}; b = (Vec3d){origin.x + t1, plane_y, z};
                     }
                     double da = hypot(a.x - origin.x, a.z - origin.z), db = hypot(b.x - origin.x, b.z - origin.z);
@@ -762,20 +811,21 @@ static void draw_reference_grid(Vec3d origin, double camera_distance, const Came
     rlEnd();
 }
 
-/* Approximate on-screen length (pixels) of a body's trail: the polyline
- * through up to 128 evenly spaced samples, measured at the distance of the
- * nearest one. Path length, not extent, so a moon that has looped many times
- * around a small region still gets enough points per orbit. Only used to
- * choose how finely to draw. */
+/* Approximate on-screen length (pixels) of a body's drawn trail window
+ * [first, first + shown): the polyline through up to 128 evenly spaced samples
+ * inside that window, measured at the distance of the nearest one. Only used
+ * to choose how finely to draw (A97). */
 static double trail_path_pixels(const RenderFrameCache *cache, const SolarSystem *system, const BodyTrails *trails,
-    size_t body, size_t count, RenderScaleMode mode, RenderTrailFrame frame, Vec3d camera_world, const Camera3D *camera,
-    double viewport_height)
+    size_t body, size_t first, size_t shown, RenderScaleMode mode, RenderTrailFrame frame, Vec3d camera_world,
+    const Camera3D *camera, double viewport_height)
 {
-    const size_t samples = count < 128 ? count : 128;
-    Vec3d previous = renderer_trail_point_cached(cache, system, trails, body, 0, mode, frame);
+    if (shown < 2) return 0.0;
+    const size_t samples = shown < 128 ? shown : 128;
+    Vec3d previous = renderer_trail_point_cached(cache, system, trails, body, first, mode, frame);
     double length = 0, nearest = vec3d_length(vec3d_sub(previous, camera_world));
     for (size_t k = 1; k < samples; ++k) {
-        Vec3d point = renderer_trail_point_cached(cache, system, trails, body, (count - 1) * k / (samples - 1), mode, frame);
+        size_t index = first + (shown - 1) * k / (samples - 1);
+        Vec3d point = renderer_trail_point_cached(cache, system, trails, body, index, mode, frame);
         length += vec3d_length(vec3d_sub(point, previous));
         nearest = fmin(nearest, vec3d_length(vec3d_sub(point, camera_world)));
         previous = point;
@@ -784,18 +834,31 @@ static double trail_path_pixels(const RenderFrameCache *cache, const SolarSystem
     return per_pixel > 0 ? length / per_pixel : 0;
 }
 
+double renderer_trail_window_pixels(const RenderFrameCache *cache, const SolarSystem *system,
+    const BodyTrails *trails, size_t body_index, size_t first, size_t shown, RenderScaleMode mode,
+    RenderTrailFrame frame, Vec3d origin, Camera3D camera, double viewport_height)
+{
+    if (!cache || !system || !trails || body_index >= system->body_count) return 0.0;
+    size_t total = body_trails_point_count(trails, body_index);
+    if (first >= total || shown < 2 || shown > total - first) return 0.0;
+    Vec3d camera_world = vec3d_add(origin, (Vec3d){camera.position.x, camera.position.y, camera.position.z});
+    return trail_path_pixels(cache, system, trails, body_index, first, shown, mode, frame, camera_world, &camera, viewport_height);
+}
+
 /* `cache` holds this frame's parents and positions: trails visit up to ~130k
  * samples, so those lookups are resolved once per frame, not per sample. */
 /* Measuring a trail's on-screen path length samples up to 128 points per
  * trail, the largest trail cost in a 300-body scene. Each trail is re-measured
  * every TRAIL_EXTENT_REFRESH_FRAMES frames, staggered across bodies, and at
- * once when its history shrinks (reset, new scene). Drawing detail can lag a
- * camera move by a few frames; it never drops below RENDER_TRAIL_MIN_POINTS. */
+ * once when its history shrinks (reset, new scene) or mode/frame switches.
+ * Drawing detail can lag a camera move by a few frames; it never drops below
+ * RENDER_TRAIL_MIN_POINTS. */
 #define TRAIL_EXTENT_REFRESH_FRAMES 8
 static double trail_extent_pixels[SOLAR_SYSTEM_BODY_CAPACITY];
 static size_t trail_extent_points[SOLAR_SYSTEM_BODY_CAPACITY];
 static bool trail_extent_valid[SOLAR_SYSTEM_BODY_CAPACITY];
 static RenderTrailFrame last_trail_frame = RENDER_TRAILS_PARENT;
+static RenderScaleMode last_trail_mode = RENDER_SCALE_ILLUSTRATIVE;
 static unsigned trail_extent_frame;
 
 /* Two-body period of `body` about `parent` from SI state (s), NAN when
@@ -867,9 +930,10 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         camera->target.z - camera->position.z};
     RenderFrustum view = render_frustum(camera_world, forward, (Vec3d){camera->up.x, camera->up.y, camera->up.z},
         camera->fovy, render_aspect(), 0.05);
-    if (trail_frame != last_trail_frame) {
+    if (trail_frame != last_trail_frame || mode != last_trail_mode) {
         memset(trail_extent_valid, 0, sizeof(trail_extent_valid));
         last_trail_frame = trail_frame;
+        last_trail_mode = mode;
     }
     ++trail_extent_frame;
     rlBegin(RL_LINES);
@@ -904,9 +968,9 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         }
         Color color = renderer_body_color(body);
         color.a = 235;
-        /* Draw only as finely as the trail's on-screen length can show. */
+        /* Draw only as finely as the drawn trail window's on-screen length can show. */
         if (!trail_extent_valid[i] || (i + trail_extent_frame) % TRAIL_EXTENT_REFRESH_FRAMES == 0 || point_count < trail_extent_points[i]) {
-            trail_extent_pixels[i] = trail_path_pixels(cache, system, trails, i, point_count, mode, trail_frame,
+            trail_extent_pixels[i] = trail_path_pixels(cache, system, trails, i, first, shown, mode, trail_frame,
                 camera_world, camera, viewport_height);
             trail_extent_points[i] = point_count;
             trail_extent_valid[i] = true;
@@ -1066,6 +1130,7 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
     static Vector2 screen[SOLAR_SYSTEM_BODY_CAPACITY];
     static bool on_screen[SOLAR_SYSTEM_BODY_CAPACITY], in_front[SOLAR_SYSTEM_BODY_CAPACITY];
     static double occluder_distance[SOLAR_SYSTEM_BODY_CAPACITY], occluder_radius[SOLAR_SYSTEM_BODY_CAPACITY];
+    static int parents[SOLAR_SYSTEM_BODY_CAPACITY];
     const float s = pixel_scale, size = 15.0f * s, spacing = 0.5f * s;
     Font font = resources->label_font_ready ? resources->label_font : GetFontDefault();
     Vector3 forward = unit_vector((Vector3){camera.target.x - camera.position.x, camera.target.y - camera.position.y,
@@ -1075,8 +1140,11 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
 
     /* Project every body once; labels then only read the cached results. */
     size_t body_count = system->body_count < SOLAR_SYSTEM_BODY_CAPACITY ? system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    BodyId last_pid = BODY_ID_NONE;
+    int last_pidx = -1;
     for (size_t i = 0; i < body_count; ++i) {
-        Vector3 position = renderer_relative_vector(renderer_body_position(system, i, mode), origin);
+        parents[i] = resolve_parent_hint(system, i, &last_pid, &last_pidx);
+        Vector3 position = renderer_relative_vector(body_position_with_parent(system, i, mode, parents[i]), origin);
         Vector3 offset = {position.x - camera.position.x, position.y - camera.position.y, position.z - camera.position.z};
         in_front[i] = offset.x * forward.x + offset.y * forward.y + offset.z * forward.z > 0;
         if ((int)i == observer_body) in_front[i] = false;
@@ -1098,7 +1166,7 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
         double distance = occluder_distance[i];
         /* Label decisions use CSS pixels; occluders and boxes stay in screen pixels. */
         double radius_px = render_projected_radius_pixels(renderer_body_radius(body, mode), distance, camera.fovy, css_height);
-        int parent = solar_system_parent_index(system, i);
+        int parent = parents[i];
         double separation = 1e9;
         if (parent >= 0 && system->bodies[parent].kind != BODY_KIND_STAR)
             separation = hypot(screen[i].x - screen[parent].x, screen[i].y - screen[parent].y) / s;
@@ -1230,8 +1298,8 @@ static void draw_scale_bar(Font font, Camera3D camera)
  * selection's parent, when outside the view (or behind the camera), get a
  * chevron and their name at the edge, in the direction to turn toward them.
  * Clicking one flies there. Decluttered like labels; presentation only. */
-static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mode, Vec3d origin, Font font,
-    Camera3D camera, size_t selected)
+static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mode, const Vector3 *positions,
+    int selected_parent, Font font, Camera3D camera, size_t selected)
 {
     static RenderLabelBox boxes[SOLAR_SYSTEM_BODY_CAPACITY];
     static size_t body_of[SOLAR_SYSTEM_BODY_CAPACITY];
@@ -1244,7 +1312,6 @@ static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mo
         forward.z * camera.up.x - forward.x * camera.up.z, forward.x * camera.up.y - forward.y * camera.up.x}, (Vector3){1, 0, 0});
     Vector3 up = {right.y * forward.z - right.z * forward.y, right.z * forward.x - right.x * forward.z,
         right.x * forward.y - right.y * forward.x};
-    int selected_parent = selected < system->body_count ? solar_system_parent_index(system, selected) : -1;
     /* Bodies large enough on screen to hide another (usually one to three),
      * found once per frame: testing all 300 bodies for every planet cost
      * the Saturn family 3 fps on the throttled phone. */
@@ -1254,7 +1321,7 @@ static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mo
     size_t occluders = 0;
     for (size_t j = 0; j < system->body_count && j < SOLAR_SYSTEM_BODY_CAPACITY; ++j) {
         if (system->bodies[j].radius_quality == PHYSICAL_UNKNOWN || (int)j == observer_body) continue;
-        Vector3 pj = renderer_relative_vector(renderer_body_position(system, j, mode), origin);
+        Vector3 pj = positions[j];
         Vector3 oj = {pj.x - camera.position.x, pj.y - camera.position.y, pj.z - camera.position.z};
         if (oj.x * forward.x + oj.y * forward.y + oj.z * forward.z <= 0) continue;
         double dj = sqrt(oj.x * oj.x + oj.y * oj.y + oj.z * oj.z);
@@ -1274,7 +1341,7 @@ static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mo
         const Body *body = &system->bodies[i];
         bool major = body->kind == BODY_KIND_STAR || body->kind == BODY_KIND_PLANET || body->kind == BODY_KIND_DWARF_PLANET;
         if (i == selected || (int)i == observer_body || !(major || (int)i == selected_parent)) continue;
-        Vector3 position = renderer_relative_vector(renderer_body_position(system, i, mode), origin);
+        Vector3 position = positions[i];
         Vector3 offset = {position.x - camera.position.x, position.y - camera.position.y, position.z - camera.position.z};
         bool in_front = offset.x * forward.x + offset.y * forward.y + offset.z * forward.z > 0;
         double ax, ay;
@@ -1452,17 +1519,27 @@ void renderer_draw_markers(const SolarSystem *system, RenderScaleMode mode, Vec3
         for (int c = 0; c < 4; ++c) blockers[blocker_count + k][c] = placed_labels[k][c];
     blocker_count += placed_label_count;
     placed_label_count = 0; /* refilled if labels draw this frame */
-    draw_offscreen_markers(system, mode, origin, font, camera, selected);
+    static Vector3 marker_positions[SOLAR_SYSTEM_BODY_CAPACITY];
+    size_t body_count = system->body_count < SOLAR_SYSTEM_BODY_CAPACITY ? system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    BodyId last_pid = BODY_ID_NONE;
+    int last_pidx = -1;
+    int selected_parent = -1;
+    for (size_t i = 0; i < body_count; ++i) {
+        int parent = resolve_parent_hint(system, i, &last_pid, &last_pidx);
+        if (i == selected) selected_parent = parent;
+        marker_positions[i] = renderer_relative_vector(body_position_with_parent(system, i, mode, parent), origin);
+    }
+    draw_offscreen_markers(system, mode, marker_positions, selected_parent, font, camera, selected);
     Vector3 forward = unit_vector((Vector3){camera.target.x - camera.position.x, camera.target.y - camera.position.y,
         camera.target.z - camera.position.z}, (Vector3){0, 0, -1});
     double viewport_height = css_viewport_height();
     const float s = pixel_scale;
-    for (size_t i = 0; i < system->body_count && i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
+    for (size_t i = 0; i < body_count; ++i) {
         const Body *body = &system->bodies[i];
         bool is_selected = i == selected, is_hovered = (int)i == hovered;
         if ((int)i == observer_body) continue;
         if (!is_selected && !is_hovered && body->kind != BODY_KIND_PLANET && body->kind != BODY_KIND_DWARF_PLANET) continue;
-        Vector3 position = renderer_relative_vector(renderer_body_position(system, i, mode), origin);
+        Vector3 position = marker_positions[i];
         Vector3 offset = {position.x - camera.position.x, position.y - camera.position.y, position.z - camera.position.z};
         if (offset.x * forward.x + offset.y * forward.y + offset.z * forward.z <= 0) continue;
         double distance = sqrt(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z);
@@ -1478,7 +1555,8 @@ void renderer_draw_markers(const SolarSystem *system, RenderScaleMode mode, Vec3
              * the dot it surrounds. */
             Color ring = renderer_body_color(body);
             ring.a = 120;
-            DrawRing(at, (RENDER_RING_MARKER_RADIUS_PIXELS - 0.6f) * s, (RENDER_RING_MARKER_RADIUS_PIXELS + 0.6f) * s, 0, 360, 40, ring);
+            DrawRing(at, (float)(RENDER_RING_MARKER_RADIUS_PIXELS - 0.6) * s,
+                (float)(RENDER_RING_MARKER_RADIUS_PIXELS + 0.6) * s, 0, 360, 40, ring);
         }
         if (is_selected && render_selection_wants_brackets(radius_px)) {
             /* Four amber corner brackets, the instrument's one accent colour
@@ -1503,12 +1581,15 @@ int renderer_pick_body(const SolarSystem *system, RenderScaleMode mode, Vec3d or
         camera.target.z - camera.position.z}, (Vector3){0, 0, -1});
     double viewport_height = css_viewport_height();
     size_t count = system->body_count < SOLAR_SYSTEM_BODY_CAPACITY ? system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    BodyId last_pid = BODY_ID_NONE;
+    int last_pidx = -1;
     for (size_t i = 0; i < count; ++i) {
         const Body *body = &system->bodies[i];
         /* The static slot must be overwritten, not skipped: a stale entry
          * from an earlier frame would make the observer pickable (Bugbot). */
         if ((int)i == observer_body) { candidates[i] = (RenderPickCandidate){.kind = body->kind, .in_front = false}; continue; }
-        Vector3 position = renderer_relative_vector(renderer_body_position(system, i, mode), origin);
+        int parent = mode == RENDER_SCALE_REAL && !morphing(mode) ? -1 : resolve_parent_hint(system, i, &last_pid, &last_pidx);
+        Vector3 position = renderer_relative_vector(body_position_with_parent(system, i, mode, parent), origin);
         Vector3 offset = {position.x - camera.position.x, position.y - camera.position.y, position.z - camera.position.z};
         bool in_front = offset.x * forward.x + offset.y * forward.y + offset.z * forward.z > 0;
         Vector2 at = in_front ? GetWorldToScreen(position, camera) : (Vector2){0, 0};
@@ -1562,6 +1643,33 @@ static void frame_context_build(FrameContext *ctx)
     }
     /* Lessons without a star (the two-sphere contact demo) are lit from the camera. */
     ctx->star_position = ctx->star >= 0 ? ctx->position[ctx->star] : camera.position;
+}
+
+/* Camera position relative to body i's drawn centre, subtracted in double
+ * before float cast so View from Earth and Real Scale keep full precision. */
+static Vector3 body_view_local(const FrameContext *ctx, size_t i)
+{
+    Vec3d camera_world = vec3d_add(ctx->origin, (Vec3d){ctx->camera.position.x, ctx->camera.position.y, ctx->camera.position.z});
+    Vec3d vl = vec3d_sub(camera_world, ctx->cache.position[i]);
+    return (Vector3){(float)vl.x, (float)vl.y, (float)vl.z};
+}
+
+static bool body_behind_camera(const FrameContext *ctx, size_t i, float extent)
+{
+    Vector3 position = ctx->position[i];
+    Vector3 offset = {position.x - ctx->camera.position.x, position.y - ctx->camera.position.y, position.z - ctx->camera.position.z};
+    double depth = offset.x * ctx->forward.x + offset.y * ctx->forward.y + offset.z * ctx->forward.z;
+    return depth < -(double)extent;
+}
+
+static bool frustum_culls_sphere(const RenderFrustum *frustum, Vec3d center, double radius)
+{
+    double x = center.x - frustum->apex.x, y = center.y - frustum->apex.y, z = center.z - frustum->apex.z;
+    for (int k = 0; k < 4; ++k) {
+        const Vec3d *n = &frustum->normal[k];
+        if (x * n->x + y * n->y + z * n->z > radius) return true;
+    }
+    return false;
 }
 
 /* Unit vector from body i toward the light source. */
@@ -1693,6 +1801,12 @@ static void draw_orbit_guides(const FrameContext *ctx)
             if (fabs(at_periapsis - satellite_clearance(body, parent, apoapsis, ctx->mode)) <= 1e-9 * at_periapsis)
                 clearance = at_periapsis;
         }
+        /* Frustum-cull the orbit's bounding sphere before evaluating up to
+         * 360 close-up cubic vertices for off-screen moons. */
+        double apo_true = meters_to_render_units(guide.semi_major_m * (1.0 + guide.eccentricity));
+        double bound_r = fmax(a_units * (1.0 + guide.eccentricity),
+            spread ? apo_true * render_moon_spread_factor(parent->id) + fmax(clearance, drawn_distance) : apo_true);
+        if (frustum_culls_sphere(&view, parent_render, bound_r)) continue;
         /* The body's eccentric anomaly from its perifocal coordinates:
          * x = a (cos E - e), y = b sin E. */
         double cos0 = vec3d_dot(r, guide.periapsis) / guide.semi_major_m + guide.eccentricity;
@@ -1703,7 +1817,8 @@ static void draw_orbit_guides(const FrameContext *ctx)
         double e0 = atan2(sin0, cos0);
         bool close = a_pixels > 2500.0;
         double step_cos = cos(2 * pi / segments), step_sin = sin(2 * pi / segments);
-        double c = cos0, s = sin0;
+        /* Close-up cubic loop starts at u = -1 (E = e0 - pi, opposite side). */
+        double c = close ? -cos0 : cos0, s = close ? -sin0 : sin0;
         Vec3d previous = orbit_guide_vertex(system, parent_index, body, parent, parent_render, render_orbit_guide_point(&guide, c, s), ctx->mode, spread, clearance);
         unsigned previous_code = render_frustum_outcode(&view, previous);
         /* A framed body's own guide fades where it passes in front of its
@@ -1721,15 +1836,6 @@ static void draw_orbit_guides(const FrameContext *ctx)
                 double u = -1.0 + 2.0 * k / segments;
                 double e = e0 + pi * u * u * u;
                 c = cos(e); s = sin(e);
-                if (k == 1) {
-                    double e_start = e0 - pi;
-                    previous = orbit_guide_vertex(system, parent_index, body, parent, parent_render,
-                        render_orbit_guide_point(&guide, cos(e_start), sin(e_start)), ctx->mode, spread, clearance);
-                    previous_code = render_frustum_outcode(&view, previous);
-                    previous_fade = own_fade ? render_own_disc_fade(previous, camera_world, own_center, own_radius) : 1.0f;
-                    if (disc_count > 0 && previous_fade > 0.0f)
-                        previous_fade = fminf(previous_fade, crossing_disc_fade(previous, camera_world, discs, disc_count, i));
-                }
             } else {
                 double next_c = c * step_cos - s * step_sin;
                 s = s * step_cos + c * step_sin;
@@ -1800,18 +1906,34 @@ static void draw_belt(const FrameContext *ctx)
  * never moves as the camera translates (stars are effectively at infinity).
  * It is a real all-sky map, oriented into simulation axes (SPEC A117). */
 /* Constellation lines (SPEC A124) on a sphere just inside the sky's, centred
- * on the camera like it, so they sit on the map's stars at infinity. */
+ * on the camera like it, so they sit on the map's stars at infinity. The 743
+ * unit endpoint pairs are constant and cached once (avoiding 17,832 trig calls
+ * per frame). */
+#define CONSTELLATION_CACHE_CAPACITY 1024
 static void draw_constellations(const FrameContext *ctx)
 {
+    static Vector3 unit[CONSTELLATION_CACHE_CAPACITY * 2];
+    static size_t count;
+    static bool ready;
+    if (!ready) {
+        size_t total = render_constellation_count();
+        count = total < CONSTELLATION_CACHE_CAPACITY ? total : CONSTELLATION_CACHE_CAPACITY;
+        for (size_t k = 0; k < count; ++k) {
+            Vec3d a, b;
+            render_constellation_segment(k, &a, &b);
+            unit[k * 2 + 0] = (Vector3){(float)a.x, (float)a.y, (float)a.z};
+            unit[k * 2 + 1] = (Vector3){(float)b.x, (float)b.y, (float)b.z};
+        }
+        ready = true;
+    }
     const float radius = ctx->view->far_plane * 0.45f;
     const Vector3 c = ctx->camera.position;
     rlBegin(RL_LINES);
     rlColor4ub(120, 150, 205, 70);
-    for (size_t k = 0; k < render_constellation_count(); ++k) {
-        Vec3d a, b;
-        render_constellation_segment(k, &a, &b);
-        rlVertex3f(c.x + radius * (float)a.x, c.y + radius * (float)a.y, c.z + radius * (float)a.z);
-        rlVertex3f(c.x + radius * (float)b.x, c.y + radius * (float)b.y, c.z + radius * (float)b.z);
+    for (size_t k = 0; k < count; ++k) {
+        Vector3 a = unit[k * 2 + 0], b = unit[k * 2 + 1];
+        rlVertex3f(c.x + radius * a.x, c.y + radius * a.y, c.z + radius * a.z);
+        rlVertex3f(c.x + radius * b.x, c.y + radius * b.y, c.z + radius * b.z);
     }
     rlEnd();
     rlDrawRenderBatchActive();
@@ -1884,7 +2006,7 @@ static void draw_backdrop(const FrameContext *ctx)
      * and the Milky Way sit in their true directions (A117). */
     Matrix sky = body_matrix(render_sky_orientation(), ctx->camera.position, ctx->view->far_plane * 0.5f);
     draw_shaded(resources, &resources->sphere_detailed, &sky, SHADE_SKY, resources->textures[RENDER_TEXTURE_STARS],
-        WHITE, (Vector3){0, 1, 0}, (RenderAtmosphere){0}, NULL, NULL, 0.0f);
+        WHITE, (Vector3){0, 1, 0}, (Vector3){0, 0, 0}, (RenderAtmosphere){0}, NULL, NULL, 0.0f);
     draw_stars(ctx);
     if (ctx->view->show_constellations) draw_constellations(ctx);
     rlEnableBackfaceCulling();
@@ -1926,8 +2048,8 @@ static void draw_wire_marker(Vector3 center, float radius, Color color)
                  * (i+1, j)-(i, j). */
                 const int ends[6][2] = {{i, j}, {i + 1, j + 1}, {i + 1, j + 1}, {i + 1, j}, {i + 1, j}, {i, j}};
                 for (int k = 0; k < 6; ++k) {
-                    float latitude = DEG2RAD * (270 + (180.0f / (WIRE_MARKER_RINGS + 1)) * ends[k][0]);
-                    float longitude = DEG2RAD * (360.0f * ends[k][1] / WIRE_MARKER_SLICES);
+                    float latitude = (float)DEG2RAD * (270.0f + (180.0f / (float)(WIRE_MARKER_RINGS + 1)) * (float)ends[k][0]);
+                    float longitude = (float)DEG2RAD * (360.0f * (float)ends[k][1] / (float)WIRE_MARKER_SLICES);
                     unit[n++] = (Vector3){cosf(latitude) * sinf(longitude), sinf(latitude), cosf(latitude) * cosf(longitude)};
                 }
             }
@@ -1983,9 +2105,11 @@ static void set_eclipse_casters(const FrameContext *ctx, size_t i)
                 if (gap >= scores[slot]) continue;
             }
             scores[slot] = gap;
-            casters[slot * 4 + 0] = ctx->position[i].x + (float)caster.offset.x;
-            casters[slot * 4 + 1] = ctx->position[i].y + (float)caster.offset.y;
-            casters[slot * 4 + 2] = ctx->position[i].z + (float)caster.offset.z;
+            /* Body-local offset directly: avoids float32 cancellation against
+             * large world coordinates in Real Scale and View from Earth. */
+            casters[slot * 4 + 0] = (float)caster.offset.x;
+            casters[slot * 4 + 1] = (float)caster.offset.y;
+            casters[slot * 4 + 2] = (float)caster.offset.z;
             casters[slot * 4 + 3] = (float)caster.radius;
         }
     }
@@ -2041,9 +2165,32 @@ static void set_planetshine(const FrameContext *ctx, size_t i, RenderOrientation
     SetShaderValue(resources->shader, resources->loc_shine_color, color, SHADER_UNIFORM_VEC3);
 }
 
+/* Sub-pixel bodies and small unknown-radius markers become round dots drawn
+ * in a batched depth-mask-off pass so their transparent quad corners never
+ * punch square holes in trails, orbit guides, rings, halos or Sun glow. */
+static bool body_draws_as_dot(const FrameContext *ctx, size_t i, float *dot_size_out)
+{
+    const RenderResources *resources = ctx->resources;
+    const Body *body = &ctx->system->bodies[i];
+    float radius = ctx->radius[i];
+    if (!resources->ready) return false;
+    double px = body_pixels(ctx, i, radius);
+    if (body->kind != BODY_KIND_STAR && px < RENDER_MESH_MIN_RADIUS_PIXELS) {
+        if (dot_size_out)
+            *dot_size_out = (float)(RENDER_DOT_PIXELS * render_world_units_per_pixel(ctx->distance[i], ctx->camera.fovy, ctx->viewport_height));
+        return true;
+    }
+    if (body->radius_quality == PHYSICAL_UNKNOWN && !render_marker_draws_wire(px)) {
+        if (dot_size_out)
+            *dot_size_out = (float)(render_marker_dot_pixels(px) * render_world_units_per_pixel(ctx->distance[i], ctx->camera.fovy, ctx->viewport_height));
+        return true;
+    }
+    return false;
+}
+
 /* Phase 3. Opaque bodies. Each mesh draw costs dozens of WebGL calls, so
- * bodies behind the camera are skipped and sub-pixel bodies become one
- * batched dot (presentation only: their SI state is untouched). */
+ * bodies behind the camera are skipped and sub-pixel bodies are deferred to
+ * the batched dot pass in draw_translucent_layers. */
 static void draw_opaque_bodies(const FrameContext *ctx)
 {
     const SolarSystem *system = ctx->system;
@@ -2053,24 +2200,8 @@ static void draw_opaque_bodies(const FrameContext *ctx)
         if ((int)i == observer_body) continue;
         Vector3 position = ctx->position[i];
         float radius = ctx->radius[i];
-        Vector3 offset = {position.x - ctx->camera.position.x, position.y - ctx->camera.position.y, position.z - ctx->camera.position.z};
-        double depth = offset.x * ctx->forward.x + offset.y * ctx->forward.y + offset.z * ctx->forward.z;
-        if (depth < -(double)renderer_body_visual_radius(body, ctx->mode)) continue;
-        if (resources->ready && body->kind != BODY_KIND_STAR && body_pixels(ctx, i, radius) < RENDER_MESH_MIN_RADIUS_PIXELS) {
-            /* A tiny camera-facing round dot a few pixels wide. (raylib's
-             * DrawPoint3D draws a 0.1-unit line along +Z, which in real scale
-             * spans thousands of pixels.) */
-            float dot = (float)(RENDER_DOT_PIXELS * render_world_units_per_pixel(ctx->distance[i], ctx->camera.fovy, ctx->viewport_height));
-            DrawBillboard(ctx->camera, resources->dot.id ? resources->dot : resources->white, position, dot, renderer_body_color(body));
-            continue;
-        }
-        if (body->radius_quality == PHYSICAL_UNKNOWN && resources->ready && !render_marker_draws_wire(body_pixels(ctx, i, radius))) {
-            /* Too small to read as a wireframe: a dot of the same size. */
-            float dot = (float)(render_marker_dot_pixels(body_pixels(ctx, i, radius))
-                * render_world_units_per_pixel(ctx->distance[i], ctx->camera.fovy, ctx->viewport_height));
-            DrawBillboard(ctx->camera, resources->dot.id ? resources->dot : resources->white, position, dot, renderer_body_color(body));
-            continue;
-        }
+        if (body_behind_camera(ctx, i, renderer_body_visual_radius(body, ctx->mode))) continue;
+        if (body_draws_as_dot(ctx, i, NULL)) continue;
         if (body->radius_quality == PHYSICAL_UNKNOWN || !resources->ready) {
             /* Unknown radius: an explicitly nonphysical wire marker (V25). */
             if (body->radius_quality == PHYSICAL_UNKNOWN) draw_wire_marker(position, radius, renderer_body_color(body));
@@ -2081,22 +2212,28 @@ static void draw_opaque_bodies(const FrameContext *ctx)
         bool textured = slot >= 0 && resources->texture_loaded[slot];
         RenderOrientation orientation = render_body_orientation(body->id, ctx->view->orientation_days);
         Matrix transform = body_matrix(orientation, position, radius);
+        Vector3 view_local = body_view_local(ctx, i);
         const Mesh *mesh = textured || body->kind != BODY_KIND_MOON ? &resources->sphere_detailed : &resources->sphere_simple;
         Color tint = textured ? WHITE : renderer_body_color(body);
         if ((int)i == ctx->star) {
             draw_shaded(resources, mesh, &transform, SHADE_STAR, texture_or_white(resources, slot), tint,
-                (Vector3){0, 1, 0}, (RenderAtmosphere){0}, NULL, NULL, 0.0f);
+                (Vector3){0, 1, 0}, view_local, (RenderAtmosphere){0}, NULL, NULL, 0.0f);
             continue;
         }
         bool city_lights = body->id == BODY_ID_EARTH && resources->texture_loaded[RENDER_TEXTURE_EARTH_NIGHT];
-        /* The rings' shadow on Saturn or Uranus needs the ring opacity map. */
+        /* Ring shadows on Saturn and Uranus only: optically thin dusty rings
+         * (Jupiter, Neptune; render_ring_system_adds_light) block almost no
+         * sunlight and must not cast heavy illustrative stripes. */
+        int ring_sys = ring_system_index(body->id);
+        bool casts_ring_shadow = body->id == BODY_ID_SATURN
+            || (ring_sys >= 0 && !render_ring_system_adds_light(render_ring_system_at((size_t)ring_sys)));
         RingShadow saturn_rings;
-        bool ringed = (body->id == BODY_ID_SATURN || ring_system_index(body->id) >= 0)
-            && planet_ring_shadow(resources, body->id, orientation, position, radius, ctx->mode, &saturn_rings);
+        bool ringed = casts_ring_shadow
+            && planet_ring_shadow(resources, body->id, orientation, radius, ctx->mode, &saturn_rings);
         /* Earth's clouds shade the ground: the same geometry slots carry
          * the pole and the cloud map (A161). */
         if (body->id == BODY_ID_EARTH && resources->texture_loaded[RENDER_TEXTURE_EARTH_CLOUDS]) {
-            saturn_rings = (RingShadow){.center = position, .radius = radius,
+            saturn_rings = (RingShadow){.radius = radius,
                 .ring_normal = {(float)orientation.pole.x, (float)orientation.pole.y, (float)orientation.pole.z},
                 .ring_opacity = resources->textures[RENDER_TEXTURE_EARTH_CLOUDS], .clouds = true};
             ringed = true;
@@ -2105,7 +2242,7 @@ static void draw_opaque_bodies(const FrameContext *ctx)
         RenderTextureSlot relief = render_relief_for_body(body->id);
         const Texture2D *second_map = city_lights ? &resources->textures[RENDER_TEXTURE_EARTH_NIGHT] : NULL;
         if (relief >= 0 && resources->texture_loaded[relief] && textured && !ringed) {
-            saturn_rings = (RingShadow){.center = position, .radius = radius, .ring_opacity = resources->white,
+            saturn_rings = (RingShadow){.radius = radius, .ring_opacity = resources->white,
                 .ring_normal = {(float)orientation.pole.x, (float)orientation.pole.y, (float)orientation.pole.z}, .relief = true};
             ringed = true;
             second_map = &resources->textures[relief];
@@ -2113,21 +2250,31 @@ static void draw_opaque_bodies(const FrameContext *ctx)
         set_eclipse_casters(ctx, i);
         set_planetshine(ctx, i, orientation);
         draw_shaded(resources, mesh, &transform, SHADE_LIT, texture_or_white(resources, slot), tint, light_toward_star(ctx, i),
-            render_atmosphere_for_body(body->id), second_map, ringed ? &saturn_rings : NULL, render_icy_sheen_for_body(body->id));
+            view_local, render_atmosphere_for_body(body->id), second_map, ringed ? &saturn_rings : NULL,
+            render_icy_sheen_for_body(body->id));
     }
     rlDrawRenderBatchActive();
 }
 
 /* Phase 4. Translucent layers, after every opaque surface: they test depth but
  * do not write it, so they blend over bodies without hiding each other.
- * Rings and clouds first, then trails (additive: a trail only brightens what
- * lies behind it, so one passing in front of the rings still shows), then the
- * atmospheric halos. */
+ * Sub-pixel dot billboards first (batched cleanly without depth-write cutouts),
+ * then rings and clouds, then trails (additive), then atmospheric halos. */
 static void draw_translucent_layers(const FrameContext *ctx)
 {
     const SolarSystem *system = ctx->system;
     const RenderResources *resources = ctx->resources;
     rlDisableDepthMask();
+    Texture2D dot_tex = resources->dot.id ? resources->dot : resources->white;
+    for (size_t i = 0; i < system->body_count; ++i) {
+        const Body *body = &system->bodies[i];
+        if ((int)i == observer_body) continue;
+        if (body_behind_camera(ctx, i, renderer_body_visual_radius(body, ctx->mode))) continue;
+        float dot_size = 0.0f;
+        if (body_draws_as_dot(ctx, i, &dot_size))
+            DrawBillboard(ctx->camera, dot_tex, ctx->position[i], dot_size, renderer_body_color(body));
+    }
+    rlDrawRenderBatchActive();
     for (size_t i = 0; i < system->body_count; ++i) {
         const Body *body = &system->bodies[i];
         if (body->radius_quality == PHYSICAL_UNKNOWN || (int)i == observer_body) continue;
@@ -2138,9 +2285,12 @@ static void draw_translucent_layers(const FrameContext *ctx)
             && ring_strip(resources, faint_rings, ctx->mode).id);
         bool clouds = body->id == BODY_ID_EARTH && resources->texture_loaded[RENDER_TEXTURE_EARTH_CLOUDS];
         if (!saturn && !clouds) continue;
-        if (body_pixels(ctx, i, renderer_body_visual_radius(body, ctx->mode)) < RENDER_MESH_MIN_RADIUS_PIXELS * 2) continue;
+        float visual_radius = renderer_body_visual_radius(body, ctx->mode);
+        if (body_behind_camera(ctx, i, visual_radius)) continue;
+        if (body_pixels(ctx, i, visual_radius) < RENDER_MESH_MIN_RADIUS_PIXELS * 2) continue;
         Vector3 position = ctx->position[i];
         float radius = ctx->radius[i];
+        Vector3 view_local = body_view_local(ctx, i);
         RenderOrientation orientation = render_body_orientation(body->id, ctx->view->orientation_days);
         if (saturn) {
             /* Rings lie in Saturn's equatorial plane; seen edge-on or from
@@ -2149,7 +2299,7 @@ static void draw_translucent_layers(const FrameContext *ctx)
              * Saturn's shadow on them needs only geometry, so it is cast even
              * when the ring map is missing. */
             RingShadow planet_shadow;
-            bool ring_map = planet_ring_shadow(resources, body->id, orientation, position, radius, ctx->mode, &planet_shadow);
+            bool ring_map = planet_ring_shadow(resources, body->id, orientation, radius, ctx->mode, &planet_shadow);
             Matrix ring_transform = body_matrix(orientation, position, radius);
             rlDisableBackfaceCulling();
             bool adds_light = faint_rings >= 0 && render_ring_system_adds_light(render_ring_system_at((size_t)faint_rings));
@@ -2159,7 +2309,7 @@ static void draw_translucent_layers(const FrameContext *ctx)
             if (adds_light) BeginBlendMode(BLEND_ADDITIVE);
             draw_shaded(resources, faint_rings >= 0 ? &resources->ring_meshes[faint_rings] : &resources->ring, &ring_transform, SHADE_RING,
                 faint_rings >= 0 ? ring_strip(resources, faint_rings, ctx->mode) : texture_or_white(resources, RENDER_TEXTURE_SATURN_RING),
-                ring_tint, light_toward_star(ctx, i), (RenderAtmosphere){0}, NULL, &planet_shadow, 0.0f);
+                ring_tint, light_toward_star(ctx, i), view_local, (RenderAtmosphere){0}, NULL, &planet_shadow, 0.0f);
             if (adds_light) EndBlendMode();
             rlEnableBackfaceCulling();
         }
@@ -2167,7 +2317,7 @@ static void draw_translucent_layers(const FrameContext *ctx)
             set_eclipse_casters(ctx, i);
             Matrix cloud_transform = body_matrix(orientation, position, radius * 1.012f);
             draw_shaded(resources, &resources->sphere_detailed, &cloud_transform, SHADE_CLOUDS,
-                resources->textures[RENDER_TEXTURE_EARTH_CLOUDS], WHITE, light_toward_star(ctx, i),
+                resources->textures[RENDER_TEXTURE_EARTH_CLOUDS], WHITE, light_toward_star(ctx, i), view_local,
                 render_atmosphere_for_body(body->id), NULL, NULL, 0.0f);
         }
     }
@@ -2183,6 +2333,7 @@ static void draw_translucent_layers(const FrameContext *ctx)
         const Body *body = &system->bodies[i];
         RenderAtmosphere air = render_atmosphere_for_body(body->id);
         if (air.strength <= 0 || body->radius_quality == PHYSICAL_UNKNOWN || (int)i == observer_body) continue;
+        if (body_behind_camera(ctx, i, ctx->radius[i] * 1.035f)) continue;
         if (body_pixels(ctx, i, ctx->radius[i]) < 6.0) continue;
         /* Giant planets have no surface to frame their air against; a softer
          * halo keeps them from looking blurred. */
@@ -2191,7 +2342,8 @@ static void draw_translucent_layers(const FrameContext *ctx)
             air.strength *= 0.55f;
         set_eclipse_casters(ctx, i);
         Matrix halo = body_matrix(render_body_orientation(body->id, ctx->view->orientation_days), ctx->position[i], ctx->radius[i] * 1.035f);
-        draw_shaded(resources, &resources->sphere_detailed, &halo, SHADE_HALO, resources->white, WHITE, light_toward_star(ctx, i), air, NULL, NULL, 0.0f);
+        draw_shaded(resources, &resources->sphere_detailed, &halo, SHADE_HALO, resources->white, WHITE, light_toward_star(ctx, i),
+            body_view_local(ctx, i), air, NULL, NULL, 0.0f);
     }
     EndBlendMode();
 }
@@ -2230,8 +2382,6 @@ void renderer_draw_solar_system(const SolarSystem *system, const BodyTrails *tra
     ctx = (FrameContext){.system = system, .trails = trails, .resources = resources, .view = view, .mode = mode,
         .trail_frame = trail_frame, .origin = origin};
     frame_context_build(&ctx);
-    float view_position[3] = {ctx.camera.position.x, ctx.camera.position.y, ctx.camera.position.z};
-    if (resources->ready) SetShaderValue(resources->shader, resources->loc_view_pos, view_position, SHADER_UNIFORM_VEC3);
 
     draw_backdrop(&ctx);
     draw_grid(&ctx);

@@ -354,14 +354,24 @@ double render_marker_dot_pixels(double radius_pixels)
 
 RenderFrustum render_frustum(Vec3d apex, Vec3d forward, Vec3d up, double fovy_degrees, double aspect, double margin)
 {
-    Vec3d f = vec3d_scale(forward, 1.0 / vec3d_length(forward));
+    double fl = vec3d_length(forward);
+    Vec3d f = fl > 0.0 && isfinite(fl) ? vec3d_scale(forward, 1.0 / fl) : (Vec3d){0, 0, -1};
     Vec3d side = vec3d_cross(f, up);
-    Vec3d right = vec3d_scale(side, 1.0 / vec3d_length(side));
+    double sl = vec3d_length(side);
+    if (!(sl > 0.0) || !isfinite(sl)) {
+        Vec3d alt_up = fabs(f.y) < 0.9 ? (Vec3d){0, 1, 0} : (Vec3d){1, 0, 0};
+        side = vec3d_cross(f, alt_up);
+        sl = vec3d_length(side);
+    }
+    Vec3d right = sl > 0.0 && isfinite(sl) ? vec3d_scale(side, 1.0 / sl) : (Vec3d){1, 0, 0};
     Vec3d true_up = vec3d_cross(right, f);
+    double safe_fovy = fovy_degrees > 0.0 && fovy_degrees < 180.0 && isfinite(fovy_degrees) ? fovy_degrees : 45.0;
+    double safe_aspect = aspect > 0.0 && isfinite(aspect) ? aspect : 1.0;
+    double safe_margin = margin >= 0.0 && isfinite(margin) ? margin : 0.0;
     /* Half-angles of the (slightly widened) view: vertical from fovy,
      * horizontal from the aspect ratio of the same image plane. */
-    double tan_y = tan(fovy_degrees * acos(-1.0) / 360.0) * (1.0 + margin);
-    double tan_x = tan_y * aspect;
+    double tan_y = tan(safe_fovy * acos(-1.0) / 360.0) * (1.0 + safe_margin);
+    double tan_x = tan_y * safe_aspect;
     double cy = 1.0 / sqrt(1.0 + tan_y * tan_y), sy = tan_y * cy;
     double cx = 1.0 / sqrt(1.0 + tan_x * tan_x), sx = tan_x * cx;
     /* Outward normals: a point p (relative to the apex) is outside a plane
@@ -672,6 +682,7 @@ size_t render_sphere_index_count(int slices, int rings)
 bool render_build_sphere(int slices, int rings, float *positions, float *normals, float *texcoords,
     unsigned short *indices)
 {
+    if (!positions || !normals || !texcoords || !indices) return false;
     size_t vertices = render_sphere_vertex_count(slices, rings);
     if (vertices == 0 || vertices > 65535) return false;
     size_t v = 0;
@@ -685,7 +696,7 @@ bool render_build_sphere(int slices, int rings, float *positions, float *normals
              * same sense as prograde orbits in the simulation frame. */
             float p[3] = {(float)(cos(longitude) * cos(latitude)), (float)sin(latitude),
                 (float)(-sin(longitude) * cos(latitude))};
-            for (int k = 0; k < 3; ++k) positions[v * 3 + k] = normals[v * 3 + k] = p[k];
+            for (size_t k = 0; k < 3; ++k) positions[v * 3 + k] = normals[v * 3 + k] = p[k];
             texcoords[v * 2] = (float)u;
             texcoords[v * 2 + 1] = (float)j / (float)rings;
         }
@@ -715,6 +726,7 @@ size_t render_ring_index_count(int segments)
 bool render_build_ring(int segments, float inner_radius, float outer_radius, float *positions,
     float *normals, float *texcoords, unsigned short *indices)
 {
+    if (!positions || !normals || !texcoords || !indices) return false;
     if (segments < 3 || !(inner_radius > 0) || !(outer_radius > inner_radius)) return false;
     if (render_ring_vertex_count(segments) > 65535) return false;
     for (int k = 0; k <= segments; ++k) {
@@ -920,9 +932,9 @@ static unsigned read_u16(const unsigned char *p) { return (unsigned)p[0] | (unsi
 
 size_t render_belt_decode(const unsigned char *bytes, size_t length, RenderBeltBody *out, size_t capacity)
 {
-    if (!bytes || length < 16 || memcmp(bytes, "SOLBELT1", 8) != 0) return 0;
+    if (!bytes || !out || length < 16 || memcmp(bytes, "SOLBELT1", 8) != 0) return 0;
     size_t count = (size_t)bytes[8] | (size_t)bytes[9] << 8 | (size_t)bytes[10] << 16 | (size_t)bytes[11] << 24;
-    if (count > capacity || length != 16 + count * 16) return 0;
+    if (count > capacity || count > (SIZE_MAX - 16) / 16 || length != 16 + count * 16) return 0;
     const double turn = 2 * PI / 65535.0;
     for (size_t k = 0; k < count; ++k) {
         const unsigned char *r = bytes + 16 + k * 16;
@@ -930,7 +942,7 @@ size_t render_belt_decode(const unsigned char *bytes, size_t length, RenderBeltB
         memcpy(&a, r, sizeof(a)); /* little-endian IEEE single, as written */
         out[k] = (RenderBeltBody){a, (float)(read_u16(r + 4) / 65535.0), (float)(read_u16(r + 6) * PI / 65535.0),
             (float)(read_u16(r + 8) * turn), (float)(read_u16(r + 10) * turn), (float)(read_u16(r + 12) * turn), r[14]};
-        if (!(a > 0) || !isfinite(a) || out[k].e >= 1.0f) return 0;
+        if (!(a > 0) || !isfinite(a) || out[k].e >= 1.0f || out[k].kind > RENDER_BELT_MARS_CROSSER) return 0;
     }
     return count;
 }
@@ -1038,8 +1050,10 @@ void render_ring_strip_illustrative(const RenderRingSystem *system, unsigned cha
 
 bool render_scale_bar(double meters_per_pixel, double max_pixels, RenderScaleBar *out)
 {
-    if (!(meters_per_pixel > 0) || !(max_pixels > 0) || !isfinite(meters_per_pixel)) return false;
+    if (!out || !(meters_per_pixel > 0) || !(max_pixels > 0)
+        || !isfinite(meters_per_pixel) || !isfinite(max_pixels)) return false;
     double widest = meters_per_pixel * max_pixels;
+    if (!isfinite(widest) || !(widest > 0)) return false;
     bool au = widest >= 0.1 * SOLAR_AU_METERS * 2; /* AU once a 0.1 AU bar fits comfortably */
     double unit = au ? SOLAR_AU_METERS : 1000.0;
     double span = widest / unit;
@@ -1120,11 +1134,31 @@ static int read_le_i16(const unsigned char *p)
     return (int)(u ^ 0x8000u) - 32768;
 }
 
+static unsigned read_le_u24(const unsigned char *p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16);
+}
+
+static int read_le_i24(const unsigned char *p)
+{
+    unsigned u = read_le_u24(p);
+    return (int)(u ^ 0x800000u) - 8388608;
+}
+
+static size_t faint_stars_record_size(const unsigned char *bytes)
+{
+    if (memcmp(bytes, "SST2", 4) == 0) return 10;
+    if (memcmp(bytes, "SSTF", 4) == 0) return 8;
+    return 0;
+}
+
 bool render_faint_stars_header(const unsigned char *bytes, size_t length, size_t capacity, size_t *out_count)
 {
-    if (!bytes || length < 8 || memcmp(bytes, "SSTF", 4) != 0) return false;
+    if (!bytes || length < 8) return false;
+    size_t rec_size = faint_stars_record_size(bytes);
+    if (!rec_size) return false;
     size_t count = (size_t)bytes[4] | ((size_t)bytes[5] << 8) | ((size_t)bytes[6] << 16) | ((size_t)bytes[7] << 24);
-    if (count == 0 || count > capacity || count > (SIZE_MAX - 8) / 8 || length != 8 + count * 8) return false;
+    if (count == 0 || count > capacity || count > (SIZE_MAX - 8) / rec_size || length != 8 + count * rec_size) return false;
     if (out_count) *out_count = count;
     return true;
 }
@@ -1133,20 +1167,34 @@ size_t render_faint_stars_decode(const unsigned char *bytes, size_t length, Rend
 {
     size_t count = 0;
     if (!out || !render_faint_stars_header(bytes, length, capacity, &count)) return 0;
+    size_t rec_size = faint_stars_record_size(bytes);
+    bool is_v2 = rec_size == 10;
     int prev_mag = -32768;
     for (size_t k = 0; k < count; ++k) {
-        const unsigned char *r = bytes + 8 + k * 8;
-        unsigned ra_u16 = read_u16(r);
-        int dec_i16 = read_le_i16(r + 2);
-        int mag_centi = read_le_i16(r + 4);
-        int bv_milli = read_le_i16(r + 6);
-        if (dec_i16 < -32767 || dec_i16 > 32767) return 0;
-        if (mag_centi < 600 || mag_centi > 800) return 0;
+        const unsigned char *r = bytes + 8 + k * rec_size;
+        double ra_deg = 0.0, dec_deg = 0.0;
+        int mag_centi = 0, bv_milli = 0;
+        if (is_v2) {
+            unsigned ra_u24 = read_le_u24(r);
+            int dec_i24 = read_le_i24(r + 3);
+            mag_centi = read_le_i16(r + 6);
+            bv_milli = read_le_i16(r + 8);
+            if (dec_i24 < -8388607 || dec_i24 > 8388607) return 0;
+            ra_deg = (double)ra_u24 * (360.0 / 16777215.0);
+            dec_deg = (double)dec_i24 * (90.0 / 8388607.0);
+        } else {
+            unsigned ra_u16 = read_u16(r);
+            int dec_i16 = read_le_i16(r + 2);
+            mag_centi = read_le_i16(r + 4);
+            bv_milli = read_le_i16(r + 6);
+            if (dec_i16 < -32767 || dec_i16 > 32767) return 0;
+            ra_deg = (double)ra_u16 * (360.0 / 65535.0);
+            dec_deg = (double)dec_i16 * (90.0 / 32767.0);
+        }
+        if (mag_centi <= 600 || mag_centi > 800) return 0;
         if (bv_milli < -1000 || bv_milli > 5000) return 0;
         if (k > 0 && mag_centi < prev_mag) return 0;
         prev_mag = mag_centi;
-        double ra_deg = (double)ra_u16 * (360.0 / 65535.0);
-        double dec_deg = (double)dec_i16 * (90.0 / 32767.0);
         out[k] = (RenderFaintStar){
             orbit_icrf_direction(ra_deg, dec_deg),
             (float)mag_centi * 0.01f,
@@ -1160,7 +1208,7 @@ size_t render_faint_stars_decode(const unsigned char *bytes, size_t length, Rend
 int render_faint_star_chunks(size_t total, size_t chunk_capacity, size_t *chunk_counts, int max_chunks)
 {
     if (total == 0 || chunk_capacity == 0 || max_chunks <= 0 || !chunk_counts) return 0;
-    if (total > (size_t)max_chunks * chunk_capacity) return 0;
+    if ((total - 1) / chunk_capacity >= (size_t)max_chunks) return 0;
     int n = 0;
     for (size_t remaining = total; remaining > 0; ++n) {
         size_t take = remaining < chunk_capacity ? remaining : chunk_capacity;
