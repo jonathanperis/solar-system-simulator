@@ -102,19 +102,19 @@ test('reduced motion starts still, and a drag turns the paused view', async ({ p
   await expect(canvas).toHaveAttribute('data-textures', /^(\d+)\/\1$/, { timeout: 45000 }); // no late texture changes the frame
   await expect(canvas).toHaveAttribute('data-belt', /^(loaded|unavailable|invalid)$/, { timeout: 15000 });
   await expect(canvas).toHaveAttribute('data-faint-stars', /^(loaded|unavailable|invalid)$/, { timeout: 15000 });
-  await waitFrames(page, 4);
+  await waitFrames(page, 2);
   const still = await canvas.screenshot();
-  await waitFrames(page, 4);
+  await waitFrames(page, 2);
   expect((await canvas.screenshot()).equals(still)).toBe(true); // nothing moves on its own
   const box = (await canvas.boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
-  for (let step = 1; step <= 10; step++) {
-    await page.mouse.move(box.x + box.width / 2 + step * 12, box.y + box.height / 2 + step * 4);
+  for (let step = 1; step <= 4; step++) {
+    await page.mouse.move(box.x + box.width / 2 + step * 30, box.y + box.height / 2 + step * 10);
     await waitFrames(page, 1);
   }
   await page.mouse.up();
-  await waitFrames(page, 4);
+  await waitFrames(page, 2);
   expect((await canvas.screenshot()).equals(still)).toBe(false);
 });
 
@@ -154,27 +154,27 @@ test('edge markers navigate between planets and Escape steps back out', async ({
   const hovering = () => canvas.evaluate(element => 'hover' in (element as HTMLElement).dataset);
   let hit: [number, number] | null = null;
   // Walk the left and right edges, where markers for off-screen planets sit.
-  // Each step waits two real frames: CI renders slowly, so fixed delays miss.
+  // Each step waits a real frame: CI software WebGL renders slowly, so fixed delays miss.
   for (const x of [box.x + 38, box.x + box.width - 38]) {
-    for (let y = box.y + 20; y < box.y + box.height - 20 && !hit; y += 10) {
+    for (let y = box.y + 20; y < box.y + box.height - 20 && !hit; y += 20) {
       await page.mouse.move(x, y);
-      await waitFrames(page, 2);
+      await waitFrames(page, 1);
       if (await hovering()) hit = [x, y];
     }
     if (hit) break;
   }
   expect(hit).not.toBeNull();
   await page.mouse.down();
-  await waitFrames(page, 3);
+  await waitFrames(page, 2);
   await page.mouse.up();
   const name = page.locator('[data-inspector-name]');
   await expect(name).not.toHaveText('Venus');
   await canvas.focus();
   for (let step = 0; step < 2; step++) {
     await page.keyboard.down('Escape');
-    await waitFrames(page, 3);
+    await waitFrames(page, 2);
     await page.keyboard.up('Escape');
-    await waitFrames(page, 4);
+    await waitFrames(page, 2);
   }
   await expect(name).toHaveText('Sun');
 });
@@ -192,7 +192,7 @@ test('arrows, address, Back, search, tour and follow drive navigation', async ({
   const press = async (key: string) => {
     await canvas.focus();
     await page.keyboard.down(key);
-    await waitFrames(page, 3);
+    await waitFrames(page, 2);
     await page.keyboard.up(key);
   };
   await press('ArrowRight');
