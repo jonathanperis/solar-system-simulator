@@ -1,4 +1,5 @@
 #include "require_assert.h"
+#include "test_helpers.h"
 
 #include <assert.h>
 #include <math.h>
@@ -88,10 +89,72 @@ static void test_experiment_planets_are_whole_systems(void)
     assert(core.bodies[3].mass_kg == SOLAR_EARTH_MASS_KG && core.bodies[9].mass_kg == SOLAR_JUPITER_MASS_KG);
 }
 
+static void test_null_atomic_failure_and_bounds(void)
+{
+    SolarSystem system = {0};
+    char names[SOLAR_EXPERIMENT_CAPACITY][SOLAR_EXPERIMENT_NAME_BYTES];
+    const char *valid_doc = "SOLAR_EXPERIMENT_V1 2461200.5\n"
+        "20000004\tVesta\t2\t.1\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n";
+
+    /* NULL pointer guards. */
+    assert(!experiment_parse(NULL, &system, names));
+    assert(!experiment_parse(valid_doc, NULL, names));
+    assert(!experiment_parse(valid_doc, &system, NULL));
+
+    /* Atomic failure: caller names[] must remain untouched if a later row fails. */
+    strcpy(names[0], "SentinelZero");
+    strcpy(names[1], "SentinelOne");
+    const char *partial_fail = "SOLAR_EXPERIMENT_V1 2461200.5\n"
+        "20000004\tRowOne\t2\t.1\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n"
+        "20000005\tRowTwo\t2\t200\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n";
+    assert(!experiment_parse(partial_fail, &system, names));
+    assert(strcmp(names[0], "SentinelZero") == 0);
+    assert(strcmp(names[1], "SentinelOne") == 0);
+
+    /* Header-only (zero rows) and >= 16 KiB text are rejected. */
+    assert(!experiment_parse("SOLAR_EXPERIMENT_V1 2461200.5\n", &system, names));
+    char oversized[SOLAR_EXPERIMENT_TEXT_BYTES + 8];
+    memset(oversized, 'a', sizeof(oversized) - 1);
+    memcpy(oversized, "SOLAR_EXPERIMENT_V1 2461200.5\n", 30);
+    oversized[sizeof(oversized) - 1] = '\0';
+    assert(!experiment_parse(oversized, &system, names));
+
+    /* Bound rejections: e, tp offset, angles, inclination, identity, quality, DEL byte, zero mass/radius mismatch. */
+    const char *extra_rejected[] = {
+        "20000004\tBad\t0\t.1\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n",          /* q == 0 */
+        "20000004\tBad\t2\t-0.1\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n",       /* e < 0 */
+        "20000004\tBad\t2\t100.1\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n",      /* e > 100 */
+        "20000004\tBad\t2\t.1\t-1\t0\t0\t2461200.5\t0\t0\t2\t2\n",        /* i < 0 */
+        "20000004\tBad\t2\t.1\t181\t0\t0\t2461200.5\t0\t0\t2\t2\n",       /* i > 180 */
+        "20000004\tBad\t2\t.1\t0\t361\t0\t2461200.5\t0\t0\t2\t2\n",       /* node > 360 */
+        "20000004\tBad\t2\t.1\t0\t0\t-361\t2461200.5\t0\t0\t2\t2\n",      /* periapsis < -360 */
+        "20000004\tBad\t2\t.1\t0\t0\t0\t2e9\t0\t0\t2\t2\n",               /* |epoch - tp| > 1e9 */
+        "999999\tBad\t2\t.1\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n",           /* identity < 1e6 */
+        "2147483648\tBad\t2\t.1\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n",       /* identity > INT32_MAX */
+        "20000004\tBad\t2\t.1\t0\t0\t0\t2461200.5\t0\t0\t4\t2\n",         /* mq > PHYSICAL_PUBLISHED */
+        "20000004\tBad\t2\t.1\t0\t0\t0\t2461200.5\t0\t0\t2\t4\n",         /* rq > PHYSICAL_PUBLISHED */
+        "20000004\tBad\t2\t.1\t0\t0\t0\t2461200.5\t0\t0\t0\t2\n",         /* mass == 0 with known quality */
+        "20000004\tBad\t2\t.1\t0\t0\t0\t2461200.5\t-1\t0\t0\t2\n",        /* negative mass */
+        "20000004\tBad\t2\t.1\t0\t0\t0\t2461200.5\t0\t-1\t2\t0\n",        /* negative radius */
+        "20000004\tBad\x7fName\t2\t.1\t0\t0\t0\t2461200.5\t0\t0\t2\t2\n", /* 0x7f DEL byte */
+    };
+    char buf[512];
+    for (size_t i = 0; i < sizeof(extra_rejected) / sizeof(extra_rejected[0]); ++i) {
+        snprintf(buf, sizeof(buf), "SOLAR_EXPERIMENT_V1 2461200.5\n%s", extra_rejected[i]);
+        assert(!experiment_parse(buf, &system, names));
+    }
+
+    /* Valid UTF-8 name and interstellar eccentricity (e = 5.0) are accepted. */
+    assert(experiment_parse("SOLAR_EXPERIMENT_V1 2461200.5\n"
+        "50788064\t3I/ATLAS \xc2\xb7 comet\t1.35\t5.0\t175\t322\t128\t2461000.5\t0\t0\t2\t2\n", &system, names));
+    assert(strcmp(names[0], "3I/ATLAS \xc2\xb7 comet") == 0);
+}
+
 int main(void)
 {
     test_rows_are_strict_tab_separated_values();
     test_experiment_planets_are_whole_systems();
+    test_null_atomic_failure_and_bounds();
     SimulationSession session = simulation_session_create();
     const char *input = "SOLAR_EXPERIMENT_V1 2461200.5\n"
         "20000004\tVesta\t2.148\t0.09\t7.14\t103.7\t151.4\t2461000.5\t0\t0\t2\t2\n"

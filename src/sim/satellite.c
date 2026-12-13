@@ -5,9 +5,6 @@
 #include "constants.h"
 #include "orbit.h"
 
-/* J2000 mean obliquity of the ecliptic, 23 deg 26' 21.448". */
-#define SOLAR_J2000_OBLIQUITY_DEG 23.439291111
-
 static Vec3d orbital_to_simulation(Vec3d perifocal, const SatelliteDefinition *d)
 {
     /* Angles are measured in the satellite's reference frame: the J2000
@@ -38,7 +35,7 @@ Body satellite_create(const SatelliteDefinition *d, const Body *parent)
      * time since periapsis. orbit.c then solves Kepler's equation for any
      * eccentricity; this file only orients the result. */
     double mean_motion = sqrt(mu / (a * a * a));
-    double seconds_from_periapsis = d->mean_anomaly_deg * acos(-1.0) / 180.0 / mean_motion;
+    double seconds_from_periapsis = d->mean_anomaly_deg * SOLAR_PI / 180.0 / mean_motion;
     OrbitState state;
     if (!orbit_state(a * (1.0 - e), e, mu, seconds_from_periapsis, &state)) {
         /* Generated catalog checks reject invalid elements; keep a finite

@@ -1,4 +1,5 @@
 #include "require_assert.h"
+#include "test_helpers.h"
 
 #include <assert.h>
 #include <math.h>
@@ -8,6 +9,7 @@
 #include "app/simulation_session.h"
 #include "sim/collisions.h"
 #include "sim/constants.h"
+#include "sim/diagnostics.h"
 #include "sim/orbit.h"
 
 static void test_barycentric_translation_and_force_decomposition(void)
@@ -265,9 +267,11 @@ static void test_new_lesson_metadata_and_bounds(void)
         double min_low, min_high;
         bool has_reference;
     } cases[] = {
-        {LESSON_J2_PRECESSION, "j2-precession", 1, 0.88, 0.90, true},
+        {LESSON_J2_PRECESSION, "j2-precession", 1, 0.88, 0.90, false},
         {LESSON_LAGRANGE, "lagrange", 2, 0.10, 0.10, false},
         {LESSON_TRANSFER, "transfer", 3, 0.10, 0.10, false},
+        /* GR 1PN is enabled on SimulationClock (withheld in comparison.c);
+         * the raw two-body SolarSystem itself is point-mass Sun + Mercury. */
         {LESSON_GR_PRECESSION, "gr-precession", 1, 0.15, 0.17, true},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -294,13 +298,13 @@ static void test_j2_precession_lesson_matches_secular_nodal_rate(void)
     assert(simulation_session_start_lesson(&session, LESSON_J2_PRECESSION, 1.0, PHYSICS_VERLET, 15.0));
     assert(!session.clock.relativistic_1pn);
     const Body *earth = &session.system.bodies[0];
-    assert(earth->id == BODY_ID_EARTH && earth->j2 == SOLAR_EARTH_J2 && earth->j2_radius_m == SOLAR_EARTH_RADIUS_M);
+    assert(earth->id == BODY_ID_EARTH && earth->j2 == SOLAR_EARTH_J2 && earth->j2_radius_m == SOLAR_EARTH_J2_RADIUS_M);
     assert(earth->pole.x == 0.0 && earth->pole.y == 1.0 && earth->pole.z == 0.0);
 
-    const double a = 1.5 * SOLAR_EARTH_RADIUS_M, e = 0.05, inc = acos(-1.0) / 4.0;
+    const double a = 1.5 * SOLAR_EARTH_RADIUS_M, e = 0.05, inc = TEST_PI / 4.0;
     const double mu = SOLAR_G * SOLAR_EARTH_MASS_KG;
     const double p = a * (1.0 - e * e), n = sqrt(mu / (a * a * a));
-    const double expected = -1.5 * n * SOLAR_EARTH_J2 * (SOLAR_EARTH_RADIUS_M / p) * (SOLAR_EARTH_RADIUS_M / p) * cos(inc);
+    const double expected = -1.5 * n * SOLAR_EARTH_J2 * (SOLAR_EARTH_J2_RADIUS_M / p) * (SOLAR_EARTH_J2_RADIUS_M / p) * cos(inc);
 
     const int days = 20;
     double first = 0.0, previous = 0.0, unwrapped = 0.0;
@@ -436,6 +440,159 @@ static void test_gr_precession_lesson_matches_schwarzschild_rate(void)
     assert(fabs(rate_newton) < 0.01);
 }
 
+static void test_collisions_unequal_mass_zero_distance_and_moving_frame(void)
+{
+    /* Unequal-mass elastic bounce conserves momentum, COM, and kinetic energy. */
+    SolarSystem bounce = {.body_count = 2};
+    bounce.bodies[0] = body_create("A", BODY_KIND_ASTEROID, 10.0, 5.0, (Vec3d){-4.0, 0.0, 0.0}, (Vec3d){12.0, 0.0, 0.0}, false);
+    bounce.bodies[1] = body_create("B", BODY_KIND_ASTEROID, 30.0, 5.0, (Vec3d){4.0, 0.0, 0.0}, (Vec3d){-4.0, 0.0, 0.0}, false);
+    PhysicsDiagnostics before_b = physics_diagnostics(&bounce);
+    double loss = 99.0;
+    assert(collision_resolve_pair(&bounce, COLLISION_BOUNCE, &loss));
+    ASSERT_CLOSE(loss, 0.0, 0.0);
+    PhysicsDiagnostics after_b = physics_diagnostics(&bounce);
+    ASSERT_VEC3_CLOSE(after_b.momentum_kg_mps, before_b.momentum_kg_mps, 1e-12);
+    ASSERT_VEC3_CLOSE(after_b.center_of_mass_m, before_b.center_of_mass_m, 1e-12);
+    ASSERT_REL_CLOSE(after_b.kinetic_energy_j, before_b.kinetic_energy_j, 1e-12);
+    ASSERT_CLOSE(vec3d_length(vec3d_sub(bounce.bodies[1].position_m, bounce.bodies[0].position_m)), 10.0, 1e-12);
+    /* Already receding pair must not collide again. */
+    assert(!collision_resolve_pair(&bounce, COLLISION_BOUNCE, &loss));
+
+    /* Unequal-mass merge in a fast-moving inertial frame (+1e7 m/s boost):
+     * reduced-mass loss stays Galilean-invariant with zero cancellation. */
+    const double m_a = 10.0, m_b = 30.0, r_a = 3.0, r_b = 5.0;
+    const Vec3d boost = {1e7, -2e7, 5e6};
+    SolarSystem merge = {.body_count = 2};
+    merge.bodies[0] = body_create("A", BODY_KIND_ASTEROID, m_a, r_a, (Vec3d){-2.0, 0.0, 0.0},
+        vec3d_add(boost, (Vec3d){6.0, 0.0, 0.0}), false);
+    merge.bodies[1] = body_create("B", BODY_KIND_ASTEROID, m_b, r_b, (Vec3d){2.0, 0.0, 0.0},
+        vec3d_add(boost, (Vec3d){-2.0, 0.0, 0.0}), false);
+    double expected_loss = 0.5 * (m_a * m_b / (m_a + m_b)) * 64.0;
+    assert(collision_resolve_pair(&merge, COLLISION_MERGE, &loss));
+    assert(merge.body_count == 1);
+    ASSERT_REL_CLOSE(loss, expected_loss, 1e-14);
+    ASSERT_CLOSE(merge.bodies[0].radius_m, cbrt(r_a * r_a * r_a + r_b * r_b * r_b), 1e-12);
+    ASSERT_VEC3_CLOSE(merge.bodies[0].velocity_mps, boost, 1e-9);
+
+    /* Exact overlap (distance == 0): merge succeeds (even with kinetic_loss_j == NULL);
+     * bounce succeeds using relative-velocity fallback normal and rejects zero rel_v. */
+    SolarSystem overlap = {.body_count = 2};
+    overlap.bodies[0] = body_create("A", BODY_KIND_ASTEROID, 10.0, 5.0, vec3d_zero(), (Vec3d){10.0, 0.0, 0.0}, false);
+    overlap.bodies[1] = body_create("B", BODY_KIND_ASTEROID, 10.0, 5.0, vec3d_zero(), (Vec3d){-10.0, 0.0, 0.0}, false);
+    SolarSystem overlap_b = overlap;
+    assert(collision_resolve_pair(&overlap, COLLISION_MERGE, NULL));
+    assert(overlap.body_count == 1);
+    assert(collision_resolve_pair(&overlap_b, COLLISION_BOUNCE, &loss));
+    assert(overlap_b.bodies[0].velocity_mps.x < 0.0 && overlap_b.bodies[1].velocity_mps.x > 0.0);
+    overlap_b.bodies[0].position_m = overlap_b.bodies[1].position_m = vec3d_zero();
+    overlap_b.bodies[0].velocity_mps = overlap_b.bodies[1].velocity_mps = vec3d_zero();
+    assert(!collision_resolve_pair(&overlap_b, COLLISION_BOUNCE, &loss));
+    assert(!collision_resolve_pair(NULL, COLLISION_MERGE, &loss));
+
+    /* Unknown-radius body counts as a point even if radius_m is nonzero. */
+    SolarSystem unknown_rad = {.body_count = 2};
+    unknown_rad.bodies[0] = body_create("A", BODY_KIND_ASTEROID, 10.0, 50.0, vec3d_zero(), vec3d_zero(), false);
+    unknown_rad.bodies[1] = body_create("B", BODY_KIND_ASTEROID, 10.0, 50.0, (Vec3d){-100.0, 10.0, 0.0}, vec3d_zero(), false);
+    unknown_rad.bodies[0].radius_quality = PHYSICAL_UNKNOWN;
+    unknown_rad.bodies[1].radius_quality = PHYSICAL_UNKNOWN;
+    Vec3d before_pos[2] = {unknown_rad.bodies[0].position_m, unknown_rad.bodies[1].position_m};
+    unknown_rad.bodies[1].position_m = (Vec3d){100.0, 10.0, 0.0};
+    assert(!collision_contact_during_step(before_pos, &unknown_rad));
+    assert(!collision_contact_during_step(NULL, &unknown_rad));
+    assert(!collision_contact_during_step(before_pos, NULL));
+}
+
+static void test_diagnostics_nan_sort_bounds_and_reference_edge_cases(void)
+{
+    /* NULL and out-of-bounds guards in diagnostics. */
+    ForceContribution out[4];
+    assert(physics_force_breakdown(NULL, 0, out, 4) == 0);
+    SolarSystem core = solar_system_create_current();
+    assert(physics_force_breakdown(&core, core.body_count, out, 4) == 0);
+    assert(physics_force_breakdown(&core, 3, NULL, 4) == 0);
+    assert(physics_force_breakdown(&core, 3, out, 0) == 0);
+    /* Capacity truncation and oblate-primary J2 reaction (Earth index 3). */
+    assert(physics_force_breakdown(&core, 3, out, 2) == 2);
+    assert(out[0].magnitude_mps2 >= out[1].magnitude_mps2);
+    /* Oversized body_count is rejected safely. */
+    SolarSystem bad_count = core;
+    bad_count.body_count = SOLAR_SYSTEM_BODY_CAPACITY + 1;
+    assert(physics_force_breakdown(&bad_count, 0, out, 4) == 0);
+    assert(physics_diagnostics(&bad_count).total_mass_kg == 0.0);
+    assert(physics_diagnostics(NULL).total_mass_kg == 0.0);
+
+    /* NaN magnitude in force breakdown sorts deterministically last (no qsort UB). */
+    SolarSystem nan_sys = core;
+    nan_sys.bodies[1].position_m.x = NAN;
+    ForceContribution all[SOLAR_SYSTEM_BODY_CAPACITY];
+    size_t n = physics_force_breakdown(&nan_sys, 3, all, SOLAR_SYSTEM_BODY_CAPACITY);
+    assert(n > 2);
+    assert(isnan(all[n - 1].magnitude_mps2));
+    for (size_t i = 0; i + 2 < n; ++i) {
+        assert(isfinite(all[i].magnitude_mps2));
+        assert(all[i].magnitude_mps2 >= all[i + 1].magnitude_mps2);
+    }
+
+    /* lesson_reference_position edge cases: apoapsis start (ratio < 1), escape,
+     * non-apsis rejection, zero velocity/distance/mass, oblate primary/body, NULL. */
+    SolarSystem ell;
+    assert(lesson_create(LESSON_CIRCULAR, 0.8, &ell));
+    Vec3d ref;
+    assert(lesson_reference_position(&ell, 1, 86400.0, &ref));
+    assert(isfinite(ref.x) && isfinite(ref.y) && isfinite(ref.z));
+
+    SolarSystem esc;
+    assert(lesson_create(LESSON_ESCAPE, 1.2, &esc));
+    assert(lesson_reference_position(&esc, 1, 86400.0, &ref));
+    assert(vec3d_length(ref) > SOLAR_AU_METERS);
+
+    SolarSystem non_apsis = ell;
+    non_apsis.bodies[1].velocity_mps.x += 1000.0;
+    assert(!lesson_reference_position(&non_apsis, 1, 3600.0, &ref));
+
+    SolarSystem zero_v = ell;
+    zero_v.bodies[1].velocity_mps = vec3d_zero();
+    assert(!lesson_reference_position(&zero_v, 1, 3600.0, &ref));
+
+    SolarSystem zero_d = ell;
+    zero_d.bodies[1].position_m = zero_d.bodies[0].position_m;
+    assert(!lesson_reference_position(&zero_d, 1, 3600.0, &ref));
+
+    SolarSystem zero_m = ell;
+    zero_m.bodies[0].mass_kg = 0.0;
+    assert(!lesson_reference_position(&zero_m, 1, 3600.0, &ref));
+
+    SolarSystem oblate_body = ell;
+    oblate_body.bodies[1].j2 = 0.001;
+    assert(!lesson_reference_position(&oblate_body, 1, 3600.0, &ref));
+
+    assert(!lesson_reference_position(NULL, 1, 3600.0, &ref));
+    assert(!lesson_reference_position(&ell, 1, 3600.0, NULL));
+    assert(!lesson_reference_position(&ell, 1, NAN, &ref));
+
+    /* lesson_resonant_angle_degrees guards NULL, zero mass, and zero distance. */
+    assert(isnan(lesson_resonant_angle_degrees(NULL)));
+    SolarSystem res;
+    assert(lesson_create(LESSON_RESONANCE, 1.0, &res));
+    SolarSystem res_bad = res;
+    res_bad.bodies[0].mass_kg = 0.0;
+    assert(isnan(lesson_resonant_angle_degrees(&res_bad)));
+    res_bad = res;
+    res_bad.bodies[2].position_m = res_bad.bodies[0].position_m;
+    assert(isnan(lesson_resonant_angle_degrees(&res_bad)));
+
+    /* LESSON_GR_PRECESSION with Verlet + relativistic_1pn lifecycle on lesson switch. */
+    SimulationSession sess = simulation_session_create();
+    assert(simulation_session_start_lesson(&sess, LESSON_GR_PRECESSION, 1.0, PHYSICS_VERLET, 300.0));
+    assert(sess.clock.relativistic_1pn);
+    simulation_session_advance_tick(&sess, false);
+    simulation_session_reset(&sess);
+    assert(sess.clock.relativistic_1pn);
+    assert(simulation_session_start_lesson(&sess, LESSON_CIRCULAR, 1.0, PHYSICS_VERLET, 300.0));
+    assert(!sess.clock.relativistic_1pn);
+    simulation_session_destroy(&sess);
+}
+
 int main(void)
 {
     test_lessons_refuse_speeds_whose_orbit_enters_the_parent();
@@ -445,6 +602,8 @@ int main(void)
     test_barycentric_translation_and_force_decomposition();
     test_resonance_and_encounter_states_are_explicit_experiments();
     test_head_on_collision_conservation_and_reset();
+    test_collisions_unequal_mass_zero_distance_and_moving_frame();
+    test_diagnostics_nan_sort_bounds_and_reference_edge_cases();
     test_new_lesson_metadata_and_bounds();
     test_j2_precession_lesson_matches_secular_nodal_rate();
     test_lagrange_l4_trojan_librates_around_l4();

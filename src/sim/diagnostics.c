@@ -1,18 +1,25 @@
 #include "diagnostics.h"
 #include "constants.h"
 #include "physics.h"
+#include <math.h>
 #include <stdlib.h>
 
 static int descending_force(const void *left, const void *right)
 {
     const ForceContribution *a = left, *b = right;
-    if (a->magnitude_mps2 != b->magnitude_mps2) return a->magnitude_mps2 < b->magnitude_mps2 ? 1 : -1;
+    /* Strict weak ordering required by qsort: place NaN magnitudes last so
+     * comparisons remain irreflexive, antisymmetric, and transitive. */
+    bool a_nan = isnan(a->magnitude_mps2);
+    bool b_nan = isnan(b->magnitude_mps2);
+    if (a_nan != b_nan) return a_nan ? 1 : -1;
+    if (!a_nan && a->magnitude_mps2 != b->magnitude_mps2) return a->magnitude_mps2 < b->magnitude_mps2 ? 1 : -1;
     return a->source_index > b->source_index ? 1 : a->source_index < b->source_index ? -1 : 0;
 }
 
 size_t physics_force_breakdown(const SolarSystem *system, size_t target, ForceContribution *out, size_t capacity)
 {
-    if (target >= system->body_count) return 0;
+    if (!system || system->body_count > SOLAR_SYSTEM_BODY_CAPACITY || target >= system->body_count) return 0;
+    if (capacity == 0 || !out) return 0;
     ForceContribution all[SOLAR_SYSTEM_BODY_CAPACITY];
     size_t count = 0; double sum = 0;
     for (size_t i = 0; i < system->body_count; ++i) {
@@ -40,6 +47,7 @@ size_t physics_force_breakdown(const SolarSystem *system, size_t target, ForceCo
 PhysicsDiagnostics physics_diagnostics(const SolarSystem *system)
 {
     PhysicsDiagnostics result = {.isolated = true};
+    if (!system || system->body_count > SOLAR_SYSTEM_BODY_CAPACITY) return result;
     for (size_t i = 0; i < system->body_count; ++i) {
         const Body *body = &system->bodies[i];
         if (body->fixed) result.isolated = false;
@@ -54,6 +62,7 @@ PhysicsDiagnostics physics_diagnostics(const SolarSystem *system)
         /* Each massive pair contributes once. Tracers have no backreaction and
          * therefore no contribution to the system's energy or momentum. */
         for (size_t j = 0; j < i; ++j) {
+            if (system->bodies[j].mass_kg == 0.0) continue;
             double distance = vec3d_length(vec3d_sub(body->position_m, system->bodies[j].position_m));
             if (distance > 0) result.potential_energy_j -= SOLAR_G * body->mass_kg * system->bodies[j].mass_kg / distance;
             result.potential_energy_j += physics_oblateness_potential_j(&system->bodies[j], body) +

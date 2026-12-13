@@ -1,4 +1,5 @@
 #include "require_assert.h"
+#include "test_helpers.h"
 
 #include <assert.h>
 #include <math.h>
@@ -376,6 +377,10 @@ static void test_reference_planes_orient_regular_moons(void)
     for (size_t k = 0; k < PRIMARY_COUNT; ++k) {
         const SatelliteCatalog *catalog = satellite_catalog_for(primaries[k]);
         Body planet = parent_planet(primaries[k]);
+        /* Place primary at origin so tiny binary orbits (Didymos 1.2 km) do not
+         * lose double-precision digits against a 1 AU heliocentric offset. */
+        planet.position_m = vec3d_zero();
+        planet.velocity_mps = vec3d_zero();
         for (size_t i = 0; i < catalog->count; ++i) {
             const SatelliteDefinition *d = &catalog->moons[i];
             Vec3d pole = d->frame == SATELLITE_FRAME_ECLIPTIC ? (Vec3d){0, 1, 0} : icrf_direction(d->pole_ra_deg, d->pole_dec_deg);
@@ -424,12 +429,49 @@ static void test_reference_planes_orient_regular_moons(void)
     assert(menoetius.y < -0.88 && menoetius.y > -0.89);
 }
 
+static void test_all_seven_families_energy_apsis_and_invalid_element_fallback(void)
+{
+    size_t total_moons = 0;
+    for (size_t k = 0; k < PRIMARY_COUNT; ++k) {
+        const SatelliteCatalog *catalog = satellite_catalog_for(primaries[k]);
+        assert(catalog != NULL);
+        Body planet = parent_planet(primaries[k]);
+        /* Place primary at origin so tiny binary orbits (Didymos 1.2 km) do not
+         * lose double-precision digits against a 1 AU heliocentric offset. */
+        planet.position_m = vec3d_zero();
+        planet.velocity_mps = vec3d_zero();
+        for (size_t i = 0; i < catalog->count; ++i) {
+            const SatelliteDefinition *def = &catalog->moons[i];
+            Body converted = satellite_create(def, &planet);
+            Vec3d r = vec3d_sub(converted.position_m, planet.position_m);
+            Vec3d v = vec3d_sub(converted.velocity_mps, planet.velocity_mps);
+            double a = def->a_km * 1000.0;
+            double mu = SOLAR_G * (planet.mass_kg + converted.mass_kg);
+            double dist = vec3d_length(r);
+            double energy = 0.5 * vec3d_length_squared(v) - mu / dist;
+            ASSERT_REL_CLOSE(energy, -mu / (2.0 * a), 1e-9);
+            assert(dist >= a * (1.0 - def->eccentricity) - 0.01);
+            assert(dist <= a * (1.0 + def->eccentricity) + 0.01);
+            ++total_moons;
+        }
+    }
+    assert(total_moons == 458);
+
+    /* Invalid orbital elements fall back cleanly to finite parent-coincident state. */
+    Body jupiter = parent_planet(BODY_ID_JUPITER);
+    SatelliteDefinition invalid = {.name = "Invalid", .code = 999999, .a_km = 100000.0, .eccentricity = -0.5};
+    Body fallback = satellite_create(&invalid, &jupiter);
+    ASSERT_VEC3_CLOSE(fallback.position_m, jupiter.position_m, 0.0);
+    ASSERT_VEC3_CLOSE(fallback.velocity_mps, jupiter.velocity_mps, 0.0);
+}
+
 int main(void)
 {
     test_ecliptic_frame_is_a_proper_rotation_with_prograde_plus_y();
     test_orbital_elements_preserve_geometry_and_parent_motion();
     test_shared_conic_solver_reproduces_former_jovian_states();
     test_complete_jovian_catalog_and_initial_orbits();
+    test_all_seven_families_energy_apsis_and_invalid_element_fallback();
     test_giant_planet_catalogs_inventory_and_major_moons();
     test_point_mass_periods_stay_within_one_percent_of_jpl();
     test_circumbinary_moons_stay_on_their_orbits();

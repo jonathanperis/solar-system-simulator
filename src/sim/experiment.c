@@ -33,6 +33,9 @@ static const double planet_system_gm_m3ps2[SOLAR_EXPERIMENT_PLANET_COUNT] = {
 #define EXPERIMENT_MAX_MASS_KG 1e23
 #define EXPERIMENT_MAX_RADIUS_M 2.4e6
 #define EXPERIMENT_MAX_PERIHELION_AU 1000.0
+#define EXPERIMENT_MAX_ECCENTRICITY 100.0
+#define EXPERIMENT_MAX_TP_OFFSET_DAYS 1e9
+#define EXPERIMENT_MAX_ANGLE_DEG 360.0
 #define EXPERIMENT_FIELD_COUNT 12
 #define EXPERIMENT_NUMBER_BYTES 64
 
@@ -102,9 +105,12 @@ static const char *split_row(const char *text, Field fields[EXPERIMENT_FIELD_COU
 bool experiment_parse(const char *text, SolarSystem *out,
     char names[SOLAR_EXPERIMENT_CAPACITY][SOLAR_EXPERIMENT_NAME_BYTES])
 {
-    /* The version line names the one supported source epoch byte for byte. */
+    if (!text || !out || !names) return false;
+    /* The version line names the one supported source epoch byte for byte.
+     * memchr bounds the length scan so untrusted strings cannot over-read. */
     const size_t prefix = strlen(EXPERIMENT_HEADER);
-    if (strlen(text) >= SOLAR_EXPERIMENT_TEXT_BYTES || strncmp(text, EXPERIMENT_HEADER, prefix) != 0) return false;
+    const char *nul = memchr(text, '\0', SOLAR_EXPERIMENT_TEXT_BYTES);
+    if (!nul || (size_t)(nul - text) < prefix || strncmp(text, EXPERIMENT_HEADER, prefix) != 0) return false;
     text += prefix;
 
     SolarSystem system = solar_system_create_sun_only();
@@ -121,6 +127,8 @@ bool experiment_parse(const char *text, SolarSystem *out,
         scene_epoch_planet_state(i, &b.position_m, &b.velocity_mps);
         if (!solar_system_append(&system, &b)) return false;
     }
+    /* Stage parsed names locally so a failed later row never mutates caller storage. */
+    char parsed_names[SOLAR_EXPERIMENT_CAPACITY][SOLAR_EXPERIMENT_NAME_BYTES];
     size_t count = 0;
     while (*text) {
         /* Fields: id, name, q (AU), e, i, node, periapsis (deg), tp (JD TDB),
@@ -130,7 +138,7 @@ bool experiment_parse(const char *text, SolarSystem *out,
         long long identity, mq, rq;
         double v[8];
         if (!parse_unsigned(f[0], &identity) || identity < 1000000 || identity > INT32_MAX ||
-            !copy_name(f[1], names[count])) return false;
+            !copy_name(f[1], parsed_names[count])) return false;
         for (size_t k = 0; k < 8; ++k) if (!parse_decimal(f[k + 2], &v[k])) return false;
         if (!parse_unsigned(f[10], &mq) || !parse_unsigned(f[11], &rq) ||
             mq > PHYSICAL_PUBLISHED || rq > PHYSICAL_PUBLISHED) return false;
@@ -138,9 +146,13 @@ bool experiment_parse(const char *text, SolarSystem *out,
         /* Unknown physical values are carried as zero (test particle, marker
          * only) and only then: a positive value must have a known quality. */
         bool mass_known = mq != PHYSICAL_UNKNOWN, radius_known = rq != PHYSICAL_UNKNOWN;
-        if (mass < 0 || radius < 0 || (mass > 0) != mass_known || (radius > 0) != radius_known ||
+        if (mass < 0.0 || radius < 0.0 || (mass > 0.0) != mass_known || (radius > 0.0) != radius_known ||
             mass > EXPERIMENT_MAX_MASS_KG || radius > EXPERIMENT_MAX_RADIUS_M ||
-            q > EXPERIMENT_MAX_PERIHELION_AU || i < 0 || i > 180) return false;
+            !(q > 0.0) || q > EXPERIMENT_MAX_PERIHELION_AU ||
+            e < 0.0 || e > EXPERIMENT_MAX_ECCENTRICITY ||
+            i < 0.0 || i > 180.0 ||
+            fabs(n) > EXPERIMENT_MAX_ANGLE_DEG || fabs(w) > EXPERIMENT_MAX_ANGLE_DEG ||
+            fabs(SOLAR_CATALOG_EPOCH_JD - tp) > EXPERIMENT_MAX_TP_OFFSET_DAYS) return false;
         BodyId body_id = identity == 20000004 ? BODY_ID_VESTA : (BodyId)identity;
         for (size_t k = 0; k < system.body_count; ++k) if (system.bodies[k].id == body_id) return false;
         OrbitState state;
@@ -155,6 +167,7 @@ bool experiment_parse(const char *text, SolarSystem *out,
         ++count;
     }
     if (!count) return false;
+    memcpy(names, parsed_names, count * sizeof(names[0]));
     *out = system;
     return true;
 }

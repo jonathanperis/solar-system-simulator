@@ -1,6 +1,7 @@
 #include "physics.h"
 
 #include <math.h>
+#include <stdlib.h>
 
 #include "constants.h"
 
@@ -30,9 +31,18 @@ Vec3d gravitational_acceleration_from(const Body *target, const Body *source)
  * the reference radius. Only the primary's own moons feel it (bodies outside
  * a family see the planet as a point mass, where the term is negligible), and
  * the primary takes the equal and opposite force, so momentum is conserved. */
+/* A body contributes J2 only when it has positive J2, positive mass (so the
+ * Newton's-third-law reaction share moon_mass / primary_mass is finite), and a
+ * real catalog ID that moons can reference via parent_id. */
+static bool is_valid_oblate_primary(const Body *body)
+{
+    return body->j2 > 0.0 && body->mass_kg > 0.0 &&
+        body->id != BODY_ID_NONE && body->id != BODY_ID_UNKNOWN;
+}
+
 Vec3d physics_oblateness_acceleration(const Body *primary, const Body *moon)
 {
-    if (!(primary->j2 > 0.0) || moon->parent_id != primary->id || moon == primary) return vec3d_zero();
+    if (!is_valid_oblate_primary(primary) || moon->parent_id != primary->id || moon == primary) return vec3d_zero();
     double x = moon->position_m.x - primary->position_m.x;
     double y = moon->position_m.y - primary->position_m.y;
     double z_axis = moon->position_m.z - primary->position_m.z;
@@ -49,7 +59,7 @@ Vec3d physics_oblateness_acceleration(const Body *primary, const Body *moon)
 
 double physics_oblateness_potential_j(const Body *primary, const Body *moon)
 {
-    if (!(primary->j2 > 0.0) || moon->parent_id != primary->id || moon == primary) return 0.0;
+    if (!is_valid_oblate_primary(primary) || moon->parent_id != primary->id || moon == primary) return 0.0;
     Vec3d r = vec3d_sub(moon->position_m, primary->position_m);
     double distance = vec3d_length(r);
     if (distance == 0.0) return 0.0;
@@ -75,10 +85,12 @@ static double block_mass[PHYSICS_TARGET_BLOCK];
 static BodyId block_pid[PHYSICS_TARGET_BLOCK];
 static size_t massive_indices[PHYSICS_TARGET_BLOCK];
 static size_t oblate_moon_indices[PHYSICS_TARGET_BLOCK];
+static Vec3d pn_vhalf_scratch[PHYSICS_TARGET_BLOCK];
+static Vec3d pn_anewton_scratch[PHYSICS_TARGET_BLOCK];
 
 /* Branchless SoA J2 evaluation: identical IEEE operations in the same order as
- * physics_oblateness_acceleration, avoiding NaN/zero-division on coincident
- * bodies while remaining SIMD-vectorizable across contiguous lanes. */
+ * physics_oblateness_acceleration, zeroing coincident bodies (r2 == 0) while
+ * propagating NaN identically (r2 != 0 is true for NaN) and staying SIMD-clean. */
 static void compute_j2_block(const double *mx, const double *my, const double *mz, size_t count,
     double px, double py, double pz, Vec3d pole, double j2_coeff,
     double *out_ax, double *out_ay, double *out_az)
@@ -88,14 +100,15 @@ static void compute_j2_block(const double *mx, const double *my, const double *m
         double y = my[j] - py;
         double z_axis = mz[j] - pz;
         double r2 = x * x + y * y + z_axis * z_axis;
-        double safe_r2 = r2 > 0.0 ? r2 : 1.0;
+        bool nonzero = r2 != 0.0;
+        double safe_r2 = nonzero ? r2 : 1.0;
         double z = x * pole.x + y * pole.y + z_axis * pole.z;
-        double scale = r2 > 0.0 ? -j2_coeff / (safe_r2 * safe_r2 * sqrt(safe_r2)) : 0.0;
+        double scale = nonzero ? -j2_coeff / (safe_r2 * safe_r2 * sqrt(safe_r2)) : 0.0;
         double radial = scale * (1.0 - 5.0 * z * z / safe_r2);
         double axial = scale * 2.0 * z;
-        out_ax[j] = r2 > 0.0 ? x * radial + pole.x * axial : 0.0;
-        out_ay[j] = r2 > 0.0 ? y * radial + pole.y * axial : 0.0;
-        out_az[j] = r2 > 0.0 ? z_axis * radial + pole.z * axial : 0.0;
+        out_ax[j] = nonzero ? x * radial + pole.x * axial : 0.0;
+        out_ay[j] = nonzero ? y * radial + pole.y * axial : 0.0;
+        out_az[j] = nonzero ? z_axis * radial + pole.z * axial : 0.0;
     }
 }
 
@@ -203,7 +216,7 @@ static void add_oblateness_general(Body *bodies, size_t body_count)
         size_t first_moon[PHYSICS_OBLATE_BATCH], last_moon[PHYSICS_OBLATE_BATCH], moon_count[PHYSICS_OBLATE_BATCH];
         size_t p_count = 0;
         while (p_cursor < body_count && p_count < PHYSICS_OBLATE_BATCH) {
-            if (bodies[p_cursor].j2 > 0.0) {
+            if (is_valid_oblate_primary(&bodies[p_cursor])) {
                 primary_ids[p_count] = bodies[p_cursor].id;
                 primaries[p_count++] = p_cursor;
             }
@@ -268,7 +281,7 @@ void physics_compute_accelerations(Body *bodies, size_t body_count)
             double mass = bodies[i].mass_kg;
             block_mass[i] = mass;
             if (mass != 0.0) massive_indices[massive_count++] = i;
-            if (bodies[i].j2 > 0.0) {
+            if (is_valid_oblate_primary(&bodies[i])) {
                 if (p_count < PHYSICS_OBLATE_BATCH) {
                     primary_ids[p_count] = bodies[i].id;
                     primaries[p_count++] = i;
@@ -300,6 +313,16 @@ void physics_compute_accelerations(Body *bodies, size_t body_count)
         return;
     }
 
+    /* Pre-collect massive sources once so massless tracers are not re-scanned
+     * for every 512-body target block while preserving exact summation order. */
+    size_t *large_massive = malloc(body_count * sizeof(*large_massive));
+    size_t large_massive_count = 0;
+    if (large_massive) {
+        for (size_t j = 0; j < body_count; ++j) {
+            if (bodies[j].mass_kg != 0.0) large_massive[large_massive_count++] = j;
+        }
+    }
+
     for (size_t start = 0; start < body_count; start += PHYSICS_TARGET_BLOCK) {
         const size_t count = body_count - start < PHYSICS_TARGET_BLOCK ? body_count - start : PHYSICS_TARGET_BLOCK;
         for (size_t i = 0; i < count; ++i) {
@@ -311,8 +334,10 @@ void physics_compute_accelerations(Body *bodies, size_t body_count)
         /* Most satellites are explicitly massless tracers. Iterate sources
          * first to skip their entire zero-contribution columns, while
          * preserving the original source summation order for every target. */
-        for (size_t j = 0; j < body_count; ++j) {
-            if (bodies[j].mass_kg == 0.0) continue;
+        const size_t source_limit = large_massive ? large_massive_count : body_count;
+        for (size_t m = 0; m < source_limit; ++m) {
+            const size_t j = large_massive ? large_massive[m] : m;
+            if (!large_massive && bodies[j].mass_kg == 0.0) continue;
             const double sx = bodies[j].position_m.x, sy = bodies[j].position_m.y, sz = bodies[j].position_m.z;
             const double gm = SOLAR_G * bodies[j].mass_kg;
             for (size_t i = 0; i < count; ++i) {
@@ -332,10 +357,9 @@ void physics_compute_accelerations(Body *bodies, size_t body_count)
         for (size_t i = 0; i < count; ++i)
             bodies[start + i].acceleration_mps2 = (Vec3d){block_ax[i], block_ay[i], block_az[i]};
     }
+    free(large_massive);
     add_oblateness_general(bodies, body_count);
 }
-
-#define SOLAR_C_MPS 299792458.0
 
 const char *physics_integrator_name(PhysicsIntegrator method)
 {
@@ -410,14 +434,66 @@ static void verlet_step_from_accelerations(Body *bodies, size_t body_count, doub
     }
 
     physics_compute_accelerations(bodies, body_count);
-    if (relativistic_1pn) physics_add_1pn_schwarzschild(bodies, body_count);
+    if (!relativistic_1pn) {
+        for (size_t i = 0; i < body_count; ++i) {
+            Body *b = &bodies[i];
+            if (b->fixed) continue;
+            b->velocity_mps.x += b->acceleration_mps2.x * half;
+            b->velocity_mps.y += b->acceleration_mps2.y * half;
+            b->velocity_mps.z += b->acceleration_mps2.z * half;
+        }
+        return;
+    }
 
-    for (size_t i = 0; i < body_count; ++i) {
-        Body *b = &bodies[i];
-        if (b->fixed) continue;
-        b->velocity_mps.x += b->acceleration_mps2.x * half;
-        b->velocity_mps.y += b->acceleration_mps2.y * half;
-        b->velocity_mps.z += b->acceleration_mps2.z * half;
+    /* 1PN Schwarzschild acceleration depends on velocity (v^2 and r.v).
+     * Evaluating it at v_{1/2} would break time-reversibility and introduce
+     * O(dt) secular energy drift. Keeping Newtonian a_N(r_{n+1}) fixed and
+     * running 2 fixed-point iterations for the implicit second half-kick
+     *   v_{n+1}^{(k+1)} = v_{1/2} + (dt/2) * (a_N + a_1PN(r_{n+1}, v_{n+1}^{(k)}))
+     * converges to 53-bit precision (contraction factor ~ (v/c)^2 * omega * dt),
+     * restoring exact time-reversibility, O(dt^2) Verlet, and O(dt^4) Yoshida-4. */
+    Vec3d *v_half = pn_vhalf_scratch;
+    Vec3d *a_newton = pn_anewton_scratch;
+    Vec3d *heap_buf = NULL;
+    if (body_count > PHYSICS_TARGET_BLOCK) {
+        heap_buf = malloc(2 * body_count * sizeof(*heap_buf));
+        if (heap_buf) {
+            v_half = heap_buf;
+            a_newton = heap_buf + body_count;
+        }
+    }
+    if (body_count <= PHYSICS_TARGET_BLOCK || heap_buf) {
+        for (size_t i = 0; i < body_count; ++i) {
+            v_half[i] = bodies[i].velocity_mps;
+            a_newton[i] = bodies[i].acceleration_mps2;
+        }
+        for (int iter = 0; iter < 2; ++iter) {
+            if (iter > 0) {
+                for (size_t i = 0; i < body_count; ++i) bodies[i].acceleration_mps2 = a_newton[i];
+            }
+            physics_add_1pn_schwarzschild(bodies, body_count);
+            for (size_t i = 0; i < body_count; ++i) {
+                Body *b = &bodies[i];
+                if (b->fixed) continue;
+                b->velocity_mps.x = v_half[i].x + b->acceleration_mps2.x * half;
+                b->velocity_mps.y = v_half[i].y + b->acceleration_mps2.y * half;
+                b->velocity_mps.z = v_half[i].z + b->acceleration_mps2.z * half;
+            }
+        }
+        /* Store consistent exit acceleration a_N(r_{n+1}) + a_1PN(r_{n+1}, v_{n+1}). */
+        for (size_t i = 0; i < body_count; ++i) bodies[i].acceleration_mps2 = a_newton[i];
+        physics_add_1pn_schwarzschild(bodies, body_count);
+        free(heap_buf);
+    } else {
+        /* OOM fallback for >512 bodies. */
+        physics_add_1pn_schwarzschild(bodies, body_count);
+        for (size_t i = 0; i < body_count; ++i) {
+            Body *b = &bodies[i];
+            if (b->fixed) continue;
+            b->velocity_mps.x += b->acceleration_mps2.x * half;
+            b->velocity_mps.y += b->acceleration_mps2.y * half;
+            b->velocity_mps.z += b->acceleration_mps2.z * half;
+        }
     }
 }
 
@@ -425,13 +501,69 @@ static void yoshida4_step_from_accelerations(Body *bodies, size_t body_count, do
 {
     /* 3-stage 4th-order symplectic Yoshida composition:
      * S_4(dt) = S_2(w1*dt) o S_2(w0*dt) o S_2(w1*dt), where S_2 is
-     * velocity-Verlet and w0 + 2*w1 = 1, w0^3 + 2*w1^3 = 0. */
-    const double cbrt2 = cbrt(2.0);
-    const double w1 = 1.0 / (2.0 - cbrt2);
-    const double w0 = -cbrt2 / (2.0 - cbrt2);
-    verlet_step_from_accelerations(bodies, body_count, w1 * dt_seconds, relativistic_1pn);
-    verlet_step_from_accelerations(bodies, body_count, w0 * dt_seconds, relativistic_1pn);
-    verlet_step_from_accelerations(bodies, body_count, w1 * dt_seconds, relativistic_1pn);
+     * velocity-Verlet and 2*w1 + w0 = 1, 2*w1^3 + w0^3 = 0.
+     * w1 = 1 / (2 - 2^(1/3)), w0 = 1 - 2*w1 = -2^(1/3) / (2 - 2^(1/3)). */
+    static const double YOSHIDA_W1 = 1.35120719195965777182;
+    static const double YOSHIDA_W0 = -1.70241438391931554364;
+    if (relativistic_1pn) {
+        /* 1PN velocity-dependent implicit kicks must stay distinct per stage. */
+        verlet_step_from_accelerations(bodies, body_count, YOSHIDA_W1 * dt_seconds, true);
+        verlet_step_from_accelerations(bodies, body_count, YOSHIDA_W0 * dt_seconds, true);
+        verlet_step_from_accelerations(bodies, body_count, YOSHIDA_W1 * dt_seconds, true);
+        return;
+    }
+
+    /* For velocity-independent forces, fuse adjacent interior half-kicks
+     * (0.5*w1 + 0.5*w0 = 0.5*(w1 + w0)) to cut 6 velocity loops to 4 while
+     * preserving exact 4th-order symplectic composition and time-reversibility. */
+    const double c1 = 0.5 * YOSHIDA_W1 * dt_seconds;
+    const double c2 = 0.5 * (YOSHIDA_W1 + YOSHIDA_W0) * dt_seconds;
+    const double d1 = YOSHIDA_W1 * dt_seconds;
+    const double d2 = YOSHIDA_W0 * dt_seconds;
+
+    for (size_t i = 0; i < body_count; ++i) {
+        Body *b = &bodies[i];
+        if (b->fixed) continue;
+        b->velocity_mps.x += b->acceleration_mps2.x * c1;
+        b->velocity_mps.y += b->acceleration_mps2.y * c1;
+        b->velocity_mps.z += b->acceleration_mps2.z * c1;
+        b->position_m.x += b->velocity_mps.x * d1;
+        b->position_m.y += b->velocity_mps.y * d1;
+        b->position_m.z += b->velocity_mps.z * d1;
+    }
+    physics_compute_accelerations(bodies, body_count);
+
+    for (size_t i = 0; i < body_count; ++i) {
+        Body *b = &bodies[i];
+        if (b->fixed) continue;
+        b->velocity_mps.x += b->acceleration_mps2.x * c2;
+        b->velocity_mps.y += b->acceleration_mps2.y * c2;
+        b->velocity_mps.z += b->acceleration_mps2.z * c2;
+        b->position_m.x += b->velocity_mps.x * d2;
+        b->position_m.y += b->velocity_mps.y * d2;
+        b->position_m.z += b->velocity_mps.z * d2;
+    }
+    physics_compute_accelerations(bodies, body_count);
+
+    for (size_t i = 0; i < body_count; ++i) {
+        Body *b = &bodies[i];
+        if (b->fixed) continue;
+        b->velocity_mps.x += b->acceleration_mps2.x * c2;
+        b->velocity_mps.y += b->acceleration_mps2.y * c2;
+        b->velocity_mps.z += b->acceleration_mps2.z * c2;
+        b->position_m.x += b->velocity_mps.x * d1;
+        b->position_m.y += b->velocity_mps.y * d1;
+        b->position_m.z += b->velocity_mps.z * d1;
+    }
+    physics_compute_accelerations(bodies, body_count);
+
+    for (size_t i = 0; i < body_count; ++i) {
+        Body *b = &bodies[i];
+        if (b->fixed) continue;
+        b->velocity_mps.x += b->acceleration_mps2.x * c1;
+        b->velocity_mps.y += b->acceleration_mps2.y * c1;
+        b->velocity_mps.z += b->acceleration_mps2.z * c1;
+    }
 }
 
 void physics_step(Body *bodies, size_t body_count, double dt_seconds)

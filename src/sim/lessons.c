@@ -98,7 +98,7 @@ static void build_lesson(LessonPreset preset, double velocity_factor, SolarSyste
         system = solar_system_create_sun_only();
         Body planet = preset == LESSON_RESONANCE ? solar_system_create_jupiter_at_perihelion() : solar_system_create_earth_at_perihelion();
         double radius = preset == LESSON_RESONANCE ? SOLAR_JUPITER_SEMI_MAJOR_AXIS_M : SOLAR_AU_METERS;
-        double theta = preset == LESSON_RESONANCE ? acos(-1.0) / 3 : 0;
+        double theta = preset == LESSON_RESONANCE ? SOLAR_PI / 3.0 : 0.0;
         double speed = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG / radius);
         /* Lesson states are written in ecliptic axes (prograde = counterclockwise
          * from north) and mapped once, exactly like the core scene. */
@@ -180,10 +180,10 @@ static void build_lesson(LessonPreset preset, double velocity_factor, SolarSyste
         earth.parent_id = BODY_ID_NONE;
         earth.fixed = true;
         earth.j2 = SOLAR_EARTH_J2;
-        earth.j2_radius_m = SOLAR_EARTH_RADIUS_M;
+        earth.j2_radius_m = SOLAR_EARTH_J2_RADIUS_M;
         earth.pole = (Vec3d){0.0, 1.0, 0.0};
         const double a = 1.5 * SOLAR_EARTH_RADIUS_M, e = 0.05;
-        const double q = a * (1.0 - e), inc = acos(-1.0) / 4.0;
+        const double q = a * (1.0 - e), inc = SOLAR_PI / 4.0;
         const double speed = sqrt(SOLAR_G * SOLAR_EARTH_MASS_KG * (2.0 / q - 1.0 / a)) * velocity_factor;
         Body sat = body_create_identified("Inclined satellite", BODY_KIND_ASTEROID, (BodyId)1000001, BODY_ID_EARTH,
             0.0, 0.0, orbit_ecliptic_to_simulation((Vec3d){q, 0.0, 0.0}),
@@ -199,7 +199,7 @@ static void build_lesson(LessonPreset preset, double velocity_factor, SolarSyste
         const double eta = SOLAR_JUPITER_MASS_KG / total_mass;
         const double omega = sqrt(SOLAR_G * total_mass / (a * a * a));
         const double v_rel = omega * a;
-        const double theta = 65.0 * acos(-1.0) / 180.0;
+        const double theta = 65.0 * SOLAR_PI / 180.0;
         Body sun = solar_system_create_sun_only().bodies[0];
         sun.fixed = false;
         sun.position_m = orbit_ecliptic_to_simulation((Vec3d){-eta * a, 0.0, 0.0});
@@ -223,8 +223,13 @@ static void build_lesson(LessonPreset preset, double velocity_factor, SolarSyste
         const double r1 = SOLAR_AU_METERS, r2 = SOLAR_MARS_SEMI_MAJOR_AXIS_M;
         const double v1 = sqrt(mu / r1), v2 = sqrt(mu / r2);
         const double a_t = 0.5 * (r1 + r2);
-        const double t_trans = acos(-1.0) * sqrt(a_t * a_t * a_t / mu);
-        const double phi0 = acos(-1.0) - sqrt(mu / (r2 * r2 * r2)) * t_trans;
+        const double t_trans = SOLAR_PI * sqrt(a_t * a_t * a_t / mu);
+        const double phi0 = SOLAR_PI - sqrt(mu / (r2 * r2 * r2)) * t_trans;
+        /* The probe starts outside Earth's sphere of influence (r1 + r_soi)
+         * carrying the nominal 1 AU Hohmann departure speed vp: the extra
+         * heliocentric potential energy at r1 + r_soi compensates for Earth's
+         * gravitational braking during departure so the full N-body trajectory
+         * still reaches Mars within < 0.5% of Mars's orbital radius. */
         const double vp = sqrt(mu * (2.0 / r1 - 1.0 / a_t)) * velocity_factor;
         const double r_soi = r1 * pow(SOLAR_EARTH_MASS_KG / SOLAR_SUN_MASS_KG, 0.4);
         Body earth = solar_system_create_earth_at_perihelion();
@@ -252,7 +257,7 @@ static void build_lesson(LessonPreset preset, double velocity_factor, SolarSyste
         double distance = SOLAR_AU_METERS * (1.0 - eccentricity);
         double speed = sqrt(SOLAR_G * SOLAR_SUN_MASS_KG * (2.0 / distance - 1.0 / SOLAR_AU_METERS));
         if (preset == LESSON_ESCAPE) speed = sqrt(2.0 * SOLAR_G * SOLAR_SUN_MASS_KG / distance);
-        double inclination = preset == LESSON_INCLINED ? acos(-1.0) / 6.0 : 0.0;
+        double inclination = preset == LESSON_INCLINED ? SOLAR_PI / 6.0 : 0.0;
         /* Ecliptic in-plane velocity tilted toward north by the inclination. */
         planet.position_m = orbit_ecliptic_to_simulation((Vec3d){distance, 0, 0});
         planet.velocity_mps = orbit_ecliptic_to_simulation((Vec3d){0, speed * velocity_factor * cos(inclination),
@@ -331,46 +336,59 @@ static double ecliptic_longitude(Vec3d v)
 static double mean_longitude(Vec3d r, Vec3d v, double mu, double *periapsis)
 {
     double distance = vec3d_length(r);
-    Vec3d evec = vec3d_sub(vec3d_scale(vec3d_cross(v, vec3d_cross(r, v)), 1 / mu), vec3d_scale(r, 1 / distance));
+    if (!(distance > 0.0) || !(mu > 0.0)) return NAN;
+    Vec3d evec = vec3d_sub(vec3d_scale(vec3d_cross(v, vec3d_cross(r, v)), 1.0 / mu), vec3d_scale(r, 1.0 / distance));
     double e = vec3d_length(evec);
-    *periapsis = e > 1e-10 ? ecliptic_longitude(evec) : 0;
-    if (e >= 1) return NAN;
+    *periapsis = e > 1e-10 ? ecliptic_longitude(evec) : 0.0;
+    if (!(e < 1.0)) return NAN;
     double anomaly = ecliptic_longitude(r) - *periapsis;
-    double eccentric_anomaly = atan2(sqrt(1 - e * e) * sin(anomaly), e + cos(anomaly));
+    double eccentric_anomaly = atan2(sqrt(1.0 - e * e) * sin(anomaly), e + cos(anomaly));
     return eccentric_anomaly - e * sin(eccentric_anomaly) + *periapsis;
 }
 
 double lesson_resonant_angle_degrees(const SolarSystem *system)
 {
-    if (system->body_count != 3 || !system->bodies[0].fixed || system->bodies[1].id != BODY_ID_JUPITER) return NAN;
+    if (!system || system->body_count != 3 || !system->bodies[0].fixed || system->bodies[1].id != BODY_ID_JUPITER)
+        return NAN;
     Vec3d origin = system->bodies[0].position_m, velocity = system->bodies[0].velocity_mps;
-    double mu = SOLAR_G * system->bodies[0].mass_kg, periapsis, unused;
+    double mu = SOLAR_G * system->bodies[0].mass_kg, periapsis = 0.0, unused = 0.0;
     double jupiter = mean_longitude(vec3d_sub(system->bodies[1].position_m, origin), vec3d_sub(system->bodies[1].velocity_mps, velocity), mu, &unused);
     double particle = mean_longitude(vec3d_sub(system->bodies[2].position_m, origin), vec3d_sub(system->bodies[2].velocity_mps, velocity), mu, &periapsis);
-    double angle = 3 * jupiter - 2 * particle - periapsis;
-    return atan2(sin(angle), cos(angle)) * 180 / acos(-1.0);
+    double angle = 3.0 * jupiter - 2.0 * particle - periapsis;
+    return atan2(sin(angle), cos(angle)) * 180.0 / SOLAR_PI;
 }
 
 bool lesson_reference_position(const SolarSystem *initial, size_t subject, double seconds, Vec3d *relative)
 {
+    if (!initial || !relative || !isfinite(seconds)) return false;
     if (initial->body_count != 2 || subject != 1 || initial->bodies[1].parent_id != initial->bodies[0].id) return false;
     const Body *parent = &initial->bodies[0], *body = &initial->bodies[1];
+    /* Analytic Kepler references apply only to point-mass Newtonian two-body
+     * orbits: refuse oblate primaries/bodies so physical J2 precession is never
+     * reported as numerical integration error (SPEC A94). */
+    if (parent->j2 > 0.0 || body->j2 > 0.0) return false;
     Vec3d r = vec3d_sub(body->position_m, parent->position_m), v = vec3d_sub(body->velocity_mps, parent->velocity_mps);
+    double distance = vec3d_length(r), speed = vec3d_length(v);
+    if (!(distance > 0.0) || !(speed > 0.0)) return false;
     /* Every two-body lesson starts at an apsis (velocity perpendicular to the
      * radius), so the start is periapsis or apoapsis and the apsis geometry
      * below applies. Refuse any other start rather than publish a wrong reference. */
-    if (fabs(vec3d_dot(r, v)) > 1e-9 * vec3d_length(r) * vec3d_length(v)) return false;
-    double distance = vec3d_length(r), mu = SOLAR_G * (parent->mass_kg + (parent->fixed ? 0 : body->mass_kg));
+    if (fabs(vec3d_dot(r, v)) > 1e-9 * distance * speed) return false;
+    double mu = SOLAR_G * (parent->mass_kg + (parent->fixed ? 0.0 : body->mass_kg));
+    if (!(mu > 0.0)) return false;
+    Vec3d h = vec3d_cross(r, v);
+    double h_length = vec3d_length(h);
+    if (!(h_length > 0.0)) return false;
     double ratio = vec3d_length_squared(v) * distance / mu;
-    double e = fabs(ratio - 1), q = distance, offset = 0;
-    Vec3d p = vec3d_scale(r, 1 / distance), h = vec3d_cross(r, v);
-    if (e < 1e-12) e = 0;
-    if (ratio < 1 - 1e-12) {
-        double a = distance / (1 + e);
-        q = a * (1 - e); offset = acos(-1.0) * sqrt(a * a * a / mu);
-        p = vec3d_scale(p, -1);
+    double e = fabs(ratio - 1.0), q = distance, offset = 0.0;
+    Vec3d p = vec3d_scale(r, 1.0 / distance);
+    if (e < 1e-12) e = 0.0;
+    if (ratio < 1.0 - 1e-12) {
+        double a = distance / (1.0 + e);
+        q = a * (1.0 - e); offset = SOLAR_PI * sqrt(a * a * a / mu);
+        p = vec3d_scale(p, -1.0);
     }
-    Vec3d tangent = vec3d_cross(vec3d_scale(h, 1 / vec3d_length(h)), p);
+    Vec3d tangent = vec3d_cross(vec3d_scale(h, 1.0 / h_length), p);
     OrbitState state;
     if (!orbit_state(q, e, mu, seconds + offset, &state)) return false;
     *relative = vec3d_add(vec3d_scale(p, state.position_m.x), vec3d_scale(tangent, state.position_m.y));

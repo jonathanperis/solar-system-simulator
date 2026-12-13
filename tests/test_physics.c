@@ -1,18 +1,17 @@
 #include "require_assert.h"
+#include "test_helpers.h"
 
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "sim/body.h"
 #include "sim/constants.h"
 #include "sim/physics.h"
 #include "sim/vec3d.h"
 
-static void assert_close(double actual, double expected, double epsilon)
-{
-    assert(fabs(actual - expected) <= epsilon);
-}
+#define assert_close(a, b, eps) ASSERT_CLOSE((a), (b), (eps))
 
 static void test_sun_only_body_acceleration_is_zero(void)
 {
@@ -232,6 +231,281 @@ static void test_schwarzschild_1pn_acceleration_and_newtonian_default(void)
            bodies[0].acceleration_mps2.z == sun_before.z);
 }
 
+static double specific_1pn_energy(Vec3d r, Vec3d v, double mu)
+{
+    double dist = vec3d_length(r);
+    double v2 = vec3d_length_squared(v);
+    double inv_c2 = 1.0 / (SOLAR_C_MPS * SOLAR_C_MPS);
+    double u = mu / dist;
+    return 0.5 * v2 - u + inv_c2 * (0.375 * v2 * v2 + 1.5 * u * v2 + 0.5 * u * u);
+}
+
+static void test_1pn_verlet_and_yoshida4_convergence_and_reversibility(void)
+{
+    const double mu = SOLAR_G * SOLAR_SUN_MASS_KG;
+    const double a = SOLAR_MERCURY_SEMI_MAJOR_AXIS_M;
+    const double period = 2.0 * TEST_PI * sqrt(a * a * a / mu);
+    const Body initial[2] = {
+        body_create_identified("Sun", BODY_KIND_STAR, BODY_ID_SUN, BODY_ID_NONE, SOLAR_SUN_MASS_KG,
+            SOLAR_SUN_RADIUS_M, vec3d_zero(), vec3d_zero(), true),
+        body_create_identified("Mercury", BODY_KIND_PLANET, BODY_ID_MERCURY, BODY_ID_SUN, SOLAR_MERCURY_MASS_KG,
+            SOLAR_MERCURY_RADIUS_M, (Vec3d){SOLAR_MERCURY_PERIHELION_M, 0.0, 0.0},
+            (Vec3d){0.0, 0.0, -SOLAR_MERCURY_PERIHELION_SPEED_MPS}, false)
+    };
+    const double e0 = specific_1pn_energy(initial[1].position_m, initial[1].velocity_mps, mu);
+
+    /* Verlet 1PN: implicit fixed-point half-kick restores O(dt^2) bounded energy
+     * oscillation (no O(dt) secular drift) and leaves exit acceleration consistent. */
+    const double verlet_dts[3] = {3600.0, 1800.0, 900.0};
+    double verlet_err[3] = {0};
+    for (int k = 0; k < 3; ++k) {
+        Body b[2] = {initial[0], initial[1]};
+        physics_compute_accelerations(b, 2);
+        physics_add_1pn_schwarzschild(b, 2);
+        int steps = (int)llround(2.0 * period / verlet_dts[k]);
+        double max_rel = 0.0;
+        for (int s = 0; s < steps; ++s) {
+            physics_step_clock_from_accelerations(b, 2, verlet_dts[k], PHYSICS_VERLET, true);
+            double rel = fabs(specific_1pn_energy(b[1].position_m, b[1].velocity_mps, mu) - e0) / fabs(e0);
+            if (rel > max_rel) max_rel = rel;
+        }
+        verlet_err[k] = max_rel;
+        Vec3d exit_acc = b[1].acceleration_mps2;
+        physics_compute_accelerations(b, 2);
+        physics_add_1pn_schwarzschild(b, 2);
+        ASSERT_VEC3_CLOSE(exit_acc, b[1].acceleration_mps2, 1e-18);
+    }
+    double v_ratio1 = verlet_err[0] / verlet_err[1];
+    double v_ratio2 = verlet_err[1] / verlet_err[2];
+    assert(v_ratio1 > 3.8 && v_ratio1 < 4.2);
+    assert(v_ratio2 > 3.8 && v_ratio2 < 4.2);
+
+    /* Yoshida-4 1PN: O(dt^4) scaling at coarse steps and vastly better than Verlet at dt = 3600 s. */
+    const double y4_dts[3] = {28800.0, 14400.0, 3600.0};
+    double y4_err[3] = {0};
+    for (int k = 0; k < 3; ++k) {
+        Body b[2] = {initial[0], initial[1]};
+        physics_compute_accelerations(b, 2);
+        physics_add_1pn_schwarzschild(b, 2);
+        int steps = (int)llround(2.0 * period / y4_dts[k]);
+        double max_rel = 0.0;
+        for (int s = 0; s < steps; ++s) {
+            physics_step_clock_from_accelerations(b, 2, y4_dts[k], PHYSICS_YOSHIDA4, true);
+            double rel = fabs(specific_1pn_energy(b[1].position_m, b[1].velocity_mps, mu) - e0) / fabs(e0);
+            if (rel > max_rel) max_rel = rel;
+        }
+        y4_err[k] = max_rel;
+    }
+    double y4_ratio = y4_err[0] / y4_err[1];
+    assert(y4_ratio > 14.0 && y4_ratio < 18.0);
+    assert(y4_err[2] < verlet_err[0] * 1e-4);
+
+    /* Time-reversibility: N steps at +dt then N steps at -dt recover initial state
+     * to near machine precision for both Verlet and Yoshida-4 (Newtonian & 1PN). */
+    for (int pn = 0; pn <= 1; ++pn) {
+        for (int m = 0; m < 2; ++m) {
+            PhysicsIntegrator method = m == 0 ? PHYSICS_VERLET : PHYSICS_YOSHIDA4;
+            Body b[2] = {initial[0], initial[1]};
+            physics_compute_accelerations(b, 2);
+            if (pn) physics_add_1pn_schwarzschild(b, 2);
+            for (int s = 0; s < 200; ++s) physics_step_clock_from_accelerations(b, 2, 1800.0, method, pn != 0);
+            for (int s = 0; s < 200; ++s) physics_step_clock_from_accelerations(b, 2, -1800.0, method, pn != 0);
+            ASSERT_VEC3_CLOSE(b[1].position_m, initial[1].position_m, 1e-12 * a);
+            ASSERT_VEC3_CLOSE(b[1].velocity_mps, initial[1].velocity_mps, 1e-12 * SOLAR_MERCURY_PERIHELION_SPEED_MPS);
+        }
+    }
+}
+
+static void scalar_kernel_reference(const Body *bodies, size_t count, Vec3d *out)
+{
+    for (size_t i = 0; i < count; ++i) {
+        out[i] = vec3d_zero();
+        for (size_t j = 0; j < count; ++j) {
+            if (bodies[j].mass_kg != 0.0)
+                out[i] = vec3d_add(out[i], gravitational_acceleration_from(&bodies[i], &bodies[j]));
+        }
+    }
+    for (size_t p = 0; p < count; ++p) {
+        if (!(bodies[p].j2 > 0.0) || !(bodies[p].mass_kg > 0.0) ||
+            bodies[p].id == BODY_ID_NONE || bodies[p].id == BODY_ID_UNKNOWN) continue;
+        for (size_t i = 0; i < count; ++i) {
+            if (i == p || bodies[i].parent_id != bodies[p].id) continue;
+            Vec3d acc = physics_oblateness_acceleration(&bodies[p], &bodies[i]);
+            out[i] = vec3d_add(out[i], acc);
+            if (bodies[i].mass_kg != 0.0)
+                out[p] = vec3d_sub(out[p], vec3d_scale(acc, bodies[i].mass_kg / bodies[p].mass_kg));
+        }
+    }
+}
+
+static void test_multiblock_520_and_66_oblate_primary_kernel_bit_identity(void)
+{
+    /* Multi-block (> PHYSICS_TARGET_BLOCK = 512) gravity + oblateness parity. */
+    static Body large[520];
+    static Vec3d expected_large[520];
+    for (size_t i = 0; i < 520; ++i) {
+        BodyId id = (BodyId)(1000 + i);
+        BodyId pid = i < 4 ? BODY_ID_NONE : (BodyId)(1000 + (i % 4));
+        double mass = i < 4 ? 1e26 * (double)(i + 1) : (i % 11 == 0 ? 1e20 : 0.0);
+        large[i] = body_create_identified("B", i < 4 ? BODY_KIND_PLANET : BODY_KIND_MOON,
+            id, pid, mass, 1e6,
+            (Vec3d){1e9 * (double)(i + 1), -2e8 * (double)((int)(i % 13) - 6), 3e8 * (double)((int)(i % 7) - 3)},
+            vec3d_zero(), false);
+        if (i < 4) {
+            large[i].j2 = 0.015;
+            large[i].j2_radius_m = 6e7;
+            large[i].pole = (Vec3d){0.0, 0.8, 0.6};
+        }
+    }
+    scalar_kernel_reference(large, 520, expected_large);
+    physics_compute_accelerations(large, 520);
+    for (size_t i = 0; i < 520; ++i) {
+        assert(memcmp(&large[i].acceleration_mps2, &expected_large[i], sizeof(Vec3d)) == 0);
+    }
+
+    /* > PHYSICS_OBLATE_BATCH (64) oblate primaries, including a primary placed
+     * between its moons so the non-contiguous fallback path is exercised too. */
+    static Body many_oblate[200];
+    static Vec3d expected_oblate[200];
+    size_t idx = 0;
+    for (size_t p = 0; p < 66; ++p) {
+        BodyId pid = (BodyId)(2000 + p);
+        double base_x = 1e10 * (double)(p + 1);
+        Body m_before = body_create_identified("M0", BODY_KIND_MOON, (BodyId)(3000 + 2 * p), pid,
+            p % 3 == 0 ? 1e20 : 0.0, 1e5, (Vec3d){base_x + 2e8, 3e7, -4e7}, vec3d_zero(), false);
+        Body primary = body_create_identified("P", BODY_KIND_PLANET, pid, BODY_ID_NONE,
+            5e26, 6e7, (Vec3d){base_x, 1e7 * (double)(p % 5), -2e7 * (double)(p % 3)}, vec3d_zero(), false);
+        primary.j2 = 0.012;
+        primary.j2_radius_m = 6e7;
+        primary.pole = (Vec3d){0.0, 1.0, 0.0};
+        Body m_after = body_create_identified("M1", BODY_KIND_MOON, (BodyId)(3001 + 2 * p), pid,
+            0.0, 1e5, (Vec3d){base_x - 2.5e8, -5e7, 6e7}, vec3d_zero(), false);
+        many_oblate[idx++] = m_before;
+        many_oblate[idx++] = primary;
+        many_oblate[idx++] = m_after;
+    }
+    scalar_kernel_reference(many_oblate, idx, expected_oblate);
+    physics_compute_accelerations(many_oblate, idx);
+    for (size_t i = 0; i < idx; ++i) {
+        assert(memcmp(&many_oblate[i].acceleration_mps2, &expected_oblate[i], sizeof(Vec3d)) == 0);
+    }
+}
+
+static void test_j2_potential_gradient_and_isolated_energy_conservation(void)
+{
+    Body planet = body_create_identified("Planet", BODY_KIND_PLANET, (BodyId)1, BODY_ID_NONE,
+        5.6832e26, 6.0268e7, (Vec3d){1e8, -2e7, 3e7}, vec3d_zero(), false);
+    planet.j2 = 0.016298;
+    planet.j2_radius_m = 6.0268e7;
+    double tilt = 0.47;
+    planet.pole = (Vec3d){sin(tilt) * 0.6, cos(tilt), sin(tilt) * 0.8};
+
+    const Vec3d offsets[3] = {
+        {1.8e8, 5e7, -7e7},
+        {-2.1e8, 1.4e8, 9e7},
+        {4e7, -1.9e8, 1.3e8},
+    };
+    /* Optimal central-difference step ~1e-5 * r (~1000 m at r ~ 2e8 m) balances
+     * O((eps/r)^2) truncation against floating-point subtraction roundoff. */
+    const double eps = 1000.0;
+    for (int k = 0; k < 3; ++k) {
+        Body moon = body_create_identified("Moon", BODY_KIND_MOON, (BodyId)2, (BodyId)1,
+            1.345e23, 2.5e6, vec3d_add(planet.position_m, offsets[k]), vec3d_zero(), false);
+        Vec3d a_j2 = physics_oblateness_acceleration(&planet, &moon);
+        double grad[3];
+        for (int axis = 0; axis < 3; ++axis) {
+            Body plus = moon, minus = moon;
+            if (axis == 0) { plus.position_m.x += eps; minus.position_m.x -= eps; }
+            else if (axis == 1) { plus.position_m.y += eps; minus.position_m.y -= eps; }
+            else { plus.position_m.z += eps; minus.position_m.z -= eps; }
+            grad[axis] = (physics_oblateness_potential_j(&planet, &plus) -
+                physics_oblateness_potential_j(&planet, &minus)) / (2.0 * eps);
+        }
+        Vec3d from_pot = {-grad[0] / moon.mass_kg, -grad[1] / moon.mass_kg, -grad[2] / moon.mass_kg};
+        ASSERT_VEC3_CLOSE(a_j2, from_pot, 1e-9 * vec3d_length(a_j2));
+    }
+
+    /* Isolated oblate planet + inclined massive moon conserves total K + U_N + U_J2. */
+    planet.position_m = vec3d_zero();
+    planet.velocity_mps = vec3d_zero();
+    double a = 3.0 * planet.j2_radius_m;
+    double mu = SOLAR_G * (planet.mass_kg + 1.345e23);
+    double v = sqrt(mu / a);
+    Body moon = body_create_identified("Moon", BODY_KIND_MOON, (BodyId)2, (BodyId)1,
+        1.345e23, 2.5e6, (Vec3d){a, 0.0, 0.0}, (Vec3d){0.0, v * sin(0.5), -v * cos(0.5)}, false);
+    Body pair[2] = {planet, moon};
+    double e_init = 0.0;
+    physics_compute_accelerations(pair, 2);
+    for (int step = 0; step <= 2000; ++step) {
+        double k_e = 0.5 * pair[0].mass_kg * vec3d_length_squared(pair[0].velocity_mps) +
+            0.5 * pair[1].mass_kg * vec3d_length_squared(pair[1].velocity_mps);
+        double dist = vec3d_length(vec3d_sub(pair[1].position_m, pair[0].position_m));
+        double u_n = -SOLAR_G * pair[0].mass_kg * pair[1].mass_kg / dist;
+        double u_j2 = physics_oblateness_potential_j(&pair[0], &pair[1]);
+        double total = k_e + u_n + u_j2;
+        if (step == 0) {
+            e_init = total;
+            assert(fabs(u_j2) > 1e-4 * fabs(u_n));
+        } else {
+            ASSERT_REL_CLOSE(total, e_init, 1e-10);
+        }
+        if (step < 2000) physics_step_from_accelerations(pair, 2, 5.0);
+    }
+}
+
+static void test_j2_edge_cases_zero_mass_unknown_id_and_nan_parity(void)
+{
+    /* Massless body with j2 > 0 must not divide by zero / inject NaN into reaction. */
+    Body massless_oblate[2] = {
+        body_create_identified("Ghost", BODY_KIND_PLANET, (BodyId)50, BODY_ID_NONE,
+            0.0, 1e6, vec3d_zero(), vec3d_zero(), false),
+        body_create_identified("Moon", BODY_KIND_MOON, (BodyId)51, (BodyId)50,
+            1e20, 1e5, (Vec3d){1e8, 2e7, 0.0}, vec3d_zero(), false)
+    };
+    massless_oblate[0].j2 = 0.015;
+    massless_oblate[0].j2_radius_m = 1e6;
+    massless_oblate[0].pole = (Vec3d){0.0, 1.0, 0.0};
+    ASSERT_VEC3_CLOSE(physics_oblateness_acceleration(&massless_oblate[0], &massless_oblate[1]), vec3d_zero(), 0.0);
+    ASSERT_CLOSE(physics_oblateness_potential_j(&massless_oblate[0], &massless_oblate[1]), 0.0, 0.0);
+    physics_compute_accelerations(massless_oblate, 2);
+    assert(isfinite(massless_oblate[0].acceleration_mps2.x) && isfinite(massless_oblate[1].acceleration_mps2.x));
+    ASSERT_VEC3_CLOSE(massless_oblate[1].acceleration_mps2, vec3d_zero(), 0.0);
+
+    /* BODY_ID_UNKNOWN and BODY_ID_NONE primaries are ignored identically by scalar and kernel. */
+    BodyId bad_ids[2] = {BODY_ID_UNKNOWN, BODY_ID_NONE};
+    for (int k = 0; k < 2; ++k) {
+        Body pair[2] = {
+            body_create_identified("Unknown", BODY_KIND_PLANET, bad_ids[k], BODY_ID_NONE,
+                1e26, 6e7, vec3d_zero(), vec3d_zero(), false),
+            body_create_identified("Orphan", BODY_KIND_MOON, (BodyId)77, bad_ids[k],
+                1e20, 1e5, (Vec3d){2e8, 3e7, 0.0}, vec3d_zero(), false)
+        };
+        pair[0].j2 = 0.02;
+        pair[0].j2_radius_m = 6e7;
+        pair[0].pole = (Vec3d){0.0, 1.0, 0.0};
+        ASSERT_VEC3_CLOSE(physics_oblateness_acceleration(&pair[0], &pair[1]), vec3d_zero(), 0.0);
+        ASSERT_CLOSE(physics_oblateness_potential_j(&pair[0], &pair[1]), 0.0, 0.0);
+        Vec3d newton = gravitational_acceleration_from(&pair[1], &pair[0]);
+        physics_compute_accelerations(pair, 2);
+        assert(memcmp(&pair[1].acceleration_mps2, &newton, sizeof(Vec3d)) == 0);
+    }
+
+    /* NaN position propagates in both physics_oblateness_acceleration and compute_j2_block. */
+    Body nan_pair[2] = {
+        body_create_identified("Planet", BODY_KIND_PLANET, (BodyId)1, BODY_ID_NONE,
+            1e26, 6e7, vec3d_zero(), vec3d_zero(), false),
+        body_create_identified("BadMoon", BODY_KIND_MOON, (BodyId)2, (BodyId)1,
+            0.0, 0.0, (Vec3d){NAN, 1e8, 0.0}, vec3d_zero(), false)
+    };
+    nan_pair[0].j2 = 0.015;
+    nan_pair[0].j2_radius_m = 6e7;
+    nan_pair[0].pole = (Vec3d){0.0, 1.0, 0.0};
+    Vec3d scalar_nan = physics_oblateness_acceleration(&nan_pair[0], &nan_pair[1]);
+    assert(isnan(scalar_nan.x) && isnan(scalar_nan.y) && isnan(scalar_nan.z));
+    physics_compute_accelerations(nan_pair, 2);
+    assert(isnan(nan_pair[1].acceleration_mps2.x));
+}
+
 int main(void)
 {
     test_optimized_accelerations_match_pairwise_formula();
@@ -240,6 +514,10 @@ int main(void)
     test_j2_conserves_momentum();
     test_yoshida4_fourth_order_convergence();
     test_schwarzschild_1pn_acceleration_and_newtonian_default();
+    test_1pn_verlet_and_yoshida4_convergence_and_reversibility();
+    test_multiblock_520_and_66_oblate_primary_kernel_bit_identity();
+    test_j2_potential_gradient_and_isolated_energy_conservation();
+    test_j2_edge_cases_zero_mass_unknown_id_and_nan_parity();
     test_sun_only_body_acceleration_is_zero();
     test_solar_gravity_at_one_au_has_expected_magnitude_and_direction();
     test_zero_distance_contributes_no_acceleration();
