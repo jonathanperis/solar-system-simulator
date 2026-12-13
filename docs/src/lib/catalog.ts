@@ -1,4 +1,5 @@
 import supplements from '../../../data/small_body_physical.json' with { type: 'json' };
+import { maxExperimentBodies } from './constants.ts';
 
 export type CatalogRecord = [number,string,string,string,number|null,number|null,number|null,number|null,number|null,number|null,number|null,number|null,number|null,string|null];
 /** [SPK-ID, display name (includes the designation), designation, perihelion AU, diameter km, orbit available]. */
@@ -15,6 +16,13 @@ export interface CatalogHit { id: number; name: string; perihelion: number | nul
 export interface SearchFilter { query: string; qmax: number; size: string; group: string }
 interface Physical { massKg: number; radiusM: number; massQuality: number; radiusQuality: number }
 const physical = supplements.bodies as Record<string, Physical>;
+
+/** SPK-IDs of the five IAU dwarf planets: Ceres (20000001, Dawn physical values
+ * in SBDB) plus the four outer dwarf planets in data/small_body_physical.json. */
+export const dwarfPlanetSpkIds: ReadonlySet<number> = new Set([
+  20_000_001,
+  ...Object.keys(supplements.bodies).map(Number)
+]);
 
 export const integrityUnavailableMessage = 'This browser cannot verify catalog downloads here: SHA-256 checks need Web Crypto, which browsers only provide on HTTPS or localhost. Open the atlas over HTTPS or http://localhost to search.';
 
@@ -234,7 +242,7 @@ export class ColumnarIndex {
 }
 
 export function experimentText(records: CatalogRecord[], epoch: number): string {
-  if (!records.length || records.length > 16) throw new Error('Select between 1 and 16 bodies.');
+  if (!records.length || records.length > maxExperimentBodies) throw new Error(`Select between 1 and ${maxExperimentBodies} bodies.`);
   const seen = new Set<number>();
   const lines = records.map(r => {
     if (seen.has(r[0])) throw new Error('Duplicate catalog identity.');

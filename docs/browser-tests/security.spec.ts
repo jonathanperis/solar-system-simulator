@@ -53,11 +53,124 @@ test('every page runs under its CSP with self-hosted fonts and no third-party re
   await expect(page.getByRole('button', { name: '433 Eros (A898 PA)', exact: true })).toBeVisible({ timeout: 30000 });
   expect(violations).toEqual([]);
   expect(external).toEqual([]);
-  // V17: only builds carrying PUBLIC_GA_ID load the analytics bootstrap, and
-  // then the CSP must admit its loader; other builds contact nobody at all.
-  const analyticsBuild = await page.locator('script[data-ga-id]').count() > 0;
-  if (analyticsBuild) expect(analyticsRequests.some(url => url.startsWith('https://www.googletagmanager.com/gtag/js?id='))).toBe(true);
-  else expect(analyticsRequests).toEqual([]);
+  // V17: only builds carrying a valid PUBLIC_GA_ID load the analytics bootstrap,
+  // and then the CSP must admit its loader; other builds contact nobody at all.
+  const analyticsBuild = /^G-[A-Z0-9]+$/.test(process.env.PUBLIC_GA_ID ?? '');
+  if (analyticsBuild) {
+    await expect(page.locator('script[data-ga-id]')).toHaveCount(1);
+    expect(analyticsRequests.some(url => url.startsWith('https://www.googletagmanager.com/gtag/js?id='))).toBe(true);
+  } else {
+    await expect(page.locator('script[data-ga-id]')).toHaveCount(0);
+    expect(analyticsRequests).toEqual([]);
+  }
+});
+
+test('the meta CSP actively blocks inline scripts, eval, and third-party fetches/scripts', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __cspEvents: { directive: string; uri: string }[] }).__cspEvents = [];
+    document.addEventListener('securitypolicyviolation', event => {
+      (window as unknown as { __cspEvents: { directive: string; uri: string }[] }).__cspEvents.push({
+        directive: event.violatedDirective,
+        uri: event.blockedURI
+      });
+    });
+  });
+  await page.goto(`${base}about/`);
+
+  const result = await page.evaluate(async () => {
+    const win = window as unknown as { __inlineRan?: boolean; __evalRan?: boolean; __cspEvents: { directive: string; uri: string }[] };
+    const inline = document.createElement('script');
+    inline.textContent = 'window.__inlineRan = true;';
+    document.head.append(inline);
+
+    let evalBlocked = false;
+    try {
+      (0, eval)('window.__evalRan = true;');
+    } catch {
+      evalBlocked = true;
+    }
+
+    let fnBlocked = false;
+    try {
+      new Function('window.__evalRan = true;')();
+    } catch {
+      fnBlocked = true;
+    }
+
+    let fetchBlocked = false;
+    try {
+      await fetch('https://evil.invalid/blocked.json');
+    } catch {
+      fetchBlocked = true;
+    }
+
+    const thirdPartyScript = new Promise<boolean>(resolve => {
+      const s = document.createElement('script');
+      s.src = 'https://evil.invalid/blocked.js';
+      s.onload = () => resolve(false);
+      s.onerror = () => resolve(true);
+      document.head.append(s);
+    });
+    const scriptBlocked = await thirdPartyScript;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    return {
+      inlineRan: Boolean(win.__inlineRan),
+      evalRan: Boolean(win.__evalRan),
+      evalBlocked,
+      fnBlocked,
+      fetchBlocked,
+      scriptBlocked,
+      events: win.__cspEvents
+    };
+  });
+
+  expect(result.inlineRan).toBe(false);
+  expect(result.evalRan).toBe(false);
+  expect(result.evalBlocked).toBe(true);
+  expect(result.fnBlocked).toBe(true);
+  expect(result.fetchBlocked).toBe(true);
+  expect(result.scriptBlocked).toBe(true);
+  expect(result.events.some(e => e.directive.startsWith('script-src') && e.uri === 'inline')).toBe(true);
+  expect(result.events.some(e => e.directive.startsWith('script-src') && e.uri === 'eval')).toBe(true);
+  expect(result.events.some(e => e.directive.startsWith('connect-src') && e.uri.includes('evil.invalid'))).toBe(true);
+  expect(result.events.some(e => e.directive.startsWith('script-src') && e.uri.includes('evil.invalid'))).toBe(true);
+});
+
+test('untrusted XSS payloads in deep links, compare revision, sessionStorage, and redirects never execute', async ({ page }) => {
+  const payload = '<img src=x onerror="window.__xss=1">';
+  const encoded = encodeURIComponent(payload);
+
+  await page.goto(`${base}?body=${encoded}&scene=${encoded}&lesson=${encoded}&at=${encoded}&from=${encoded}&fov=${encoded}`);
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
+  expect(await page.evaluate(() => Boolean((window as unknown as { __xss?: boolean }).__xss))).toBe(false);
+  await expect(page.locator('img[src="x"]')).toHaveCount(0);
+
+  await page.goto(`${base}learn/compare/?lab=${encodeURIComponent('SOLAR_LAB_V1 circular 1 verlet 300 none verlet 150 none 3600 86400')}&revision=${encoded}`);
+  await expect(page.locator('[data-lab-status]')).toContainText('unrecognized revision');
+  expect(await page.evaluate(() => Boolean((window as unknown as { __xss?: boolean }).__xss))).toBe(false);
+  await expect(page.locator('img[src="x"]')).toHaveCount(0);
+
+  // Untrusted experiment body name via sessionStorage stays text-only.
+  await page.goto(base);
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
+  const manifestHash = await page.evaluate(async url => (await (await fetch(url)).json()).sourceSha256, `${base}catalog/manifest.json`);
+  const xssExperiment = JSON.stringify({
+    text: `SOLAR_EXPERIMENT_V1 2461200.5\n20000001\t${payload}\t2.55\t0.08\t10.6\t80\t73\t2461000\t9.38e20\t469730\t0\t0\n`,
+    snapshot: manifestHash,
+    count: 1
+  });
+  await page.evaluate(value => sessionStorage.setItem('solar-catalog-experiment', value), xssExperiment);
+  await page.goto(`${base}?experiment=1`);
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
+  await page.getByRole('button', { name: 'Start prepared experiment', exact: true }).click();
+  await expect(page.locator('[data-experiment-status]')).toContainText('Catalog experiment started');
+  expect(await page.evaluate(() => Boolean((window as unknown as { __xss?: boolean }).__xss))).toBe(false);
+  await expect(page.locator('img[src="x"]')).toHaveCount(0);
+
+  // Retired redirect preserves query without executing payloads.
+  await page.goto(`${base}simulator/?body=${encoded}#${encoded}`);
+  await expect(page).toHaveURL(new RegExp(`${base}\\?body=`));
+  expect(await page.evaluate(() => Boolean((window as unknown as { __xss?: boolean }).__xss))).toBe(false);
 });
 
 test('oversized or malformed session experiments are rejected visibly before reaching C', async ({ page }) => {

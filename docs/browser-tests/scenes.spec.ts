@@ -53,6 +53,18 @@ test('the scene picker switches between the main scene and planet systems', asyn
   await expect(bodies.locator('option', { hasText: /^Titan —/ })).toHaveCount(1);
 });
 
+test('Jupiter and Neptune family scenes load their full moon catalogs', async ({ page }) => {
+  await page.goto(`${base}?body=amalthea`);
+  await expect(page.locator('[data-active-scene]')).toContainText('124 active bodies · Jupiter system', { timeout: 30000 });
+  await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Amalthea;');
+  await expect(page.locator('[data-inspector-parent]')).toHaveText('Jupiter');
+
+  await page.goto(`${base}?body=proteus`);
+  await expect(page.locator('[data-active-scene]')).toContainText('25 active bodies · Neptune system', { timeout: 30000 });
+  await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Proteus;');
+  await expect(page.locator('[data-inspector-parent]')).toHaveText('Neptune');
+});
+
 test('every catalog row links into the simulator, small moons through their scene', async ({ page }) => {
   await page.goto(`${base}catalog/`);
   await page.getByRole('combobox', { name: 'Family' }).selectOption('Saturn moons');
@@ -66,6 +78,12 @@ test('every catalog row links into the simulator, small moons through their scen
 test('keyboard browsing of the scene list loads only the scene it stops on', async ({ page }) => {
   await page.goto(base);
   await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
+  await page.evaluate(() => {
+    const target = document.querySelector('[data-active-scene]')!;
+    const seen: string[] = [];
+    (window as unknown as { __seenScenes: string[] }).__seenScenes = seen;
+    new MutationObserver(() => seen.push(target.textContent ?? '')).observe(target, { childList: true, characterData: true, subtree: true });
+  });
   const scene = page.getByRole('combobox', { name: 'Scene', exact: true });
   await scene.focus();
   await page.keyboard.press('ArrowDown');
@@ -73,4 +91,6 @@ test('keyboard browsing of the scene list loads only the scene it stops on', asy
   await expect(scene).toHaveValue(/\d+/);
   await expect(page.locator('[data-scene-status]')).toContainText('Saturn (291 moons) loaded', { timeout: 15000 });
   await expect(page.locator('[data-active-scene]')).toContainText('Saturn system');
+  const seen = await page.evaluate(() => (window as unknown as { __seenScenes: string[] }).__seenScenes);
+  expect(seen.some(text => /Jupiter system/i.test(text)), `Jupiter should not have loaded mid-debounce: ${seen.join(' | ')}`).toBe(false);
 });

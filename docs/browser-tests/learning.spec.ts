@@ -1,5 +1,5 @@
 import type { Download } from '@playwright/test';
-import { test, expect } from './fixtures';
+import { test, expect, assertReadableFontSizes } from './fixtures';
 import { resolve } from 'node:path';
 
 const base = '/solar-system-simulator/';
@@ -84,6 +84,10 @@ test('comparison, save/share/import and display units retain reproducible C meas
   await page.getByRole('combobox', { name: 'Preset', exact: true }).selectOption('circular');
   await expect(page.locator('[data-pending-config]')).toBeVisible();
   await expect(page.locator('[data-displayed-definition]')).toContainText('collision');
+  // Re-importing the exact same .solar filename works because the file input value resets.
+  await page.getByLabel('Import configuration').setInputFiles(resolve('../examples/collision.solar'));
+  await expect(page.getByRole('status')).toContainText('Configuration imported');
+  await expect(page.getByRole('combobox', { name: 'Preset', exact: true })).toHaveValue('collision');
   expect(errors).toEqual([]);
 });
 
@@ -145,7 +149,10 @@ test('3D controls export the same SI snapshot across render scales', async ({ pa
   await page.getByRole('button', { name: 'Resume', exact: true }).click();
   const bodies = page.getByRole('combobox', { name: 'Body', exact: true, includeHidden: true }).locator('option');
   await expect(bodies).toHaveCount(1);
+  // Opening Data flushes the cached force table immediately.
+  await openSheet('Data');
   await expect(page.locator('[data-runtime-forces]')).toContainText('No other known-mass gravitational sources.');
+  await page.getByRole('button', { name: 'Close data' }).click();
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await page.getByRole('button', { name: 'Restart', exact: true }).click();
   await expect(bodies).toHaveCount(2);
@@ -178,7 +185,9 @@ test('real missing/invalid local assets fail visibly and disable runtime control
   ]) {
     await page.goto(path);
     await expect(page.locator(status)).toContainText(/Runtime error|Comparison runtime unavailable/);
-    for (const fieldset of await page.locator(panel).all()) {
+    const fieldsets = await page.locator(panel).all();
+    expect(fieldsets.length, `expected fieldsets matching ${panel} on ${path}`).toBeGreaterThan(0);
+    for (const fieldset of fieldsets) {
       await expect(fieldset).toHaveAttribute('disabled', '');
       await expect(fieldset.locator('button').first()).toBeDisabled();
     }
@@ -203,7 +212,7 @@ test('Learn lesson Compare bridges open /learn/compare/?lab= with the matching p
   await page.goto(`${base}learn/`);
   const compareLinks = page.locator('.lessons a.lesson-compare');
   await expect(compareLinks).toHaveCount(16);
-  await page.locator('.lessons li', { hasText: 'How did DART move an asteroid?' }).getByRole('link', { name: 'Compare', exact: true }).click();
+  await page.locator('.lessons li', { hasText: 'How did DART move an asteroid?' }).getByRole('link', { name: 'Compare: How did DART move an asteroid?', exact: true }).click();
   await expect(page).toHaveURL(/\/learn\/compare\/\?lab=/);
   await expect(page.locator('[data-lab-status]')).toContainText('Shared configuration loaded');
   await expect(page.getByRole('combobox', { name: 'Preset', exact: true })).toHaveValue('dart');
@@ -251,10 +260,7 @@ test('comparison lab offers 13 guided challenges and keeps controls plus top plo
 
   await page.setViewportSize({ width: 320, height: 800 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
-  const smallest = await page.evaluate(() => Math.min(...[...document.querySelectorAll('body *')]
-    .filter(element => element.checkVisibility() && [...element.childNodes].some(node => node.nodeType === 3 && node.textContent!.trim()))
-    .map(element => parseFloat(getComputedStyle(element).fontSize))));
-  expect(smallest).toBeGreaterThanOrEqual(12);
+  await assertReadableFontSizes(page, 'compare 320px');
 });
 
 test('two-body lessons open framed on their pair, not 0.2 AU away (SPEC B60)', async ({ page }) => {
@@ -300,4 +306,56 @@ test('Yoshida-4 runs in comparison lab, Lagrange defaults to co-rotating trails,
   await expect(page.locator('[data-experiment-status]')).toContainText('Catalog experiment started with 10 active bodies');
   await expect(page.locator('[data-active-scene]')).toContainText('10 active bodies · Catalog epoch JD 2461200.5 TDB');
   await expect(page.getByRole('combobox', { name: 'Body', exact: true, includeHidden: true }).locator('option', { hasText: '1P/Halley' })).toHaveCount(1);
+
+  // Launch all 6 comets stages all six visitors.
+  await page.goto(`${base}learn/`);
+  await page.getByRole('button', { name: 'Launch all 6', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`${base}\\?experiment=1$`));
+  await expect(page.locator('[data-experiment-status]')).toContainText('Prepared: 6 catalog bodies');
+});
+
+test('remaining 3D lessons, compare challenges, and Pause/Resume/Next-checkpoint controls work', async ({ page }) => {
+  test.setTimeout(120000);
+  // Smoke remaining 3D lessons via the lesson strip selector.
+  await page.goto(`${base}?lesson=eccentric`);
+  await expect(page.locator('[data-active-scene]')).toContainText('Eccentric orbit', { timeout: 30000 });
+  const lessonSelect = page.getByRole('combobox', { name: 'Lesson', exact: true });
+  for (const label of ['Escape threshold', 'Inclined orbit', '3:2 resonance experiment', 'Close Earth encounter', 'J2 nodal precession', 'Hohmann transfer', 'Mercury GR precession']) {
+    await lessonSelect.selectOption({ label });
+    await page.getByRole('button', { name: 'Load', exact: true }).click();
+    await expect(page.locator('[data-active-scene]')).toContainText(label);
+  }
+
+  // Remaining guided challenges + Pause/Resume/Next checkpoint controls in /learn/compare/.
+  await page.goto(`${base}learn/compare/`);
+  await expect(page.locator('[data-lab-status]')).toContainText('Comparison lab ready');
+  for (const [id, expected] of [
+    ['escape', /Specific energy A:/],
+    ['momentum', /Linear momentum magnitude A:/],
+    ['scale', /export CSV/i],
+    ['transfer', /Probe heliocentric radius:/],
+    ['gr', /Departure from Newtonian Kepler reference:/],
+    ['lagrange', /Trojan distance from Sun:/]
+  ] as const) {
+    await page.getByLabel('Guided challenges').selectOption(id);
+    await page.getByRole('button', { name: 'Load challenge' }).click();
+    await page.getByRole('button', { name: 'Start comparison', exact: true }).click();
+    await expect(page.getByRole('status')).toHaveText('Comparison complete.', { timeout: 45000 });
+    await expect(page.locator('[data-challenge-feedback]')).toContainText(expected);
+  }
+
+  // Reset, step one checkpoint with Next checkpoint, then Resume to completion.
+  await page.getByLabel('Guided challenges').selectOption('timestep');
+  await page.getByRole('button', { name: 'Load challenge' }).click();
+  await page.getByRole('button', { name: 'Start comparison', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Comparison complete.');
+  await page.getByRole('button', { name: 'Reset comparison', exact: true }).click();
+  await expect(page.locator('[data-matched-time]')).toHaveText('0 s');
+  await page.getByRole('button', { name: 'Next checkpoint', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Paused at the next matched checkpoint.');
+  await expect(page.locator('[data-matched-time]')).toHaveText('3600 s');
+  await page.getByRole('button', { name: 'Pause comparison', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('Comparison paused');
+  await page.getByRole('button', { name: 'Resume comparison', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Comparison complete.');
 });

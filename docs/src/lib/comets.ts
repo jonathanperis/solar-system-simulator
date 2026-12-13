@@ -1,6 +1,6 @@
 import cometsSnapshot from '../../../data/comets_snapshot.json' with { type: 'json' };
 import { errorMessage } from './browser.ts';
-import { experimentTextLimitBytes } from './simulator.ts';
+import { experimentStorageKey, experimentTextLimitBytes, maxExperimentBodies } from './constants.ts';
 
 export interface CometSnapshotBody {
   spkid: number;
@@ -35,7 +35,6 @@ export interface CometLaunchEnvironment {
   navigate?: (url: string) => void;
 }
 
-const maxExperimentBodies = 16;
 const maxNameBytes = 96;
 const encoder = new TextEncoder();
 
@@ -136,7 +135,7 @@ export function launchCometExperiment(
   const prepared = prepareCometExperiment(bodies, snapshot);
   const storage = env.storage ?? globalThis.sessionStorage;
   const navigate = env.navigate ?? ((url: string) => { globalThis.location.href = url; });
-  storage.setItem('solar-catalog-experiment', JSON.stringify(prepared));
+  storage.setItem(experimentStorageKey, JSON.stringify(prepared));
   navigate(`${base}?experiment=1`);
   return prepared;
 }

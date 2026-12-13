@@ -1,5 +1,6 @@
-import { createProgressAnnouncer, experimentText, fetchPacked, integrityUnavailableMessage, physicalValues, type CatalogHit, type CatalogRecord, type Manifest } from './catalog.ts';
+import { createProgressAnnouncer, dwarfPlanetSpkIds, experimentText, fetchPacked, integrityUnavailableMessage, physicalValues, type CatalogHit, type CatalogRecord, type Manifest } from './catalog.ts';
 import { downloadText, errorMessage } from './browser.ts';
+import { auMeters, experimentStorageKey, maxExperimentBodies } from './constants.ts';
 type Density = Record<string,number[][]>;
 type Kernel = {catalog_coordinate:(...v:number[])=>number; catalog_period_days:(q:number,e:number)=>number; _initialize?:()=>void};
 type SearchReply = {type:'search'; request:number; done:boolean; hits?:CatalogHit[]; total?:number; waiting?:boolean; error?:string;
@@ -69,11 +70,13 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
   const scanText = get('[data-scan-progress-text]'), scanAnnounce = get('[data-scan-announce]');
   let announceProgress = createProgressAnnouncer();
   let activeBuildId = 0;
+  let minAcceptedBuildId = 0;
   let inspectedId: number | undefined, shownResults = '';
+  let lastDrawnGroup: string | undefined, lastDrawnSelection = '';
   const form = get<HTMLFormElement>('[data-catalog-search]');
   const group = form.elements.namedItem('group') as HTMLSelectElement;
   const queryInput = form.querySelector<HTMLInputElement>('input[type="search"]')!;
-  const canvas = get<HTMLCanvasElement>('[data-density]'), context = canvas.getContext('2d')!;
+  const canvas = get<HTMLCanvasElement>('[data-density]'), context = canvas.getContext('2d');
   const base = root.dataset.base!, catalogBase = `${base}catalog/`;
   const basket = new Map<number,CatalogRecord>();
   let selected: CatalogRecord | undefined, manifest: Manifest, density: Density, kernel: Kernel, worker: Worker;
@@ -122,7 +125,7 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
       dialog.close();
     }
     dialogModal = targetModal;
-    if (desktop) mapDisclosure.open = true;
+    if (shouldAutoOpenMapOnInspect(desktop ? desktopDetailsBreakpoint : 0)) mapDisclosure.open = true;
     if (!dialog.open) {
       if (targetModal) dialog.showModal();
       else dialog.show();
@@ -154,10 +157,14 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
     }
   };
   const draw = () => {
-    if (!density) return;
+    if (!density || !context) return;
+    lastDrawnGroup = group.value;
+    lastDrawnSelection = `${selected?.[0] ?? ''}:${path.length}:${point ? `${point[0]},${point[1]}` : ''}`;
     const cells = Object.entries(density).filter(([cls]) => !group.value || cls === group.value).flatMap(([,v])=>v);
     let bound = 100;
-    for (const p of [...cells,...path,...(point ? [point] : [])]) bound = Math.max(bound,Math.hypot(p[0],p[1]));
+    for (const p of cells) bound = Math.max(bound, Math.hypot(p[0], p[1]));
+    for (const p of path) bound = Math.max(bound, Math.hypot(p[0], p[1]));
+    if (point) bound = Math.max(bound, Math.hypot(point[0], point[1]));
     const scale = 250/bound;
     context.fillStyle = '#142033'; context.fillRect(0,0,800,600);
     context.strokeStyle = '#516073'; context.lineWidth=1;
@@ -204,7 +211,7 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
     );
   };
   const updateBasket = () => {
-    get('[data-basket-count]').textContent=`${basket.size} / 16`;
+    get('[data-basket-count]').textContent=`${basket.size} / ${maxExperimentBodies}`;
     get('[data-basket]').replaceChildren(...Array.from(basket.values(),r => {
       const li=document.createElement('li'), remove=document.createElement('button');
       remove.type = 'button';
@@ -212,7 +219,7 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
       remove.onclick=()=>{basket.delete(r[0]);updateBasket();basketStatus.textContent=`${r[1]} removed. ${basket.size} bodies selected.`;get<HTMLElement>('[data-basket-summary]').focus();}; li.append(remove); return li;
     }));
     prepare.disabled=download.disabled=basket.size===0;
-    add.disabled=!selected || basket.has(selected[0]) || basket.size>=16;
+    add.disabled=!selected || basket.has(selected[0]) || basket.size>=maxExperimentBodies;
   };
   // Record lookups run in the worker (with its small data-shard cache); only
   // the newest request for the open details panel is honored.
@@ -239,7 +246,7 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
       const p=physicalValues(r);
       get('[data-object-title]').textContent=r[1];
       const quality=(q:number)=>q===0?'measured':q===1?'estimated':q===2?'unknown':'published; quality unclassified';
-      const dwarf=[20000001,20134340,20136199,20136472,20136108].includes(id);
+      const dwarf=dwarfPlanetSpkIds.has(id);
       const values: [string,string][]=[['Identity',`${r[0]} / ${r[2]}`],['Classification',`${dwarf?'Dwarf planet · ':''}${manifest.classNames[r[3]]??r[3]}`],
         ['Source epoch',`JD ${r[4]} TDB`],['Perihelion',`${r[5]} AU`],['Eccentricity',String(r[6])],['Inclination',`${r[7]}°`],
         ['Orbit condition code',r[13]??'Unavailable'],['Mass',p.massQuality===2?'Unknown (test particle)':`${p.massKg.toExponential(6)} kg (${quality(p.massQuality)})`],
@@ -252,7 +259,7 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
       experimentText([r],manifest.epoch); // Same availability boundary as the experiment controls.
       const period=kernel.catalog_period_days(r[5]!,r[6]!);
       // Ecliptic X/Y in AU: simulation x is ecliptic X and simulation z is ecliptic -Y.
-      const position=(date:number)=>[0,2].map(component=>(component===2?-1:1)*kernel.catalog_coordinate(r[5]!,r[6]!,r[7]!,r[8]!,r[9]!,r[10]!,date,component)/149597870700);
+      const position=(date:number)=>[0,2].map(component=>(component===2?-1:1)*kernel.catalog_coordinate(r[5]!,r[6]!,r[7]!,r[8]!,r[9]!,r[10]!,date,component)/auMeters);
       for (let i=0;i<=256;++i) {
         const date=r[10]!+(period ? period*i/256 : (i/256-.5)*73050);
         const [x,z]=position(date); if (!Number.isFinite(x+z)) throw new Error('Orbit preview unavailable.');
@@ -277,22 +284,31 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
       --ignoreNextClose;
       return;
     }
+    // Cancel any in-flight record inspection so its reply cannot mutate a closed panel.
+    ++selectionRequest;
+    const focusId = inspectedId;
+    inspectedId = undefined;
+    selected = undefined;
+    path = [];
+    point = undefined;
     dialogModal = false;
+    syncResultAttributes();
     syncWorkspaceState();
+    draw();
     // Search streams can replace a result while its source record is loading.
     // Resolve the current control instead of restoring a detached old node.
-    const result = root.querySelector<HTMLButtonElement>(`[data-catalog-id="${inspectedId}"]`);
+    const result = focusId !== undefined ? root.querySelector<HTMLButtonElement>(`[data-catalog-id="${focusId}"]`) : null;
     (result ?? queryInput)?.focus();
   });
   mapDisclosure.addEventListener('toggle', syncWorkspaceState);
   desktopQuery?.addEventListener('change', syncViewportPresentation);
   window.addEventListener('resize', syncViewportPresentation);
   syncWorkspaceState();
-  add.onclick=()=>{if(selected&&basket.size<16){basket.set(selected[0],selected);updateBasket();selectionStatus.textContent=`${selected[1]} added. ${basket.size} / 16 bodies selected. Choose another result, or open the experiment basket.`;}};
+  add.onclick=()=>{if(selected&&basket.size<maxExperimentBodies){basket.set(selected[0],selected);updateBasket();selectionStatus.textContent=`${selected[1]} added. ${basket.size} / ${maxExperimentBodies} bodies selected. Choose another result, or open the experiment basket.`;}};
   prepare.onclick=()=>{
     try {
       const text=experimentText([...basket.values()],manifest.epoch);
-      sessionStorage.setItem('solar-catalog-experiment',JSON.stringify({text,snapshot:manifest.sourceSha256,count:basket.size}));
+      sessionStorage.setItem(experimentStorageKey,JSON.stringify({text,snapshot:manifest.sourceSha256,count:basket.size}));
       location.href=`${base}?experiment=1`;
     } catch(error) {basketStatus.textContent=errorMessage(error);}
   };
@@ -323,7 +339,8 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
       get('[data-page]').textContent=`Page ${page+1}`;
       worker.postMessage({type:'search',base:catalogBase,manifest,query:String(data.get('query')??''),group:group.value,
         qmax:data.get('qmax')?Number(data.get('qmax')):Infinity,size:String(data.get('size')??''),page,request,allowFullScan:fullScanAccepted});
-      draw();
+      const selectionKey = `${selected?.[0] ?? ''}:${path.length}:${point ? `${point[0]},${point[1]}` : ''}`;
+      if (group.value !== lastDrawnGroup || selectionKey !== lastDrawnSelection) draw();
     };
     const showResults=(message:SearchReply)=>{
       const hits=message.hits!;
@@ -348,7 +365,7 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
     const showBuild=(message:BuildReply)=>{
       // A cancelled download can still finish hashing a file and report after
       // its replacement started; only the newest download drives the UI.
-      if(message.buildId<activeBuildId)return;
+      if(message.buildId<activeBuildId || message.buildId<minAcceptedBuildId)return;
       activeBuildId=message.buildId;
       if(message.state==='progress'){
         if(scanProgress.hidden){scanProgress.hidden=false;announceProgress=createProgressAnnouncer();}
@@ -387,12 +404,12 @@ export async function mountCatalog(root: HTMLElement): Promise<void> {
       // No reply will arrive for outstanding lookups; settle them so the dialog shows the failure.
       pendingRecords.forEach(pending=>pending.reject(new Error('Catalog worker failed. Reload to retry.')));pendingRecords.clear();
     };
-    confirmScan.onclick=()=>{fullScanAccepted=true;search();queryInput.focus();};
+    confirmScan.onclick=()=>{fullScanAccepted=true;minAcceptedBuildId=Math.max(minAcceptedBuildId,activeBuildId)+1;search();queryInput.focus();};
     dismissScan.onclick=()=>{consent.hidden=true;status.textContent='Search not run. Look up a catalog number or SPK ID, or browse an orbital class without other filters.';queryInput.focus();};
     // The worker confirms with a build 'cancelled' status, which hides the block.
     stopScan.onclick=()=>{fullScanAccepted=false;worker.postMessage({type:'cancel'});queryInput.focus();};
-    form.onsubmit=event=>{event.preventDefault();page=0;search();};
-    group.onchange=()=>{page=0;search();};
+    form.onsubmit=event=>{event.preventDefault();if(!form.reportValidity())return;page=0;search();};
+    group.onchange=()=>{if(!form.reportValidity())return;page=0;search();};
     previous.onclick=()=>{if(page){--page;search();}};next.onclick=()=>{++page;search();};
     search();
   } catch(error) {status.textContent=errorMessage(error);get('[data-map-status]').textContent='Map initialization failed; source documentation remains available.';}

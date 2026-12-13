@@ -5,7 +5,13 @@
   var script = document.currentScript;
   var target = script && script.getAttribute('data-target');
   if (!target) return;
-  var url = new URL(target, location.href);
+  var url;
+  try {
+    url = new URL(target, location.href);
+  } catch (_) {
+    return;
+  }
+  if (url.origin !== location.origin) return;
   if (location.search && !url.search) url.search = location.search;
   if (location.hash && !url.hash) url.hash = location.hash;
   location.replace(url.href);

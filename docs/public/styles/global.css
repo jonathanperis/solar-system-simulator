@@ -3,7 +3,8 @@
  * the notebook (html.notebook, every other page). No inline styles: the page
  * CSP allows stylesheets from 'self' only. */
 
-@font-face { font-family: "Cormorant Garamond"; src: url("../fonts/cormorant-garamond-latin.woff2") format("woff2"); font-weight: 500 700; font-display: swap; }
+@font-face { font-family: "Cormorant Garamond"; src: url("../fonts/cormorant-garamond-latin.woff2") format("woff2"); font-weight: 500 700; font-style: normal; font-display: swap; }
+@font-face { font-family: "Cormorant Garamond"; src: url("../fonts/cormorant-garamond-italic-latin.woff2") format("woff2"); font-weight: 500 700; font-style: italic; font-display: swap; }
 @font-face { font-family: "JetBrains Mono"; src: url("../fonts/jetbrains-mono-latin.woff2") format("woff2"); font-weight: 400 700; font-display: swap; }
 
 :root {
@@ -17,6 +18,8 @@
   --space: oklch(14% 0.01 260);
   --panel: oklch(19% 0.012 260);
   --line: oklch(32% 0.012 260);
+  /* Interactive button/input borders and switch tracks (WCAG 2.1 SC 1.4.11 >= 3:1 against --panel and --space). */
+  --control-line: oklch(52% 0.014 260);
   --text: oklch(92% 0.01 90);
   --text-2: oklch(72% 0.012 260);
   --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -41,7 +44,7 @@ html.notebook a:hover { color: var(--ink); }
 code, kbd, pre, samp { font-family: var(--mono); font-size: max(0.875em, 12px); }
 kbd { padding: 0 0.3em; border: 1px solid currentColor; border-radius: 3px; font-size: max(0.8em, 12px); }
 button, input, select { font: inherit; color: inherit; }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
 
 /* Header: one line, same on both surfaces. */
 .site-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.6rem 1.25rem; border-bottom: 1px solid var(--rule); }
@@ -131,8 +134,7 @@ label { display: inline-flex; flex-direction: column; gap: 0.2rem; font-size: 0.
 /* A129: a still of the lesson running, the instrument's dark against paper. */
 .lesson-preview { grid-column: 1; grid-row: 1 / span 2; display: block; line-height: 0; }
 .lesson-preview img { width: 100%; height: auto; aspect-ratio: 8 / 5; object-fit: cover; background: var(--space); border: 1px solid var(--ink); }
-.lessons strong { font-family: var(--serif); font-size: 1.2rem; font-weight: 600; }
-.lessons strong { grid-column: 2; }
+.lessons strong { grid-column: 2; font-family: var(--serif); font-size: 1.2rem; font-weight: 600; }
 .lessons p { grid-column: 2; margin: 0; font-size: 0.9375rem; color: var(--ink-2); }
 .lessons .button { grid-column: 3; grid-row: 1 / span 2; }
 
@@ -154,12 +156,12 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
 .clock-note { color: var(--amber); font-variant-numeric: tabular-nums; }
 /* Today (A133) is the HUD's one control: it takes the pointer the rest of the
    HUD passes through to the canvas. */
-.clock-today { pointer-events: auto; align-self: center; min-height: 1.75rem; padding: 0.1rem 0.6rem; border: 1px solid var(--line); background: var(--panel); color: var(--text); font: 0.75rem var(--mono); cursor: pointer; text-shadow: none; }
+.clock-today { pointer-events: auto; align-self: center; min-height: 1.75rem; padding: 0.1rem 0.6rem; border: 1px solid var(--control-line); background: var(--panel); color: var(--text); font: 0.75rem var(--mono); cursor: pointer; text-shadow: none; }
 .clock-today:hover { border-color: var(--amber); }
 .clock-today[data-running="true"] { border-color: var(--amber); color: var(--amber); }
 .hud-line [data-runtime-status] { color: var(--text); }
 .instrument-panel, .dock, .lesson-strip { background: var(--panel); border: 1px solid var(--line); color: var(--text); font: 0.8125rem/1.4 var(--mono); }
-.instrument button, .instrument select, .instrument input, .sheet button, .sheet select, .sheet input { min-height: 2rem; padding: 0.2rem 0.6rem; border: 1px solid var(--line); background: var(--space); color: var(--text); font: 0.8125rem var(--mono); cursor: pointer; }
+.instrument button, .instrument select, .instrument input, .sheet button, .sheet select, .sheet input { min-height: 2rem; padding: 0.2rem 0.6rem; border: 1px solid var(--control-line); background: var(--space); color: var(--text); font: 0.8125rem var(--mono); cursor: pointer; }
 .instrument button:hover, .sheet button:hover { border-color: var(--amber); }
 .instrument button[aria-pressed="true"], .instrument button.active { border-color: var(--amber); color: var(--amber); }
 .instrument button:disabled, .sheet button:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -212,7 +214,7 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
 .find-results { display: grid; gap: 0.15rem; }
 .sheet .find-results button { display: flex; justify-content: space-between; gap: 1rem; width: 100%; text-align: left; border-color: transparent; background: transparent; }
 .sheet .find-results button:hover, .sheet .find-results button:focus-visible { border-color: var(--amber); }
-.sheet .find-results button:first-child { border-color: var(--line); }
+.sheet .find-results button:first-child { border-color: var(--control-line); }
 .find-group { color: var(--text-2); font-size: 0.75rem; }
 
 /* View panel (A128): non-modal, docked above the dock's right end. */
@@ -239,25 +241,32 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
 /* A switch: its name on the left, a solid track (::after) and a round knob
  * (::before) on the right; amber when on. No gradients (DESIGN.md). */
 .sheet button[role="switch"] { position: relative; display: flex; align-items: center; width: 100%; border-color: transparent; background: transparent; padding: 0.2rem 2.7rem 0.2rem 0.25rem; text-align: left; }
-.sheet button[role="switch"]::after { content: ""; position: absolute; right: 0.25rem; top: 50%; width: 1.9rem; height: 1.05rem; margin-top: -0.525rem; box-sizing: border-box; border-radius: 1rem; border: 1px solid var(--line); background: var(--space); }
+.sheet button[role="switch"]::after { content: ""; position: absolute; right: 0.25rem; top: 50%; width: 1.9rem; height: 1.05rem; margin-top: -0.525rem; box-sizing: border-box; border-radius: 1rem; border: 1px solid var(--control-line); background: var(--space); }
 .sheet button[role="switch"]::before { content: ""; position: absolute; z-index: 1; right: 1.2rem; top: 50%; width: 0.65rem; height: 0.65rem; margin-top: -0.325rem; border-radius: 50%; background: var(--text-2); transition: right 120ms; }
 .sheet button[role="switch"][aria-checked="true"]::after { border-color: var(--amber); background: var(--amber); }
 .sheet button[role="switch"][aria-checked="true"]::before { right: 0.45rem; background: var(--space); }
-.sheet button[role="switch"]:hover { border-color: var(--line); }
+.sheet button[role="switch"]:hover { border-color: var(--control-line); }
 .keys { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 0.75rem; margin: 0; }
 .keys dt { text-align: right; }
 .keys dd { text-align: left; }
 
+@media (pointer: coarse) {
+  .site-header nav a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+  .button, html.notebook button, html.notebook input, html.notebook select,
+  .instrument button, .instrument select, .instrument input, .sheet button, .sheet select, .sheet input,
+  .clock-today, .instrument .dock input[type="range"], .dock .speed-row { min-height: 2.75rem; }
+}
+
 @media (max-width: 760px) {
-  .site-header { padding: 0.5rem 0.75rem; }
+  .site-header { padding: 0.25rem 0.75rem; }
   .site-header nav { gap: 0.7rem; }
+  .site-header nav a { display: inline-flex; align-items: center; min-height: 2.75rem; }
   html.notebook main { padding: 1.25rem 1rem 2rem; }
   .lessons li { grid-template-columns: 6.5rem minmax(0, 1fr); align-items: start; }
   .lessons .lesson-preview { grid-column: 1; grid-row: 1 / span 3; }
   .lessons strong, .lessons p { grid-column: 2; grid-row: auto; }
   .lessons .button { grid-column: 2; grid-row: auto; justify-self: start; }
   .sheet { width: 100%; max-width: none; margin: auto 0 0; max-height: 75dvh; }
-  .sheet.popover, .sheet.popover.date-popover { inset: auto 0 0 0; width: 100%; }
   .button, html.notebook button, html.notebook input, html.notebook select { min-height: 2.75rem; }
 }
 

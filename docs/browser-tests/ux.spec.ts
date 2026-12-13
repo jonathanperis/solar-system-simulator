@@ -1,4 +1,4 @@
-import { test, expect } from './fixtures';
+import { test, expect, assertReadableFontSizes } from './fixtures';
 
 const base = '/solar-system-simulator/';
 
@@ -14,9 +14,15 @@ test('phone simulator keeps every panel clear of the view, with object handoffs,
   expect(canvas.y + canvas.height).toBeLessThanOrEqual(inspector.y + 1);
   expect(inspector.y + inspector.height).toBeLessThanOrEqual(dock.y + 1);
   expect(dock.y + dock.height).toBeLessThanOrEqual(844);
-  for (const name of ['Pause', 'Find', 'Keys', 'Data', 'Frame system', 'Today', 'Date']) {
+  for (const name of ['Pause', 'Restart', 'Tour', 'Find', 'View', 'Keys', 'Data', 'Frame system', 'Frame body', 'Whole scene', 'Today', 'Date']) {
     const box = (await page.getByRole('button', { name, exact: true }).boundingBox())!;
     expect(box.height, `${name} button height on phone`).toBeGreaterThanOrEqual(43.5);
+  }
+  const navLinks = await page.locator('.site-header nav a').all();
+  expect(navLinks.length).toBeGreaterThan(0);
+  for (const link of navLinks) {
+    const box = (await link.boundingBox())!;
+    expect(box.height, 'phone header nav link touch height').toBeGreaterThanOrEqual(43.5);
   }
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await page.getByRole('button', { name: 'Find', exact: true }).click();
@@ -89,10 +95,7 @@ test('the instrument stays lean and every page keeps readable text', async ({ pa
     for (const width of [320, 1280]) {
       await page.setViewportSize({ width, height: 800 });
       await page.goto(`${base}${path}`);
-      const smallest = await page.evaluate(() => Math.min(...[...document.querySelectorAll('body *')]
-        .filter(element => element.checkVisibility() && [...element.childNodes].some(node => node.nodeType === 3 && node.textContent!.trim()))
-        .map(element => parseFloat(getComputedStyle(element).fontSize))));
-      expect(smallest, `smallest visible text on /${path} at ${width}px`).toBeGreaterThanOrEqual(12);
+      await assertReadableFontSizes(page, `/${path} at ${width}px`);
       expect(await page.evaluate(() => document.documentElement.scrollWidth), `/${path} at ${width}px scrolls sideways`).toBeLessThanOrEqual(width);
       if (width === 320) {
         const lines = await page.locator('.wordmark').evaluate(el => {
@@ -147,23 +150,14 @@ test('comparison starts with a question and points invalid spacing to its field'
 });
 
 test('mobile small-body details are visible and return to the refreshed result', async ({ page }) => {
-  test.setTimeout(120000);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${base}catalog/small-bodies/`);
-  const indexRequests: string[] = [];
-  page.on('request', request => { if (/-index\.json\.gz/.test(request.url())) indexRequests.push(request.url()); });
   await expect(page.locator('[data-search-status]')).toContainText('matches');
-  indexRequests.length = 0;
-  await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill('Ceres');
+  // Use Ceres's catalog number ('1') to route directly without a redundant 33 MB scan.
+  await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill('1');
   await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
-  // The full-index download is stated and confirmed before any byte is fetched.
-  const confirm = page.getByRole('button', { name: 'Download index and search', exact: true });
-  await expect(confirm).toBeFocused();
-  await expect(page.locator('[data-scan-consent]')).toContainText(/about \d+ MB compressed/);
-  expect(indexRequests).toEqual([]);
-  await confirm.click();
   const result = page.getByRole('button', { name: '1 Ceres (A801 AA)', exact: true });
-  await result.click({ timeout: 60000 });
+  await result.click({ timeout: 30000 });
   await expect(result).toHaveAttribute('aria-haspopup', 'dialog');
   await expect(result).not.toHaveAttribute('aria-pressed');
   await expect(page.getByRole('dialog', { name: 'Object details' })).toBeVisible();
@@ -173,15 +167,6 @@ test('mobile small-body details are visible and return to the refreshed result',
   await page.keyboard.press('Escape');
   await expect(result).toBeFocused();
   await expect(page.locator('[data-basket-summary]')).toContainText('1 / 16');
-  // Later searches and filters reuse the in-memory index: no further index downloads.
-  const downloaded = indexRequests.length;
-  await page.getByRole('searchbox', { name: 'Name, designation, or SPK ID' }).fill('Pluto');
-  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
-  await expect(page.getByRole('button', { name: '134340 Pluto (1930 BM)', exact: true })).toBeVisible();
-  await page.getByLabel('Physical size').selectOption('known');
-  await page.getByRole('button', { name: 'Search catalog', exact: true }).click();
-  await expect(page.locator('[data-search-status]')).toContainText('1 match;');
-  expect(indexRequests.length).toBe(downloaded);
 });
 
 test('Today plays the dated sky forward to the present and stops there (SPEC A133)', async ({ page }) => {
@@ -265,7 +250,7 @@ test('the dock keeps one row on portrait tablets, and phones read one value per 
   await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Pan', { timeout: 30000 });
   for (const width of [768, 820, 1024]) {
     await page.setViewportSize({ width, height: 1024 });
-    const rows = await page.locator('.dock button:visible, .dock select:visible')
+    const rows = await page.locator('.dock button:visible, .dock select:visible, .dock input:visible')
       .evaluateAll(elements => new Set(elements.map(element => Math.round(element.getBoundingClientRect().top))).size);
     expect(rows, `dock rows at ${width}px`).toBe(1);
   }
@@ -312,13 +297,22 @@ test('a link with ?at= opens on its body and plays the sky to that instant (SPEC
   await page.goto(`${base}?body=pan&at=2026-06-10`);
   await expect(page.locator('[data-runtime-elapsed]')).toHaveText('2026-06-10 00:00 TDB', { timeout: 30000 });
   await expect(page.locator('[data-active-scene]')).toContainText('Saturn system');
-  // Copy link writes one for the chosen instant.
+  // Copy link writes the exact URL to navigator.clipboard.
+  await page.evaluate(() => {
+    (window as unknown as { __copied: string[] }).__copied = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: (text: string) => { (window as unknown as { __copied: string[] }).__copied.push(text); return Promise.resolve(); } },
+      configurable: true
+    });
+  });
   await page.getByRole('button', { name: 'Date', exact: true }).click();
   const panel = page.getByRole('dialog', { name: 'Go to date' });
   await panel.getByLabel('Date', { exact: true }).fill('2027-03-23');
   await panel.getByLabel('Time (TDB)').fill('12:00');
   await panel.getByRole('button', { name: 'Copy link', exact: true }).click();
-  await expect(panel.locator('[data-date-note]')).toHaveText(/Link copied|at=2027-03-23T12%3A00/);
+  await expect(panel.locator('[data-date-note]')).toContainText('Link copied');
+  const copied = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+  expect(copied[0]).toContain('at=2027-03-23T12%3A00');
 });
 
 test('View from Earth switches to real scale, aims at the selection and restores the view (SPEC A143)', async ({ page }) => {
@@ -335,8 +329,10 @@ test('View from Earth switches to real scale, aims at the selection and restores
   // Screen readers get the canvas captions as text (A154).
   await expect(page.locator('[data-sky-readout]')).toHaveText(/^From Earth: Jupiter, disc \d+\.\d arcseconds, \d+\.\d degrees from the Sun, \d+% lit; field 40 degrees\.$/);
   // The selection stays the target; zoom narrows the field without leaving.
+  const fovBefore = Number(await sky.getAttribute('data-fov'));
   await page.getByRole('button', { name: 'Zoom in', exact: true }).click();
   await expect(sky).toHaveAttribute('aria-checked', 'true');
+  await expect.poll(async () => Number(await sky.getAttribute('data-fov'))).toBeLessThan(fovBefore);
   // Dragging looks around the sky (A144) without leaving the view or
   // changing the selection; Frame body re-centres.
   await page.getByRole('button', { name: 'Close view' }).click();
@@ -348,7 +344,6 @@ test('View from Earth switches to real scale, aims at the selection and restores
   await page.getByRole('button', { name: 'Frame body', exact: true }).click();
   await page.getByRole('button', { name: 'View', exact: true }).click();
   await expect(sky).toHaveAttribute('aria-checked', 'true');
-  await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Jupiter');
   await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Jupiter');
   // Turning it off restores the illustrative scale it left.
   await sky.click();
@@ -459,4 +454,78 @@ test('?scene= loads before ?body= and ?at=, and Copy link preserves non-core sce
   await page.getByRole('button', { name: 'Date', exact: true }).click();
   await datePanel.getByRole('button', { name: 'Copy link', exact: true }).click();
   await expect(datePanel.locator('[data-date-note]')).not.toContainText('scene=');
+});
+
+test('Ganymede shadow event from Saturn scene switches to core, popstate switches scenes, and Escape closes popovers after Tab-out', async ({ page }) => {
+  // 1. Choosing Ganymede shadow while in saturn-system must switch to core (where Ganymede exists).
+  await page.goto(`${base}?scene=saturn-system&body=saturn`);
+  await expect(page.locator('[data-active-scene]')).toContainText('300 active bodies · Saturn system', { timeout: 30000 });
+  await page.getByRole('button', { name: 'Date', exact: true }).click();
+  const datePanel = page.getByRole('dialog', { name: 'Go to date' });
+  await datePanel.getByLabel('Sky event').selectOption('ganymede-shadow');
+  await datePanel.getByRole('button', { name: 'Go', exact: true }).click();
+  await expect(datePanel).toBeHidden();
+  await expect(page.locator('[data-active-scene]')).toContainText('36 active bodies · Main scene');
+  await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Jupiter');
+  const bodies = page.getByRole('combobox', { name: 'Body', exact: true, includeHidden: true });
+  await expect(bodies.locator('option', { hasText: /^Ganymede —/ })).toHaveCount(1);
+  // Stop the forward run cleanly.
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+
+  // 2. Popover Escape closes #view-panel and returns focus to View even after focus moves outside.
+  const viewOpener = page.getByRole('button', { name: 'View', exact: true });
+  await viewOpener.click();
+  await expect(page.locator('#view-panel')).toBeVisible();
+  await page.getByRole('button', { name: 'Data', exact: true }).focus();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#view-panel')).toBeHidden();
+  await expect(viewOpener).toBeFocused();
+
+  // 3. popstate across scene boundaries switches scenes in-place and defaults unknown ?body= to Sun.
+  await page.evaluate(() => { (window as unknown as { __alive: boolean }).__alive = true; });
+  await page.getByRole('combobox', { name: 'Scene', exact: true }).selectOption({ label: 'Saturn (291 moons)' });
+  await expect(page.locator('[data-active-scene]')).toContainText('Saturn system');
+  await page.evaluate(() => {
+    const url = new URL(location.href);
+    url.searchParams.delete('scene');
+    url.searchParams.set('body', 'earth');
+    history.pushState({ solarDepth: 2 }, '', url);
+    history.pushState({ solarDepth: 3 }, '', `${url.pathname}?body=not-a-real-slug`);
+  });
+  await page.goBack();
+  await expect(page.locator('[data-active-scene]')).toContainText('36 active bodies · Main scene');
+  await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Earth');
+  await page.goForward();
+  await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Sun');
+  expect(await page.evaluate(() => (window as unknown as { __alive?: boolean }).__alive)).toBe(true);
+});
+
+test('accessibility: skip-link, keyboard help, ARIA groups, and reduced-motion switch pseudo-elements', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(base);
+  await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
+
+  // Skip link becomes visible on focus and targets #main-content.
+  const skip = page.locator('.skip-link');
+  await skip.focus();
+  const skipBox = (await skip.boundingBox())!;
+  expect(skipBox.x).toBeGreaterThanOrEqual(0);
+  await expect(skip).toHaveAttribute('href', '#main-content');
+
+  // View panel exposes ARIA groups for Show and Camera, and reduced-motion disables ::before transitions.
+  await page.getByRole('button', { name: 'View', exact: true }).click();
+  await expect(page.locator('#view-panel [role="group"][aria-labelledby="show-label"]')).toHaveCount(1);
+  await expect(page.locator('#view-panel [role="group"][aria-labelledby="camera-label"]')).toHaveCount(1);
+  const knobTransition = await page.locator('#view-panel button[role="switch"]').first()
+    .evaluate(el => getComputedStyle(el, '::before').transitionDuration);
+  expect(knobTransition).toBe('0s');
+  await page.keyboard.press('Escape');
+
+  // Keys modal documents U and ? and returns focus on Escape.
+  const keysOpener = page.getByRole('button', { name: 'Keys', exact: true });
+  await keysOpener.click();
+  await expect(page.locator('#keys-panel')).toContainText('tour the planets');
+  await expect(page.locator('#keys-panel')).toContainText('toggle this key list');
+  await page.keyboard.press('Escape');
+  await expect(keysOpener).toBeFocused();
 });

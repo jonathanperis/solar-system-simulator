@@ -27,16 +27,19 @@ export type ImplementedBody = {
   scene: SceneName;
 };
 
-/** Beginner copy uses the same identity and parent relationship as the catalog. */
-export function bodyIntroduction(body: ImplementedBody): string {
-  if (body.kind === 'Star') return 'The Sun is the central star of this model. Watch the planets travel around it; the core demonstration holds the Sun fixed.';
-  if (body.kind === 'Moon') return `${body.name} orbits ${body.parent}. Explore its family to see a moon’s motion alongside its parent.`;
-  return `${body.name} orbits the ${body.parent}. Watch its path, change your view, and compare its motion with other worlds.`;
+/** One moon record read from any data/*_moons.json snapshot. */
+export interface CatalogMoon {
+  slug: string;
+  name: string;
+  group: string;
+  frame: string;
+  inclination_deg: number;
+  mass_quality: string;
+  radius_quality: string;
+  major?: boolean;
 }
-
-type CatalogMoon = (typeof jovianCatalog.moons)[number] & { major?: boolean };
 type MoonFamily = { parent: string; scene: SceneName; adjective: string; milestone: string;
-  source: string; moons: CatalogMoon[];
+  source: string; moons: readonly CatalogMoon[];
   /** Asteroid binaries come from Horizons osculating elements, not JPL mean elements. */
   osculating?: boolean };
 
@@ -47,17 +50,17 @@ const moonFamilies: MoonFamily[] = [
   { parent: 'Jupiter', scene: 'jupiter-system', adjective: 'Jovian', milestone: 'Complete Jovian moon catalog',
     source: 'data/jovian_moons.json', moons: jovianCatalog.moons },
   { parent: 'Saturn', scene: 'saturn-system', adjective: 'Saturnian', milestone: 'Saturn system scene',
-    source: 'data/saturnian_moons.json', moons: saturnianCatalog.moons as CatalogMoon[] },
+    source: 'data/saturnian_moons.json', moons: saturnianCatalog.moons },
   { parent: 'Uranus', scene: 'uranus-system', adjective: 'Uranian', milestone: 'Uranus system scene',
-    source: 'data/uranian_moons.json', moons: uranianCatalog.moons as CatalogMoon[] },
+    source: 'data/uranian_moons.json', moons: uranianCatalog.moons },
   { parent: 'Neptune', scene: 'neptune-system', adjective: 'Neptunian', milestone: 'Neptune system scene',
-    source: 'data/neptunian_moons.json', moons: neptunianCatalog.moons as CatalogMoon[] },
+    source: 'data/neptunian_moons.json', moons: neptunianCatalog.moons },
   { parent: 'Pluto', scene: 'pluto-system', adjective: 'Plutonian', milestone: 'Pluto system scene',
-    source: 'data/plutonian_moons.json', moons: plutonianCatalog.moons as CatalogMoon[] },
+    source: 'data/plutonian_moons.json', moons: plutonianCatalog.moons },
   { parent: 'Didymos', scene: 'didymos-system', adjective: 'Didymos', milestone: 'Didymos system scene',
-    source: 'data/didymos_moons.json', moons: didymosCatalog.moons as unknown as CatalogMoon[], osculating: true },
+    source: 'data/didymos_moons.json', moons: didymosCatalog.moons, osculating: true },
   { parent: 'Patroclus', scene: 'patroclus-system', adjective: 'Patroclus', milestone: 'Patroclus system scene',
-    source: 'data/patroclus_moons.json', moons: patroclusCatalog.moons as unknown as CatalogMoon[], osculating: true }
+    source: 'data/patroclus_moons.json', moons: patroclusCatalog.moons, osculating: true }
 ];
 
 /** A family's moons in C scene order: major moons first, each group in
@@ -65,7 +68,7 @@ const moonFamilies: MoonFamily[] = [
 const orderedMoons = (family: MoonFamily): CatalogMoon[] =>
   [...family.moons.filter(isMajor), ...family.moons.filter(moon => !isMajor(moon))];
 
-function moonBody(family: MoonFamily, moon: CatalogMoon, index: number): ImplementedBody {
+function moonBody(family: MoonFamily, moon: CatalogMoon): ImplementedBody {
   const major = isMajor(moon);
   return {
     slug: moon.slug,
@@ -82,7 +85,7 @@ function moonBody(family: MoonFamily, moon: CatalogMoon, index: number): Impleme
 }
 
 const familyMoons = Object.fromEntries(moonFamilies.map(family =>
-  [family.parent, orderedMoons(family).map((moon, index) => moonBody(family, moon, index))])) as Record<string, ImplementedBody[]>;
+  [family.parent, orderedMoons(family).map(moon => moonBody(family, moon))])) as Record<string, ImplementedBody[]>;
 const majorMoonsOf = (parent: string) => familyMoons[parent].filter(body => body.scene === 'core');
 
 type NamedBody = Omit<ImplementedBody, 'scene'>;
@@ -302,5 +305,3 @@ export const implementedBodies: ImplementedBody[] = [...mainSceneBodies,
 // Every system with a JPL ephemeris has a scene (SPEC T78, T86). Other asteroid
 // satellites have no JPL ephemeris this project can pin (SPEC R23).
 export const plannedBodies: string[] = [];
-
-export const bodyFocusOrder = mainSceneBodies.map((body) => body.name);

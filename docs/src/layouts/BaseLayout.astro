@@ -2,7 +2,7 @@
 import Analytics from '../components/Analytics.astro';
 import { authorName, buildRevision, primaryRoutes, repoUrl, siteName, withBase } from '../lib/site';
 import { normalizeBase } from '../lib/base';
-import { contentSecurityPolicy } from '../lib/csp';
+import { contentSecurityPolicy, isValidGaId } from '../lib/csp';
 
 interface Props {
   title?: string;
@@ -25,7 +25,7 @@ const description = Astro.props.description || (pageTitle ? `${pageTitle}. ${def
 const redirectTarget = Astro.props.redirectTo !== undefined ? withBase(base, Astro.props.redirectTo) : undefined;
 const notFound = Astro.props.notFound === true;
 const canonicalUrl = new URL(redirectTarget ?? (notFound ? base : Astro.url.pathname), 'https://jonathanperis.dev').href;
-const csp = contentSecurityPolicy(Boolean(import.meta.env.PUBLIC_GA_ID));
+const csp = contentSecurityPolicy(isValidGaId(import.meta.env.PUBLIC_GA_ID));
 // Link previews (WhatsApp, Slack, social sites) need an absolute image URL.
 // tools/site_images.mjs renders the card and the icons into docs/public/.
 const socialImage = new URL(`${base}social-preview.png`, 'https://jonathanperis.dev').href;

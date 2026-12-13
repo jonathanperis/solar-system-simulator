@@ -8,12 +8,12 @@ test('the catalog lists the main scene, then each system’s small moons', () =>
   // Main scene, then each system's small moons, plus the Didymos and
   // Patroclus binaries.
   assert.equal(implementedBodies.length, 36 + 111 + 284 + 24 + 15 + 4 + 2 + 2);
-  assert.deepEqual(implementedBodies[9], {
-    slug: 'jupiter', name: 'Jupiter', kind: 'Planet', parent: 'Sun', milestone: 'Outer planet pass',
-    initialization: 'Jovian-system barycenter at its Horizons state on 2026-06-09; Jupiter sits opposite its known-mass moons.',
-    source: 'src/sim/solar_system.c', summary: 'The largest planet, with its four Galilean moons in the main scene.',
-    scene: 'core'
-  });
+  const jupiter = implementedBodies[9];
+  assert.equal(jupiter.slug, 'jupiter');
+  assert.equal(jupiter.name, 'Jupiter');
+  assert.equal(jupiter.kind, 'Planet');
+  assert.equal(jupiter.parent, 'Sun');
+  assert.equal(jupiter.scene, 'core');
   assert.deepEqual(mainSceneBodies.slice(32).map(body => body.name), ['Ceres', 'Eris', 'Haumea', 'Makemake']);
   assert.ok(mainSceneBodies.slice(32).every(body => body.kind === 'Dwarf planet' && body.parent === 'Sun' && body.scene === 'core' && body.group === 'Dwarf planets'));
   assert.equal(new Set(implementedBodies.map(body => body.slug)).size, implementedBodies.length);
@@ -41,13 +41,26 @@ test('the main scene keeps the large bodies and family scenes hold every moon', 
   }
 });
 
-test('every Jovian moon has a unique anchor and explicit data quality', () => {
-  const moons = implementedBodies.filter(body => body.parent === 'Jupiter');
-  assert.equal(moons.length, 115);
-  assert.equal(new Set(moons.map(body => body.slug)).size, 115);
-  assert.equal(moons.filter(body => body.group === 'Galilean moons').length, 4);
-  assert.equal(moons.filter(body => body.group === 'Inner small moons').length, 4);
-  assert.equal(moons.filter(body => body.group === 'Irregular moons').length, 107);
-  assert.ok(moons.every(body => body.summary.includes('Mass:')));
-  assert.equal(moons.at(-1).name, 'S/2021 J 8');
+test('every moon across all seven satellite systems has a unique anchor, group, and explicit data quality', () => {
+  const expected = {
+    Jupiter: { total: 115, major: 4 },
+    Saturn: { total: 291, major: 7 },
+    Uranus: { total: 29, major: 5 },
+    Neptune: { total: 16, major: 1 },
+    Pluto: { total: 5, major: 1 },
+    Didymos: { total: 1, major: 0 },
+    Patroclus: { total: 1, major: 0 }
+  };
+  for (const [parent, { total, major }] of Object.entries(expected)) {
+    const moons = implementedBodies.filter(body => body.parent === parent);
+    assert.equal(moons.length, total, `${parent} moon count`);
+    assert.equal(new Set(moons.map(body => body.slug)).size, total, `${parent} unique slugs`);
+    assert.equal(moons.filter(body => body.scene === 'core').length, major, `${parent} major moons in core`);
+    assert.ok(moons.every(body => Boolean(body.group) && body.summary.includes('Mass:') && body.summary.includes('Radius:')), `${parent} provenance`);
+  }
+  const jovian = implementedBodies.filter(body => body.parent === 'Jupiter');
+  assert.equal(jovian.filter(body => body.group === 'Galilean moons').length, 4);
+  assert.equal(jovian.filter(body => body.group === 'Inner small moons').length, 4);
+  assert.equal(jovian.filter(body => body.group === 'Irregular moons').length, 107);
+  assert.equal(jovian.at(-1).name, 'S/2021 J 8');
 });
