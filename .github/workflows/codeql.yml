@@ -55,12 +55,7 @@ jobs:
       # still analyzing our first-party src/render/image_decode.c wrapper.
       - name: Pre-build vendored third-party object outside analysis
         if: matrix.language == 'c-cpp'
-        run: |
-          if [ -f src/render/third_party/stb_image_impl.c ]; then
-            make build/src/render/third_party/stb_image_impl.o
-          else
-            make build/src/render/image_decode.o
-          fi
+        run: make build/src/render/third_party/stb_image_impl.o
       - uses: github/codeql-action/init@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
         with:
           languages: ${{ matrix.language }}

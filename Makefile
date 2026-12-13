@@ -87,11 +87,10 @@ SIM_SRCS := \
 
 SESSION_SRCS := src/app/body_trails.c src/app/simulation_step.c src/app/simulation_session.c
 LAB_SRCS := src/app/csv_export.c src/app/input_file.c src/app/lab_config.c src/app/comparison.c $(SESSION_SRCS) $(SIM_SRCS)
-STB_IMPL_SRC := $(wildcard src/render/third_party/stb_image_impl.c)
-STB_IMPL_FLAGS := $(if $(STB_IMPL_SRC),-DSOLAR_EXTERNAL_STB_IMAGE_IMPL,)
-APP_STATE_SRC := $(wildcard src/app/app_state.c)
+STB_IMPL_SRC := src/render/third_party/stb_image_impl.c
+STB_IMPL_FLAGS := -DSOLAR_EXTERNAL_STB_IMAGE_IMPL
 RENDER_SRCS := src/render/renderer.c src/render/render_scale.c src/render/scene_style.c src/render/image_decode.c $(STB_IMPL_SRC) src/render/render_resources.c
-APP_SRCS := src/main.c src/app/orbit_camera.c $(APP_STATE_SRC) $(RENDER_SRCS) $(LAB_SRCS)
+APP_SRCS := src/main.c src/app/orbit_camera.c src/app/app_state.c $(RENDER_SRCS) $(LAB_SRCS)
 APP_OBJS := $(APP_SRCS:%.c=build/%.o)
 
 # Shared session/clock layouts must rebuild every native consumer after a header edit.
@@ -117,12 +116,8 @@ TEST_BINS += $(TEST_DIR)/test_csv_export
 TEST_BINS += $(TEST_DIR)/test_scene_style
 TEST_BINS += $(TEST_DIR)/test_image_decode
 TEST_BINS += $(TEST_DIR)/test_events
-ifneq ($(wildcard tests/test_app_state.c),)
 TEST_BINS += $(TEST_DIR)/test_app_state
-endif
-ifneq ($(wildcard tests/test_lab_web.c),)
 TEST_BINS += $(TEST_DIR)/test_lab_web
-endif
 HEADLESS_TEST_BINS = $(filter-out $(TEST_RENDERER),$(TEST_BINS))
 SOURCE_HEADERS := $(wildcard src/app/*.h src/sim/*.h src/render/*.h src/render/third_party/*.h src/sim/*.inc src/render/*.inc tests/*.h)
 
@@ -224,9 +219,7 @@ analysis-web-boundary: build/revision.h build/label_font.inc
 	@mkdir -p build/analysis
 	$(CC) $(ALL_CPPFLAGS) -Itools/analysis-stubs $(ALL_CFLAGS) -DPLATFORM_WEB -c src/lab_web.c -o build/analysis/lab_web.o
 	$(CC) $(ALL_CPPFLAGS) -Itools/analysis-stubs $(ALL_CFLAGS) $(RAYLIB_CFLAGS) -DPLATFORM_WEB -c src/render/render_resources.c -o build/analysis/render_resources_web.o
-	@if grep -q 'define EM_JS' tools/analysis-stubs/emscripten/emscripten.h; then \
-		$(CC) $(ALL_CPPFLAGS) -Itools/analysis-stubs $(ALL_CFLAGS) $(RAYLIB_CFLAGS) -DPLATFORM_WEB -c src/main.c -o build/analysis/main_web.o; \
-	fi
+	$(CC) $(ALL_CPPFLAGS) -Itools/analysis-stubs $(ALL_CFLAGS) $(RAYLIB_CFLAGS) -DPLATFORM_WEB -c src/main.c -o build/analysis/main_web.o
 
 # macOS only: render Earth offscreen with the real GLSL 330 shader through a
 # CGL OpenGL context (no window) and check the pixels. Other platforms skip.
@@ -359,7 +352,7 @@ $(TEST_DIR)/test_input_file: tests/test_input_file.c src/app/input_file.c
 	@mkdir -p $(@D)
 	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) $(LDFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
 
-$(TEST_DIR)/test_app_state: tests/test_app_state.c src/app/app_state.c src/app/orbit_camera.c $(LAB_SRCS)
+$(TEST_DIR)/test_app_state: tests/test_app_state.c src/app/app_state.c src/app/orbit_camera.c $(LAB_SRCS) build/revision.h
 	@mkdir -p $(@D)
 	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) $(LDFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
 

@@ -31,9 +31,16 @@ for (const example of examples) {
   assert.equal(lab._lab_status(2), 0);
   const exported = lab.ccall('lab_export_csv', 'string', [], []);
   const native = execFileSync(resolve('build/solar-lab'), ['--compare', filename], { encoding: 'utf8', maxBuffer: 256e6 });
-  const rows = text => text.trim().split('\n').filter(line => !line.startsWith('#')).slice(1);
-  const actualRows = rows(exported);
-  const expectedRows = rows(native);
+  const csvLines = text => text.trim().split('\n').filter(line => !line.startsWith('#'));
+  const actualLines = csvLines(exported);
+  const expectedLines = csvLines(native);
+  const header = expectedLines[0].split(',');
+  const refErrRadiusCol = new Map([
+    [header.indexOf('reference_error_m_a'), header.indexOf('radius_m_a')],
+    [header.indexOf('reference_error_m_b'), header.indexOf('radius_m_b')],
+  ]);
+  const actualRows = actualLines.slice(1);
+  const expectedRows = expectedLines.slice(1);
   const stride = Math.round(lab._lab_status(6));
   assert(actualRows.length > 0 && expectedRows.length > 0, `${example} must produce at least one checkpoint row`);
   // Native --compare streams every checkpoint; WASM retains bounded compacted history
@@ -60,8 +67,15 @@ for (const example of examples) {
     assert.equal(actual.length, expected.length, `${example} row ${rowIndex} column count mismatch`);
     actual.forEach((value, i) => {
       if (expected[i] === '') assert.equal(value, '', `${example} row ${rowIndex} unavailable field ${i}`);
-      else assert(Math.abs(Number(value) - Number(expected[i])) <= 1e-7 + Math.abs(Number(expected[i])) * 1e-10,
-        `${example} row ${rowIndex} (t=${actual[0]}) field ${i}: native ${expected[i]}, WASM ${value}`);
+      else {
+        // reference_error_m = |r_sim - r_ref| subtracts two ~radius_m vectors where r_ref
+        // uses host vs musl libm sin/cos (up to ~1-2 ULP of radius_m, e.g. ~1.5e-5 m at 0.5 AU).
+        const radiusCol = refErrRadiusCol.get(i);
+        const radiusTerm = radiusCol !== undefined && radiusCol >= 0 ? Math.abs(Number(expected[radiusCol])) * 1e-14 : 0;
+        const tol = 1e-7 + Math.abs(Number(expected[i])) * 1e-10 + radiusTerm;
+        assert(Math.abs(Number(value) - Number(expected[i])) <= tol,
+          `${example} row ${rowIndex} (t=${actual[0]}) field ${i}: native ${expected[i]}, WASM ${value}`);
+      }
     });
   }
 }

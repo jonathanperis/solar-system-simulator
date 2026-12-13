@@ -83,19 +83,27 @@ test('the meta CSP actively blocks inline scripts, eval, and third-party fetches
     inline.textContent = 'window.__inlineRan = true;';
     document.head.append(inline);
 
-    let evalBlocked = false;
-    try {
-      (0, eval)('window.__evalRan = true;');
-    } catch {
-      evalBlocked = true;
-    }
+    // Run eval / new Function inside a page timer callback so Chromium applies
+    // the document's real CSP rather than CDP Runtime.evaluate's unsafe-eval exemption.
+    const evalChecks = await new Promise<{ evalBlocked: boolean; fnBlocked: boolean }>(resolve => {
+      setTimeout(() => {
+        let evalBlocked = false;
+        try {
+          (0, eval)('window.__evalRan = true;');
+        } catch {
+          evalBlocked = true;
+        }
 
-    let fnBlocked = false;
-    try {
-      new Function('window.__evalRan = true;')();
-    } catch {
-      fnBlocked = true;
-    }
+        let fnBlocked = false;
+        try {
+          new Function('window.__evalRan = true;')();
+        } catch {
+          fnBlocked = true;
+        }
+        resolve({ evalBlocked, fnBlocked });
+      }, 0);
+    });
+    const { evalBlocked, fnBlocked } = evalChecks;
 
     let fetchBlocked = false;
     try {

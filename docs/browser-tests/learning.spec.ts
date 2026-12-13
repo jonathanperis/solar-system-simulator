@@ -177,21 +177,27 @@ test('3D controls export the same SI snapshot across render scales', async ({ pa
   await expect(page.locator('[data-lesson-strip]')).toBeHidden();
 });
 
-test('real missing/invalid local assets fail visibly and disable runtime controls', async ({ page }) => {
-  for (const [path, status, panel] of [
-    ['/__test__/missing-runtime/', '[data-runtime-status]', '[data-runtime-panel]'],
-    ['/__test__/bad-runtime/', '[data-runtime-status]', '[data-runtime-panel]'],
-    ['/__test__/bad-lab/', '[data-lab-status]', 'fieldset']
-  ]) {
-    await page.goto(path);
-    await expect(page.locator(status)).toContainText(/Runtime error|Comparison runtime unavailable/);
-    const fieldsets = await page.locator(panel).all();
-    expect(fieldsets.length, `expected fieldsets matching ${panel} on ${path}`).toBeGreaterThan(0);
-    for (const fieldset of fieldsets) {
-      await expect(fieldset).toHaveAttribute('disabled', '');
-      await expect(fieldset.locator('button').first()).toBeDisabled();
+test.describe('missing/invalid asset failure', () => {
+  // /__test__/bad-runtime/ serves non-WASM bytes so Emscripten intentionally
+  // aborts with a CompileError pageerror while the UI disables all controls.
+  test.use({ allowPageErrors: true });
+
+  test('real missing/invalid local assets fail visibly and disable runtime controls', async ({ page }) => {
+    for (const [path, status, panel] of [
+      ['/__test__/missing-runtime/', '[data-runtime-status]', '[data-runtime-panel]'],
+      ['/__test__/bad-runtime/', '[data-runtime-status]', '[data-runtime-panel]'],
+      ['/__test__/bad-lab/', '[data-lab-status]', 'fieldset']
+    ]) {
+      await page.goto(path);
+      await expect(page.locator(status)).toContainText(/Runtime error|Comparison runtime unavailable/);
+      const fieldsets = await page.locator(panel).all();
+      expect(fieldsets.length, `expected fieldsets matching ${panel} on ${path}`).toBeGreaterThan(0);
+      for (const fieldset of fieldsets) {
+        await expect(fieldset).toHaveAttribute('disabled', '');
+        await expect(fieldset.locator('button').first()).toBeDisabled();
+      }
     }
-  }
+  });
 });
 
 test('Learn links open telescope views of the simulated sky (SPEC A148)', async ({ page }) => {

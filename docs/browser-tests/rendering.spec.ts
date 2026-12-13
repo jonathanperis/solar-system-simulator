@@ -100,6 +100,8 @@ test('reduced motion starts still, and a drag turns the paused view', async ({ p
   await expect(page.locator('[data-runtime-status]')).toHaveText('Paused');
   const canvas = page.locator('canvas').first();
   await expect(canvas).toHaveAttribute('data-textures', /^(\d+)\/\1$/, { timeout: 45000 }); // no late texture changes the frame
+  await expect(canvas).toHaveAttribute('data-belt', /^(loaded|unavailable|invalid)$/, { timeout: 15000 });
+  await expect(canvas).toHaveAttribute('data-faint-stars', /^(loaded|unavailable|invalid)$/, { timeout: 15000 });
   await waitFrames(page, 4);
   const still = await canvas.screenshot();
   await waitFrames(page, 4);
