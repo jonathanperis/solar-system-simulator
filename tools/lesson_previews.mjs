@@ -36,43 +36,49 @@ const lessons = [
 
 mkdirSync(out, { recursive: true });
 const browser = await chromium.launch({ channel: 'chrome' });
-for (const [name, target, framing] of lessons) {
-  const page = await browser.newPage({ viewport: { width: 960, height: 700 }, bypassCSP: true });
-  await page.goto(`${base}?lesson=${name}`);
-  await page.locator('[data-runtime-status]').filter({ hasText: /^Running$/ }).waitFor({ timeout: 90000 });
-  await page.waitForFunction(() => /^(\d+)\/\1$/.test(document.querySelector('canvas')?.dataset.textures ?? ''), null, { timeout: 90000 });
-  const header = await page.locator('.site-header').evaluate(element => element.getBoundingClientRect().height);
-  await page.setViewportSize({ width: 960, height: 600 + Math.round(header) });
-  await page.addStyleTag({ content: '.hud,.dock,.inspector,.lesson-strip{display:none!important}' });
-  await page.evaluate(() => {
-    const rotate = document.querySelector('[data-runtime-rotate]');
-    if (rotate?.getAttribute('aria-checked') === 'true') rotate.click();
-    const speed = document.querySelector('[data-runtime-speed]');
-    speed.value = speed.max;
-    speed.dispatchEvent(new Event('input', { bubbles: true }));
-  });
-  await page.waitForFunction(t => Number(document.querySelector('[data-runtime-elapsed]')?.dataset.seconds) >= t,
-    target, { timeout: 120000, polling: 100 });
-  await page.evaluate(framing => {
-    document.querySelector('[data-command="pause"]').click();
-    // Thumbnails are small: names would be unreadable smudges.
-    const labels = document.querySelector('[data-command="labels"]');
-    if (labels?.getAttribute('aria-checked') === 'true') labels.click();
-    if (framing === 'scene') document.querySelector('[data-whole-system]').click();
-    if (framing === 'system') document.querySelector('[data-command="frame"]').click();
-  }, framing);
-  await page.waitForTimeout(2200); // the framing flight
-  const frame = await page.locator('canvas').screenshot({ type: 'jpeg', quality: 78 });
-  // Downscale in the browser so the file stays small and sharp.
-  const small = await page.evaluate(async bytes => {
-    const image = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' }));
-    const canvas = new OffscreenCanvas(480, 300);
-    canvas.getContext('2d').drawImage(image, 0, 0, 480, 300);
-    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
-    return [...new Uint8Array(await blob.arrayBuffer())];
-  }, [...frame]);
-  writeFileSync(`${out}${name}.jpg`, Buffer.from(small));
-  console.log(`${name}: ${small.length} bytes`);
-  await page.close();
+try {
+  for (const [name, target, framing] of lessons) {
+    const page = await browser.newPage({ viewport: { width: 960, height: 700 }, bypassCSP: true });
+    try {
+      await page.goto(`${base}?lesson=${name}`);
+      await page.locator('[data-runtime-status]').filter({ hasText: /^Running$/ }).waitFor({ timeout: 90000 });
+      await page.waitForFunction(() => /^(\d+)\/\1$/.test(document.querySelector('canvas')?.dataset.textures ?? ''), null, { timeout: 90000 });
+      const header = await page.locator('.site-header').evaluate(element => element.getBoundingClientRect().height);
+      await page.setViewportSize({ width: 960, height: 600 + Math.round(header) });
+      await page.addStyleTag({ content: '.hud,.dock,.inspector,.lesson-strip{display:none!important}' });
+      await page.evaluate(() => {
+        const rotate = document.querySelector('[data-runtime-rotate]');
+        if (rotate?.getAttribute('aria-checked') === 'true') rotate.click();
+        const speed = document.querySelector('[data-runtime-speed]');
+        speed.value = speed.max;
+        speed.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.waitForFunction(t => Number(document.querySelector('[data-runtime-elapsed]')?.dataset.seconds) >= t,
+        target, { timeout: 120000, polling: 100 });
+      await page.evaluate(framing => {
+        document.querySelector('[data-command="pause"]').click();
+        // Thumbnails are small: names would be unreadable smudges.
+        const labels = document.querySelector('[data-command="labels"]');
+        if (labels?.getAttribute('aria-checked') === 'true') labels.click();
+        if (framing === 'scene') document.querySelector('[data-whole-system]').click();
+        if (framing === 'system') document.querySelector('[data-command="frame"]').click();
+      }, framing);
+      await page.waitForTimeout(2200); // the framing flight
+      const frame = await page.locator('canvas').screenshot({ type: 'jpeg', quality: 78 });
+      // Downscale in the browser so the file stays small and sharp.
+      const small = await page.evaluate(async bytes => {
+        const image = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' }));
+        const canvas = new OffscreenCanvas(480, 300);
+        canvas.getContext('2d').drawImage(image, 0, 0, 480, 300);
+        const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
+        return [...new Uint8Array(await blob.arrayBuffer())];
+      }, [...frame]);
+      writeFileSync(`${out}${name}.jpg`, Buffer.from(small));
+      console.log(`${name}: ${small.length} bytes`);
+    } finally {
+      await page.close();
+    }
+  }
+} finally {
+  await browser.close();
 }
-await browser.close();

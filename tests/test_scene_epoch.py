@@ -2,11 +2,15 @@
 import copy
 import importlib.util
 import json
+import math
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('scene_epoch', ROOT / 'tools/scene_epoch.py')
+TOOL = ROOT / 'tools/scene_epoch.py'
+spec = importlib.util.spec_from_file_location('scene_epoch', TOOL)
 scene_epoch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scene_epoch)
 
@@ -92,6 +96,43 @@ class SceneEpochSnapshot(unittest.TestCase):
         vesta['position_km'] = [1000.0, 0.0, 0.0]
         with self.assertRaisesRegex(ValueError, 'heliocentric range'):
             scene_epoch.validate(broken)
+
+    def test_duplicate_too_many_undated_nonfinite_and_unclosed_paren(self):
+        # Missing closing parenthesis must not mis-slice.
+        self.assertFalse(scene_epoch.identity_matches('75052 (1999 UM50', 'S/2025 U 1', 75052))
+
+        dup = copy.deepcopy(self.snapshot)
+        dup['bodies'].append(copy.deepcopy(dup['bodies'][0]))
+        with self.assertRaisesRegex(ValueError, 'duplicate body'):
+            scene_epoch.validate(dup)
+
+        many_undated = copy.deepcopy(self.snapshot)
+        for _ in range(5):
+            moved = many_undated['bodies'].pop()
+            many_undated['undated'].append({'code': moved['code'], 'name': moved['name'], 'horizons_target': None})
+        with self.assertRaisesRegex(ValueError, 'too many undated'):
+            scene_epoch.validate(many_undated)
+
+        nonfinite = copy.deepcopy(self.snapshot)
+        nonfinite['bodies'][0]['velocity_km_s'][0] = math.nan
+        with self.assertRaisesRegex(ValueError, 'nonfinite'):
+            scene_epoch.validate(nonfinite)
+
+        with self.assertRaisesRegex(ValueError, 'unknown --only'):
+            scene_epoch.refresh(only={999999999})
+
+    def test_rejection_survives_optimized_python(self):
+        script = (
+            "import importlib.util, json, sys\n"
+            f"spec = importlib.util.spec_from_file_location('s', {str(TOOL)!r})\n"
+            "s = importlib.util.module_from_spec(spec); spec.loader.exec_module(s)\n"
+            "d = json.loads(s.DATA.read_text(encoding='utf-8'))\n"
+            "d['bodies'].pop()\n"
+            "try:\n    s.validate(d)\nexcept ValueError:\n    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        result = subprocess.run([sys.executable, '-O', '-c', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == '__main__':

@@ -1,4 +1,5 @@
 """Negative contract tests for structural bundle and internal-route validation."""
+import gzip
 import hashlib
 import json
 import sys
@@ -9,11 +10,26 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from check_docs_routes import check_preview_tags, check_site_images, check_astro_generated, check_internal_references, check_not_found_page, check_page_security, check_public_sources, check_sitemap
+from check_docs_routes import (
+    check_astro_generated,
+    check_internal_references,
+    check_legacy_redirects,
+    check_not_found_page,
+    check_page_security,
+    check_preview_tags,
+    check_public_sources,
+    check_runtime_assets,
+    check_site_images,
+    check_sitemap,
+    check_svg_static,
+)
 from check_wasm_artifacts import main as check_wasm
 
 
 class ArtifactChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        (ROOT / "build").mkdir(exist_ok=True)
     def test_every_generated_html_document_carries_the_astro_marker(self):
         astro = '<html><head><meta name="generator" content="Astro v7.3.6"></head></html>'
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
@@ -51,6 +67,12 @@ class ArtifactChecks(unittest.TestCase):
             head + '</head><body><p style="color:red">x</p></body></html>',
             head.replace("style-src 'self'", "style-src 'self' 'unsafe-inline'") + '</head></html>',
             head.replace("script-src 'self'", "script-src 'self' 'unsafe-eval'") + '</head></html>',
+            head.replace("script-src 'self'", "script-src 'self' 'unsafe-hashes'") + '</head></html>',
+            head.replace("script-src 'self'", "script-src 'self' data:") + '</head></html>',
+            head.replace("script-src 'self'", "SCRIPT-SRC 'SELF' 'UNSAFE-INLINE'") + '</head></html>',
+            head.replace("script-src 'self' 'wasm-unsafe-eval'", "script-src 'unsafe-inline'; script-src 'self'") + '</head></html>',
+            head.replace("object-src 'none'", "") + '</head></html>',
+            head + '</head><body><img src="a.png" onclick="alert(1)"></body></html>',
             head.replace("object-src 'none'", "object-src 'none'; img-src https://*.example.com") + '</head></html>',
             head.replace("script-src 'self'", "script-src 'self' https://*.google-analytics.com") + '</head></html>',
             head.replace("object-src 'none'", "object-src 'none'; connect-src *") + '</head></html>',
@@ -96,6 +118,19 @@ class ArtifactChecks(unittest.TestCase):
                     (dist / "favicon.svg").write_text(svg)
                     check_site_images(dist)
             (dist / "favicon.svg").write_text("<svg/>")
+            (dist / "nested").mkdir()
+            (dist / "nested/extra.svg").write_text('<svg><script>alert(1)</script></svg>')
+            with self.subTest(case="non-favicon svg"), self.assertRaises(SystemExit):
+                check_svg_static(dist)
+            (dist / "nested/extra.svg").unlink()
+            (dist / "nested/extra.svgz").write_bytes(gzip.compress(b'<svg><rect onload="x()"/></svg>'))
+            with self.subTest(case="svgz active content"), self.assertRaises(SystemExit):
+                check_svg_static(dist)
+            (dist / "nested/extra.svgz").unlink()
+            (dist / "favicon-32x32.png").unlink()
+            with self.subTest(case="missing icon"), self.assertRaises(SystemExit):
+                check_site_images(dist)
+            (dist / "favicon-32x32.png").write_bytes(png(32, 32))
             (dist / "social-preview.png").write_bytes(png(1200, 600))
             with self.assertRaises(SystemExit):
                 check_site_images(dist)
@@ -167,6 +202,20 @@ class ArtifactChecks(unittest.TestCase):
                 with self.subTest(urls=urls), self.assertRaises(SystemExit):
                     sitemap(urls)
                     check_sitemap(root)
+            (root / "sitemap.xml").write_text("<urlset><unclosed>")
+            with self.subTest(case="malformed xml"), self.assertRaises(SystemExit):
+                check_sitemap(root)
+
+    def test_legacy_redirects_and_runtime_assets_checks(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+            dist = Path(directory) / "dist"
+            dist.mkdir()
+            (dist / "simulator").mkdir()
+            (dist / "simulator/index.html").write_text('<meta name="robots" content="noindex">')
+            with self.assertRaises(SystemExit):
+                check_legacy_redirects(dist)
+            with self.assertRaises(SystemExit):
+                check_runtime_assets(dist)
 
     def test_missing_assets_and_base_path_escape_are_rejected(self):
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
@@ -175,7 +224,8 @@ class ArtifactChecks(unittest.TestCase):
             (root.parent / "outside.js").write_text("// outside published tree")
             (root / "asset.js").write_text("// fixture")
             check_internal_references(root, "index.html", '<script src="/solar-system-simulator/asset.js"></script>')
-            for reference in ("/asset.js", "/solar-system-simulator/missing.js", "/solar-system-simulator/../outside.js"):
+            for reference in ("/asset.js", "/solar-system-simulator/missing.js", "/solar-system-simulator/../outside.js",
+                              "/solar-system-simulator/%2e%2e/outside.js"):
                 with self.subTest(reference=reference), self.assertRaises(SystemExit):
                     check_internal_references(root, "index.html", f'<script src="{reference}"></script>')
 
@@ -196,45 +246,126 @@ class ArtifactChecks(unittest.TestCase):
             with patch.object(sys, "argv", ["checker", str(root)]):
                 self.assertEqual(check_wasm(), 0)
                 # A custom section is id 0, then its byte size, name length and name.
-                def custom(name, payload=b"x"):
-                    body = bytes([len(name)]) + name + payload
-                    return b"\x00" + bytes([len(body)]) + body
-                for name, debug in ((names[1], True), (names[2], True), (names[4], True), (names[1], False)):
-                    section = custom(b".debug_info" if debug else b"producers")
-                    with self.subTest(module=name, debug=debug):
-                        (root / name).write_bytes(b"\x00asm\x01\x00\x00\x00" + section)
-                        manifest["files"][name] = hashlib.sha256((root / name).read_bytes()).hexdigest()
-                        (root / "build-info.json").write_text(json.dumps(manifest))
-                        if debug:
-                            with self.assertRaisesRegex(SystemExit, "debug"):
-                                check_wasm()
+                def leb(n):
+                    out = bytearray()
+                    while True:
+                        b = n & 0x7F
+                        n >>= 7
+                        if n:
+                            out.append(b | 0x80)
                         else:
-                            self.assertEqual(check_wasm(), 0)
-                        (root / name).write_bytes(b"\x00asm\x01\x00\x00\x00")
-                        manifest["files"][name] = hashlib.sha256((root / name).read_bytes()).hexdigest()
+                            out.append(b)
+                            return bytes(out)
+
+                def custom(name, payload=b"x"):
+                    body = leb(len(name)) + name + payload
+                    return b"\x00" + leb(len(body)) + body
+
+                def update_wasm(name, content):
+                    (root / name).write_bytes(content)
+                    manifest["files"][name] = hashlib.sha256(content).hexdigest()
+                    (root / "build-info.json").write_text(json.dumps(manifest))
+
+                def restore_wasm(name):
+                    update_wasm(name, b"\x00asm\x01\x00\x00\x00")
+
+                for name, section_name, expect_fail in (
+                    (names[1], b".debug_info", True),
+                    (names[2], b".debug_line", True),
+                    (names[4], b".debug_str", True),
+                    (names[1], b"name", True),
+                    (names[1], b"sourceMappingURL", True),
+                    (names[1], b"external_debug_info", True),
+                    (names[1], b"producers", False),
+                ):
+                    # Also exercise multi-byte LEB128 via a >128-byte payload on producers.
+                    payload = b"x" * (200 if not expect_fail else 1)
+                    section = custom(section_name, payload)
+                    with self.subTest(module=name, section=section_name):
+                        update_wasm(name, b"\x00asm\x01\x00\x00\x00" + section)
+                        try:
+                            if expect_fail:
+                                with self.assertRaisesRegex(SystemExit, "debug"):
+                                    check_wasm()
+                            else:
+                                self.assertEqual(check_wasm(), 0)
+                        finally:
+                            restore_wasm(name)
+
+                for label, payload, pattern in (
+                    ("truncated section", b"\x00asm\x01\x00\x00\x00\x00\x05", "truncated"),
+                    ("truncated leb128", b"\x00asm\x01\x00\x00\x00\x00\x80", "truncated"),
+                    ("leb128 u32 overflow", b"\x00asm\x01\x00\x00\x00\x00\x80\x80\x80\x80\x80\x00", "overflows u32"),
+                    ("name runs past section", b"\x00asm\x01\x00\x00\x00\x00\x02\x03x\x01\x00", "name runs past"),
+                    ("bad main magic", b"not wasm", "magic"),
+                ):
+                    with self.subTest(case=label):
+                        update_wasm(names[1], payload)
+                        try:
+                            with self.assertRaisesRegex(SystemExit, pattern):
+                                check_wasm()
+                        finally:
+                            restore_wasm(names[1])
+
+                for mod_name, pattern in ((names[2], "standalone catalog"), (names[4], "comparison module")):
+                    with self.subTest(case=f"bad magic {mod_name}"):
+                        update_wasm(mod_name, b"bad!0000")
+                        try:
+                            with self.assertRaisesRegex(SystemExit, pattern):
+                                check_wasm()
+                        finally:
+                            restore_wasm(mod_name)
+
+                with self.subTest(case="0-byte artifact"):
+                    update_wasm(names[1], b"")
+                    try:
+                        with self.assertRaisesRegex(SystemExit, "empty artifact"):
+                            check_wasm()
+                    finally:
+                        restore_wasm(names[1])
+
+                with self.subTest(case="checksum mismatch"):
+                    (root / names[1]).write_bytes(b"not wasm")
+                    try:
+                        with self.assertRaisesRegex(SystemExit, "checksum mismatch"):
+                            check_wasm()
+                    finally:
+                        restore_wasm(names[1])
+
+                with self.subTest(case="bad build-info json"):
+                    (root / "build-info.json").write_text("{bad json")
+                    try:
+                        with self.assertRaisesRegex(SystemExit, "invalid build-info.json"):
+                            check_wasm()
+                    finally:
                         (root / "build-info.json").write_text(json.dumps(manifest))
-                (root / names[1]).write_bytes(b"\x00asm\x01\x00\x00\x00" + b"\x00\x05")
-                manifest["files"][names[1]] = hashlib.sha256((root / names[1]).read_bytes()).hexdigest()
-                (root / "build-info.json").write_text(json.dumps(manifest))
-                with self.assertRaisesRegex(SystemExit, "truncated"):
-                    check_wasm()
-                # A custom-section name may not run past its own section, even
-                # when later bytes in the file would make the slice succeed.
-                (root / names[1]).write_bytes(b"\x00asm\x01\x00\x00\x00" + b"\x00\x02\x03x" + b"\x01\x00")
-                manifest["files"][names[1]] = hashlib.sha256((root / names[1]).read_bytes()).hexdigest()
-                (root / "build-info.json").write_text(json.dumps(manifest))
-                with self.assertRaisesRegex(SystemExit, "name runs past"):
-                    check_wasm()
-                (root / names[1]).write_bytes(b"not wasm")
-                with self.assertRaisesRegex(SystemExit, "checksum mismatch"):
-                    check_wasm()
-                manifest["files"][names[1]] = hashlib.sha256(b"not wasm").hexdigest()
-                (root / "build-info.json").write_text(json.dumps(manifest))
-                with self.assertRaisesRegex(SystemExit, "magic"):
-                    check_wasm()
-                (root / names[1]).unlink()
-                with self.assertRaisesRegex(SystemExit, "missing required artifact"):
-                    check_wasm()
+
+                with self.subTest(case="bad schema revision"):
+                    bad_manifest = {**manifest, "schema": 99}
+                    (root / "build-info.json").write_text(json.dumps(bad_manifest))
+                    try:
+                        with self.assertRaisesRegex(SystemExit, "revision"):
+                            check_wasm()
+                    finally:
+                        (root / "build-info.json").write_text(json.dumps(manifest))
+
+                with self.subTest(case="missing js bridge marker"):
+                    bad_js = markers.replace("reportState", "")
+                    (root / names[0]).write_text(bad_js)
+                    manifest["files"][names[0]] = hashlib.sha256(bad_js.encode()).hexdigest()
+                    (root / "build-info.json").write_text(json.dumps(manifest))
+                    try:
+                        with self.assertRaisesRegex(SystemExit, "report live simulation state"):
+                            check_wasm()
+                    finally:
+                        (root / names[0]).write_text(markers)
+                        manifest["files"][names[0]] = hashlib.sha256(markers.encode()).hexdigest()
+                        (root / "build-info.json").write_text(json.dumps(manifest))
+
+                with self.subTest(case="missing required artifact"):
+                    (root / names[1]).unlink()
+                    with self.assertRaisesRegex(SystemExit, "missing required artifact"):
+                        check_wasm()
 
 
 if __name__ == "__main__":

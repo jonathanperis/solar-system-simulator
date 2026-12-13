@@ -33,13 +33,17 @@ where a texel's east-west width shrinks to nothing, the east slope is faded
 out with cos(latitude).
 
 Usage:
+  python3 tools/relief_maps.py --check             # verify committed maps offline (stdlib only)
   python3 tools/relief_maps.py                     # convert from build/relief-maps/
   python3 tools/relief_maps.py --refresh           # download missing sources first
   python3 tools/relief_maps.py --only vesta mercury
 """
+from __future__ import annotations
+
 import argparse
 import array
 import concurrent.futures
+import hashlib
 import http.client
 import json
 import math
@@ -48,17 +52,37 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
-from PIL import Image
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import atomic_write_bytes, atomic_write_text, download_file, jpeg_dimensions
+
+if TYPE_CHECKING:
+    from PIL import Image
+
+MAX_IMAGE_PIXELS = 500_000_000
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "build" / "relief-maps"
 OUTPUT = ROOT / "assets" / "textures"
 SIZE = (2048, 1024)
 RELIEF_EXAGGERATION = 4.0
+
+PINNED_SHA256 = {
+    "moon": "65d829d775b0aff365653c2c25ebe450e2894b1017d2a7e24d4802d9b8f086b2",
+    "mars": "25902423c771643cd4edd618b47081ecee399c4cd1346b1d789518472d25ab1f",
+    "mercury": "d1202a5ee803371f44dd921455776976e30c4567c8ae27a86508b88c077b61fd",
+    "vesta": "7beec8b7bfee77738311abefc3713560b94d58bba78e541d331850d1b290f46e",
+}
+
+
+def _pillow_image():
+    from PIL import Image as PilImage
+
+    PilImage.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    return PilImage
 
 MOON_URL = "https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/ldem_16.tif"
 MARS_URL = "https://pds-geosciences.wustl.edu/mgs/mgs-m-mola-5-megdr-l3-v1/mgsl_300x/meg016/megt90n000eb.img"
@@ -86,62 +110,101 @@ BODIES = {
 }
 
 _HTTP_LOCAL = threading.local()
+_CONNS_LOCK = threading.Lock()
+_ALL_CONNS: list[http.client.HTTPConnection] = []
+
+
+def close_http_connections() -> None:
+    """Close every pooled HTTP/HTTPS connection deterministically."""
+    with _CONNS_LOCK:
+        conns = list(_ALL_CONNS)
+        _ALL_CONNS.clear()
+    for conn in conns:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    local_conns = getattr(_HTTP_LOCAL, "conns", None)
+    if local_conns is not None:
+        local_conns.clear()
 
 
 def fetch(url: str, path: Path) -> None:
     if path.exists() and path.stat().st_size > 0:
         return
-    CACHE.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(".part")
-    with urllib.request.urlopen(url, timeout=120) as response, open(partial, "wb") as out:
-        while chunk := response.read(1 << 20):
-            out.write(chunk)
-    partial.replace(path)
+    download_file(url, path, timeout=120)
 
 
 def read_range(url: str, start: int, length: int) -> bytes:
-    """Range-read bytes over a thread-local keep-alive HTTP/1.1 connection."""
-    parsed = urllib.parse.urlsplit(url)
-    target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-    for attempt in range(4):
-        conns = getattr(_HTTP_LOCAL, "conns", None)
-        if conns is None:
-            conns = {}
-            _HTTP_LOCAL.conns = conns
-        key = (parsed.scheme, parsed.netloc)
-        conn = conns.get(key)
-        if conn is None:
-            cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-            conn = cls(parsed.netloc, timeout=60)
-            conns[key] = conn
-        try:
-            conn.request("GET", target, headers={"Range": f"bytes={start}-{start + length - 1}"})
-            response = conn.getresponse()
-            data = response.read()
-            if response.status not in (200, 206) or len(data) != length:
-                raise RuntimeError(f"short range read at {start}: HTTP {response.status}, {len(data)} of {length} bytes")
-            return data
-        except Exception:
-            conn.close()
-            conns.pop(key, None)
-            if attempt == 3:
-                raise
-            time.sleep(0.25 * (attempt + 1))
-    raise AssertionError("unreachable")
+    """Range-read bytes over a thread-local keep-alive HTTP/1.1 connection with redirect handling."""
+    current_url = url
+    for _hop in range(6):
+        parsed = urllib.parse.urlsplit(current_url)
+        target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        redirect_to: str | None = None
+        for attempt in range(4):
+            conns = getattr(_HTTP_LOCAL, "conns", None)
+            if conns is None:
+                conns = {}
+                _HTTP_LOCAL.conns = conns
+            key = (parsed.scheme, parsed.netloc)
+            conn = conns.get(key)
+            if conn is None:
+                cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+                conn = cls(parsed.netloc, timeout=60)
+                conns[key] = conn
+                with _CONNS_LOCK:
+                    _ALL_CONNS.append(conn)
+            try:
+                conn.request("GET", target, headers={"Range": f"bytes={start}-{start + length - 1}"})
+                response = conn.getresponse()
+                data = response.read()
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.getheader("Location")
+                    if not location:
+                        raise RuntimeError(f"HTTP {response.status} redirect without Location for {current_url}")
+                    redirect_to = urllib.parse.urljoin(current_url, location)
+                    break
+                if response.status not in (200, 206) or len(data) != length:
+                    raise RuntimeError(f"short range read at {start}: HTTP {response.status}, {len(data)} of {length} bytes")
+                return data
+            except Exception:
+                conn.close()
+                conns.pop(key, None)
+                if attempt == 3:
+                    raise
+                time.sleep(0.25 * (attempt + 1))
+        if redirect_to is None:
+            raise AssertionError("unreachable")
+        current_url = redirect_to
+    raise RuntimeError(f"too many HTTP redirects for {url}")
+
+
+def _slice_or_range(head: bytes, url: str, start: int, length: int) -> bytes:
+    if start + length <= len(head):
+        return head[start:start + length]
+    return read_range(url, start, length)
 
 
 def tiff_layout(head: bytes, url: str) -> dict:
     """Width, height, strip offsets, rows per strip, sample format and nodata
     of a classic or BigTIFF holding one uncompressed band."""
+    if len(head) < 16 or head[:2] not in (b"II", b"MM"):
+        raise RuntimeError("invalid TIFF header")
     order = "<" if head[:2] == b"II" else ">"
-    big = struct.unpack(order + "H", head[2:4])[0] == 43
+    magic = struct.unpack(order + "H", head[2:4])[0]
+    if magic not in (42, 43):
+        raise RuntimeError(f"unsupported TIFF version: {magic}")
+    big = magic == 43
     offset = struct.unpack(order + ("Q" if big else "I"), head[8:16] if big else head[4:8])[0]
     count_size, entry_size = (8, 20) if big else (2, 12)
-    count = struct.unpack(order + ("Q" if big else "H"), head[offset:offset + count_size])[0]
+    count_bytes = _slice_or_range(head, url, offset, count_size)
+    count = struct.unpack(order + ("Q" if big else "H"), count_bytes)[0]
+    ifd_bytes = _slice_or_range(head, url, offset + count_size, count * entry_size)
     sizes = {2: 1, 3: 2, 4: 4, 16: 8}
     tags = {}
     for k in range(count):
-        entry = head[offset + count_size + k * entry_size: offset + count_size + (k + 1) * entry_size]
+        entry = ifd_bytes[k * entry_size: (k + 1) * entry_size]
         tag, kind = struct.unpack(order + "HH", entry[:4])
         n = struct.unpack(order + ("Q" if big else "I"), entry[4:12] if big else entry[4:8])[0]
         value = entry[12:20] if big else entry[8:12]
@@ -152,7 +215,7 @@ def tiff_layout(head: bytes, url: str) -> dict:
             blob = value[:n * width]
         else:
             where = struct.unpack(order + ("Q" if big else "I"), value[:8] if big else value[:4])[0]
-            blob = head[where:where + n * width] if where + n * width <= len(head) else read_range(url, where, n * width)
+            blob = _slice_or_range(head, url, where, n * width)
         if kind == 2:
             tags[tag] = blob.rstrip(b"\x00").decode("ascii", errors="replace").strip()
         else:
@@ -194,35 +257,37 @@ def _raw_format(layout: dict) -> tuple[str, int, str]:
 
 def range_read_rows(name: str, url: str, target_height: int, refresh: bool) -> tuple[Image.Image, float | None]:
     """Range-read two rows per output row from a large uncompressed GeoTIFF."""
+    PilImage = _pillow_image()
     raw_path = CACHE / f"{name}_rows.raw"
     meta_path = CACHE / f"{name}_rows.json"
     row_count = target_height * 2
     if not refresh and raw_path.exists() and meta_path.exists():
-        meta = json.loads(meta_path.read_text())
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
         expected = meta["row_count"] * meta["width"] * meta["sample_bytes"]
         if meta["row_count"] == row_count and raw_path.stat().st_size == expected:
-            return Image.frombytes("F", (meta["width"], row_count), raw_path.read_bytes(), "raw", meta["raw_mode"]), meta["nodata"]
+            return PilImage.frombytes("F", (meta["width"], row_count), raw_path.read_bytes(), "raw", meta["raw_mode"]), meta["nodata"]
     if not refresh:
         raise FileNotFoundError(f"missing {raw_path}; run with --refresh")
 
-    head = read_range(url, 0, 1 << 20)
-    layout = tiff_layout(head, url)
-    width, height = layout["width"], layout["height"]
-    raw_mode, sample_bytes, _ = _raw_format(layout)
-    row_bytes_len = width * sample_bytes
-    rows = [min(height - 1, int((y + 0.5) * height / row_count)) for y in range(row_count)]
-    if not (raw_path.exists() and raw_path.stat().st_size == len(rows) * row_bytes_len):
-        CACHE.mkdir(parents=True, exist_ok=True)
+    try:
+        head = read_range(url, 0, 1 << 20)
+        layout = tiff_layout(head, url)
+        width, height = layout["width"], layout["height"]
+        raw_mode, sample_bytes, _ = _raw_format(layout)
+        row_bytes_len = width * sample_bytes
+        rows = [min(height - 1, int((y + 0.5) * height / row_count)) for y in range(row_count)]
+        if not (raw_path.exists() and raw_path.stat().st_size == len(rows) * row_bytes_len):
+            CACHE.mkdir(parents=True, exist_ok=True)
 
-        def fetch_row(row: int) -> bytes:
-            strip, within = divmod(row, layout["rows_per_strip"])
-            return read_range(url, layout["offsets"][strip] + within * row_bytes_len, row_bytes_len)
+            def fetch_row(row: int) -> bytes:
+                strip, within = divmod(row, layout["rows_per_strip"])
+                return read_range(url, layout["offsets"][strip] + within * row_bytes_len, row_bytes_len)
 
-        with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            data = list(pool.map(fetch_row, rows))
-        partial = raw_path.with_suffix(".part")
-        partial.write_bytes(b"".join(data))
-        partial.replace(raw_path)
+            with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                data = list(pool.map(fetch_row, rows))
+            atomic_write_bytes(raw_path, b"".join(data))
+    finally:
+        close_http_connections()
     meta = {
         "width": width,
         "row_count": row_count,
@@ -230,8 +295,8 @@ def range_read_rows(name: str, url: str, target_height: int, refresh: bool) -> t
         "raw_mode": raw_mode,
         "nodata": layout["nodata"],
     }
-    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
-    return Image.frombytes("F", (width, row_count), raw_path.read_bytes(), "raw", raw_mode), layout["nodata"]
+    atomic_write_text(meta_path, json.dumps(meta, indent=2) + "\n")
+    return PilImage.frombytes("F", (width, row_count), raw_path.read_bytes(), "raw", raw_mode), layout["nodata"]
 
 
 def _is_nodata(value: float, nodata: float | None) -> bool:
@@ -245,6 +310,7 @@ def _is_nodata(value: float, nodata: float | None) -> bool:
 
 def _resize_clean(image: Image.Image, size: tuple[int, int], nodata: float | None) -> Image.Image:
     """Area-average heights to `size`, masking and filling any nodata cleanly."""
+    PilImage = _pillow_image()
     raw = array.array("f")
     raw.frombytes(image.tobytes())
     lo, hi = image.getextrema()
@@ -254,7 +320,7 @@ def _resize_clean(image: Image.Image, size: tuple[int, int], nodata: float | Non
         if lo <= nodata + tol and hi >= nodata - tol:
             needs_clean = True
     if not needs_clean:
-        return image.resize(size, Image.Resampling.BOX)
+        return image.resize(size, PilImage.Resampling.BOX)
 
     valid = array.array("f", [0.0]) * len(raw)
     clean = array.array("f", raw)
@@ -266,12 +332,12 @@ def _resize_clean(image: Image.Image, size: tuple[int, int], nodata: float | Non
         else:
             valid[i] = 1.0
     if not has_invalid:
-        return image.resize(size, Image.Resampling.BOX)
+        return image.resize(size, PilImage.Resampling.BOX)
 
-    clean_img = Image.frombytes("F", image.size, clean.tobytes())
-    mask_img = Image.frombytes("F", image.size, valid.tobytes())
-    clean_box = clean_img.resize(size, Image.Resampling.BOX)
-    mask_box = mask_img.resize(size, Image.Resampling.BOX)
+    clean_img = PilImage.frombytes("F", image.size, clean.tobytes())
+    mask_img = PilImage.frombytes("F", image.size, valid.tobytes())
+    clean_box = clean_img.resize(size, PilImage.Resampling.BOX)
+    mask_box = mask_img.resize(size, PilImage.Resampling.BOX)
     sum_px = list(getattr(clean_box, "get_flattened_data", clean_box.getdata)())
     cov_px = list(getattr(mask_box, "get_flattened_data", mask_box.getdata)())
 
@@ -301,7 +367,7 @@ def _resize_clean(image: Image.Image, size: tuple[int, int], nodata: float | Non
                         work[row + (x - 1) % w] + work[row + (x + 1) % w] + work[up * w + x] + work[dn * w + x]
                     )
             work = nxt
-    res = Image.new("F", size)
+    res = PilImage.new("F", size)
     res.putdata(work)
     return res
 
@@ -309,6 +375,7 @@ def _resize_clean(image: Image.Image, size: tuple[int, int], nodata: float | Non
 def _subtract_ellipsoid(heights: Image.Image) -> Image.Image:
     """Remove the cos(lat)-weighted best-fit degree <= 2 spherical harmonic
     shape (triaxial ellipsoid + offset) so raw radii read as local relief."""
+    PilImage = _pillow_image()
     w, h = heights.size
     px = list(getattr(heights, "get_flattened_data", heights.getdata)())
     d_lon, d_lat = 2 * math.pi / w, math.pi / h
@@ -350,13 +417,14 @@ def _subtract_ellipsoid(heights: Image.Image) -> Image.Image:
             c2lon, s2lon = math.cos(2 * lon), math.sin(2 * lon)
             phi = (1.0, sl, cl * clon, cl * slon, 1.5 * sl * sl - 0.5, cl * cl * c2lon, cl * cl * s2lon, sl * cl * clon, sl * cl * slon)
             detrended[y * w + x] = px[y * w + x] - sum(coeffs[i] * phi[i] for i in range(9))
-    out = Image.new("F", (w, h))
+    out = PilImage.new("F", (w, h))
     out.putdata(detrended)
     return out
 
 
 def height_field(name: str, spec: BodyReliefSpec, refresh: bool) -> tuple[Image.Image, float | None]:
     """Heights in metres as a 32-bit float image and optional nodata value."""
+    PilImage = _pillow_image()
     if name == "moon":
         path = CACHE / "ldem_16.tif"
         if refresh:
@@ -372,7 +440,7 @@ def height_field(name: str, spec: BodyReliefSpec, refresh: bool) -> tuple[Image.
             strip, within = divmod(row, layout["rows_per_strip"])
             start = layout["offsets"][strip] + within * width * sample_bytes
             rows += data[start:start + width * sample_bytes]
-        image = Image.frombytes("F", (width, height), bytes(rows), "raw", raw_mode)
+        image = PilImage.frombytes("F", (width, height), bytes(rows), "raw", raw_mode)
         nodata = layout["nodata"]
         return image.point(lambda km: km * 1000.0), (nodata * 1000.0 if nodata is not None else None)
     if name == "mars":
@@ -381,7 +449,7 @@ def height_field(name: str, spec: BodyReliefSpec, refresh: bool) -> tuple[Image.
             fetch(MARS_URL, path)
         if not path.exists():
             raise FileNotFoundError(f"missing {path}; run with --refresh")
-        return Image.frombytes("F", (5760, 2880), path.read_bytes(), "raw", "F;16BS"), -32768.0
+        return PilImage.frombytes("F", (5760, 2880), path.read_bytes(), "raw", "F;16BS"), -32768.0
     if name == "mercury":
         return range_read_rows("mercury", MERCURY_URL, spec.size[1], refresh)
     if name == "vesta":
@@ -391,16 +459,18 @@ def height_field(name: str, spec: BodyReliefSpec, refresh: bool) -> tuple[Image.
 
 def recentre(image: Image.Image, left_east: float) -> Image.Image:
     """Roll columns so the left edge is longitude -180 (centre 0)."""
+    PilImage = _pillow_image()
     shift = round((left_east + 180) / 360 * image.width) % image.width
     if not shift:
         return image
-    rolled = Image.new(image.mode, image.size)
+    rolled = PilImage.new(image.mode, image.size)
     rolled.paste(image.crop((0, 0, image.width - shift, image.height)), (shift, 0))
     rolled.paste(image.crop((image.width - shift, 0, image.width, image.height)), (0, 0))
     return rolled
 
 
 def normal_map(heights: Image.Image, radius_m: float, exaggeration: float) -> Image.Image:
+    PilImage = _pillow_image()
     width, height = heights.size
     h = list(heights.get_flattened_data()) if hasattr(heights, "get_flattened_data") else list(heights.getdata())
     d_lon = 2 * math.pi / width
@@ -424,29 +494,55 @@ def normal_map(heights: Image.Image, radius_m: float, exaggeration: float) -> Im
             out[i] = round((nx / norm * 0.5 + 0.5) * 255)
             out[i + 1] = round((ny / norm * 0.5 + 0.5) * 255)
             out[i + 2] = round((nz / norm * 0.5 + 0.5) * 255)
-    return Image.frombytes("RGB", (width, height), bytes(out))
+    return PilImage.frombytes("RGB", (width, height), bytes(out))
 
 
-def main() -> int:
+def check(output_dir: Path = OUTPUT, names: list[str] | None = None) -> int:
+    """Offline stdlib-only integrity check: existence, JPEG dimensions, and pinned SHA-256."""
+    selected = names or list(BODIES)
+    for name in selected:
+        spec = BODIES[name]
+        target = output_dir / f"{name}_relief.jpg"
+        if not target.is_file():
+            raise SystemExit(f"missing relief map: {target}")
+        data = target.read_bytes()
+        dims = jpeg_dimensions(data)
+        if dims != spec.size:
+            raise SystemExit(f"{target.name}: expected {spec.size}, got {dims}")
+        digest = hashlib.sha256(data).hexdigest()
+        expected = PINNED_SHA256[name]
+        if digest != expected:
+            raise SystemExit(f"{target.name}: SHA-256 mismatch (got {digest}, expected {expected})")
+    print(f"Relief maps OK: {len(selected)} maps verified ({SIZE[0]}x{SIZE[1]} JPEG)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="verify committed relief maps offline without Pillow")
     parser.add_argument("--refresh", action="store_true", help="download missing sources into build/relief-maps/")
-    parser.add_argument("--only", nargs="+", choices=list(BODIES), help="regenerate only the named maps")
-    args = parser.parse_args()
+    parser.add_argument("--only", nargs="+", choices=list(BODIES), help="regenerate or check only the named maps")
+    args = parser.parse_args(argv)
+    if args.check:
+        return check(OUTPUT, args.only)
     selected = [(name, BODIES[name]) for name in (args.only or BODIES)]
-    for name, spec in selected:
-        try:
-            raw_heights, nodata = height_field(name, spec, args.refresh)
-        except FileNotFoundError as exc:
-            print(exc, file=sys.stderr)
-            return 1
-        heights = _resize_clean(raw_heights, spec.size, nodata)
-        heights = recentre(heights, spec.left_east)
-        if spec.detrend_ellipsoid:
-            heights = _subtract_ellipsoid(heights)
-        image = normal_map(heights, spec.radius_m, spec.exaggeration)
-        target = OUTPUT / f"{name}_relief.jpg"
-        image.save(target, "JPEG", quality=90, subsampling=0, optimize=True)
-        print(f"{target.relative_to(ROOT)}: {image.width} x {image.height}, {target.stat().st_size // 1024} KB")
+    try:
+        for name, spec in selected:
+            try:
+                raw_heights, nodata = height_field(name, spec, args.refresh)
+            except FileNotFoundError as exc:
+                print(exc, file=sys.stderr)
+                return 1
+            heights = _resize_clean(raw_heights, spec.size, nodata)
+            heights = recentre(heights, spec.left_east)
+            if spec.detrend_ellipsoid:
+                heights = _subtract_ellipsoid(heights)
+            image = normal_map(heights, spec.radius_m, spec.exaggeration)
+            target = OUTPUT / f"{name}_relief.jpg"
+            image.save(target, "JPEG", quality=90, subsampling=0, optimize=True)
+            print(f"{target.relative_to(ROOT)}: {image.width} x {image.height}, {target.stat().st_size // 1024} KB")
+    finally:
+        close_http_connections()
     return 0
 
 

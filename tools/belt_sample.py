@@ -27,6 +27,10 @@ import struct
 import sys
 from pathlib import Path
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import atomic_write_bytes
+
 ROOT = Path(__file__).resolve().parent.parent
 CATALOG = ROOT / "docs" / "public" / "catalog"
 OUTPUT = ROOT / "assets" / "belt" / "small_bodies.bin"
@@ -52,12 +56,15 @@ def rows_of(cls):
     for path in sorted(CATALOG.glob(f"{cls}-*.json.gz")):
         if path.name.endswith("-index.json.gz"):
             continue
-        with gzip.open(path, "rt") as stream:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
             yield from json.load(stream)
 
 
 def record(row, code):
     _, _, _, _, epoch, q, e, inc, node, peri, tp = row[:11]
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+           for v in (q, e, inc, node, peri, tp)):
+        return None
     # Each conic is placed from its perihelion time tp, as the atlas does
     # (catalog_coordinate), whatever epoch its elements osculate at.
     # The shader's six Newton steps for Kepler's equation need e < 0.97; the
@@ -84,10 +91,10 @@ def build():
     return MAGIC + struct.pack("<II", len(records), 0) + b"".join(records)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", help="verify the committed file matches the catalog")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     data = build()
     if args.check:
         if not OUTPUT.exists() or OUTPUT.read_bytes() != data:
@@ -95,8 +102,7 @@ def main():
             return 1
         print(f"{OUTPUT.relative_to(ROOT)} matches the catalog")
         return 0
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_bytes(data)
+    atomic_write_bytes(OUTPUT, data)
     print(f"{OUTPUT.relative_to(ROOT)}: {(len(data) - 16) // 16} bodies, {len(data) // 1024} KB")
     return 0
 

@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
-import sys
 import hashlib
 import json
+import sys
 from pathlib import Path
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import WASM_ARTIFACTS, WASM_BUNDLE_FILES
 
 
 def require(path: Path) -> None:
@@ -17,13 +21,17 @@ def require(path: Path) -> None:
 
 
 def read_leb128(data: bytes, offset: int) -> tuple[int, int]:
-    """Decode one unsigned LEB128 integer (7 bits per byte, high bit = more)."""
+    """Decode one unsigned u32 LEB128 integer (7 bits per byte, high bit = more)."""
     value = shift = 0
     while True:
+        if shift >= 35:
+            raise SystemExit("WebAssembly LEB128 integer overflows u32")
         if offset >= len(data):
             raise SystemExit("truncated WebAssembly section header")
         byte = data[offset]
         offset += 1
+        if shift == 28 and (byte & 0xF0):
+            raise SystemExit("WebAssembly LEB128 integer overflows u32")
         value |= (byte & 0x7F) << shift
         if not byte & 0x80:
             return value, offset
@@ -53,12 +61,13 @@ def custom_section_names(data: bytes) -> list[str]:
 
 
 def reject_debug_info(path: Path) -> None:
-    # DWARF (.debug_*) and source maps are for local debugging only: they
-    # multiply the download and embed absolute build-machine paths.
+    # DWARF (.debug_*), function-name tables ("name" from --profiling-funcs) and
+    # source maps are for local debugging only: they multiply the download and
+    # embed build-machine paths or internal symbols.
     debug = [name for name in custom_section_names(path.read_bytes())
-             if name.startswith(".debug") or name in ("sourceMappingURL", "external_debug_info")]
+             if name.startswith(".debug") or name in ("name", "sourceMappingURL", "external_debug_info")]
     if debug:
-        raise SystemExit(f"{path.name} ships debug sections {debug}; build release WASM without -g")
+        raise SystemExit(f"{path.name} ships debug sections {debug}; build release WASM without -g or --profiling-funcs")
 
 
 def main() -> int:
@@ -67,19 +76,26 @@ def main() -> int:
     js = web_dir / f"{stem}.js"
     wasm = web_dir / f"{stem}.wasm"
 
-    orbit_wasm = web_dir / 'catalog-orbits.wasm'
-    lab_js = web_dir / 'learning-lab.mjs'
-    lab_wasm = web_dir / 'learning-lab.wasm'
+    orbit_wasm = web_dir / "catalog-orbits.wasm"
+    lab_js = web_dir / "learning-lab.mjs"
+    lab_wasm = web_dir / "learning-lab.wasm"
     manifest_path = web_dir / "build-info.json"
-    for path in (js, wasm, orbit_wasm, lab_js, lab_wasm, manifest_path):
-        require(path)
+    for name in WASM_BUNDLE_FILES:
+        require(web_dir / name)
 
-    manifest = json.loads(manifest_path.read_text())
-    if manifest.get("schema") != 1 or not manifest.get("revision"):
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"invalid build-info.json: {exc}") from exc
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1 or not manifest.get("revision"):
         raise SystemExit("missing runtime source revision")
-    for path in (js, wasm, orbit_wasm, lab_js, lab_wasm):
-        if manifest.get("files", {}).get(path.name) != hashlib.sha256(path.read_bytes()).hexdigest():
-            raise SystemExit(f"artifact checksum mismatch: {path.name}")
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        raise SystemExit("build-info.json missing files map")
+    for name in WASM_ARTIFACTS:
+        path = web_dir / name
+        if files.get(name) != hashlib.sha256(path.read_bytes()).hexdigest():
+            raise SystemExit(f"artifact checksum mismatch: {name}")
 
     js_text = js.read_text(encoding="utf-8", errors="replace")
     repo_root = Path(__file__).resolve().parents[1]
@@ -91,12 +107,12 @@ def main() -> int:
     if wasm.read_bytes()[:8] != b"\x00asm\x01\x00\x00\x00":
         raise SystemExit(f"{wasm} does not start with the WebAssembly magic and version bytes")
     if orbit_wasm.read_bytes()[:8] != b"\x00asm\x01\x00\x00\x00":
-        raise SystemExit('invalid standalone catalog orbital module')
+        raise SystemExit("invalid standalone catalog orbital module")
     if lab_wasm.read_bytes()[:8] != b"\x00asm\x01\x00\x00\x00":
-        raise SystemExit('invalid comparison module')
+        raise SystemExit("invalid comparison module")
     for module in (wasm, orbit_wasm, lab_wasm):
         reject_debug_info(module)
-    lab_text = lab_js.read_text()
+    lab_text = lab_js.read_text(encoding="utf-8", errors="replace")
     for marker in ('learning-lab.wasm', '_lab_start', '_lab_advance', '_lab_point', '_lab_export_csv'):
         if marker not in lab_text:
             raise SystemExit(f'comparison module missing {marker}')

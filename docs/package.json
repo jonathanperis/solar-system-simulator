@@ -23,5 +23,8 @@
     "@types/node": "^24.19.1",
     "astro": "^7.3.6",
     "typescript": "^6.0.3"
+  },
+  "overrides": {
+    "css-what": "^8.1.0"
   }
 }

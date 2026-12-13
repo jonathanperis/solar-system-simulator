@@ -159,6 +159,41 @@ class CometsSnapshotTests(unittest.TestCase):
                     self.comets.main(["--check"])
                 self.assertNotEqual(ctx.exception.code, 0)
 
+    def test_physical_from_sbdb_horizons_parse_export_tsv_and_subsetting(self):
+        # physical_from_sbdb: measured (sigma <= 10%), estimated (sigma > 10% or missing), unknown.
+        self.assertEqual(self.comets.physical_from_sbdb([{"name": "diameter", "value": "10", "sigma": "0.5"}], "diameter", 500.0), (5000.0, 0))
+        self.assertEqual(self.comets.physical_from_sbdb([{"name": "diameter", "value": "10", "sigma": "2.5"}], "diameter", 500.0), (5000.0, 1))
+        self.assertEqual(self.comets.physical_from_sbdb([{"name": "diameter", "value": "10", "sigma": "n/a"}], "diameter", 500.0), (5000.0, 1))
+        self.assertEqual(self.comets.physical_from_sbdb([], "GM", 1.0), (None, 2))
+
+        # fetch_horizons_elements parses valid response and rejects mismatched epoch.
+        sample = (
+            "Target body name: 1P/Halley {source: JPL#J863/77}\n"
+            "Reference frame : Ecliptic of J2000.0\n"
+            "JDTDB, Calendar Date, EC, QR, IN, OM, W, Tp, N, MA, TA, A, AD, PR,\n"
+            "$$SOE\n"
+            "2461200.5, A.D. 2026-Jun-09, 0.967, 0.586, 162.2, 58.4, 111.3, 2446467.3, 0.01, 180.0, 180.0, 17.8, 35.1, 27500,\n"
+            "$$EOE\n"
+        )
+        with patch.object(self.comets, "fetch_json", return_value={"result": sample}):
+            target, tag, elems = self.comets.fetch_horizons_elements("DES=1P; CAP")
+        self.assertEqual(target, "1P/Halley")
+        self.assertIn("JPL#J863/77", tag)
+        self.assertAlmostEqual(elems["q_au"], 0.586)
+
+        with patch.object(self.comets, "fetch_json", return_value={"result": sample.replace("2461200.5", "2451545.0")}):
+            with self.assertRaisesRegex(ValueError, "epoch mismatch"):
+                self.comets.fetch_horizons_elements("DES=1P; CAP")
+
+        # spkids subsetting and --export-tsv CLI output.
+        subset = self.comets.experiment_tsv(self.snapshot, spkids=[1000036, 50788063])
+        self.assertEqual(len(subset.splitlines()), 3)
+        self.assertIn("1P/Halley", subset)
+        self.assertIn("1I/'Oumuamua", subset)
+        cli = subprocess.run([sys.executable, str(TOOL), "--export-tsv"], capture_output=True, text=True)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(cli.stdout, self.comets.experiment_tsv(self.snapshot))
+
     def test_rejection_survives_optimized_python(self):
         script = (
             "import importlib.util, json, sys\n"

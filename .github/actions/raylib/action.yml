@@ -61,6 +61,7 @@ runs:
         PREFIX: ${{ steps.pin.outputs.prefix }}
       run: |
         source_dir="$RUNNER_TEMP/raylib-source"
+        rm -rf "$source_dir"
         git init "$source_dir"
         git -C "$source_dir" remote add origin https://github.com/raysan5/raylib.git
         git -C "$source_dir" fetch --depth 1 origin "$REVISION"
@@ -73,7 +74,9 @@ runs:
           cmake --build "$source_dir/build" --parallel
           cmake --install "$source_dir/build" --prefix "$PREFIX"
         else
-          make PLATFORM=PLATFORM_WEB -C "$source_dir/src"
+          jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
+          make -j"$jobs" PLATFORM=PLATFORM_WEB -C "$source_dir/src"
+          rm -rf "$PREFIX"
           mkdir -p "$PREFIX"
           cp -R "$source_dir/src" "$PREFIX/src"
         fi

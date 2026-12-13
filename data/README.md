@@ -41,9 +41,10 @@ missing-value handling, and coordinate frames). System-specific rules:
   estimates. The primary's values and the SBDB 617 orbit (solution 87) are
   pinned in `src/sim/constants.h`.
 - `major` marks moons with a measured GM of at least 2 km³/s² (about 3×10¹⁹ kg):
-  the Galilean moons, Saturn's seven rounded moons (Mimas, the smallest, has
-  2.5), Uranus's five and Triton. The Jovian file implies it for the Galilean
-  group. The tool re-derives the set from the data and rejects any change.
+  the Galilean moons (4), Saturn's seven rounded moons (Mimas, the smallest, has
+  2.5), Uranus's five, Triton, and Pluto's Charon (18 major moons in all). The
+  Jovian file implies it for the Galilean group. The tool re-derives the set
+  from the data and rejects any change.
 
 Phases are mutually consistent only within one ephemeris solution; the mixed
 epochs are never presented as a dated snapshot.
