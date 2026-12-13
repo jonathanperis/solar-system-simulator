@@ -250,9 +250,17 @@ test('the dock keeps one row on portrait tablets, and phones read one value per 
   await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Pan', { timeout: 30000 });
   for (const width of [768, 820, 1024]) {
     await page.setViewportSize({ width, height: 1024 });
-    const rows = await page.locator('.dock button:visible, .dock select:visible, .dock input:visible')
-      .evaluateAll(elements => new Set(elements.map(element => Math.round(element.getBoundingClientRect().top))).size);
-    expect(rows, `dock rows at ${width}px`).toBe(1);
+    // Compare vertical midpoints rather than top edges: native range sliders
+    // can be shorter than buttons while remaining centred on the same single row.
+    const spread = await page.locator('.dock button:visible, .dock select:visible, .dock input:visible')
+      .evaluateAll(elements => {
+        const mids = elements.map(element => {
+          const rect = element.getBoundingClientRect();
+          return (rect.top + rect.bottom) / 2;
+        });
+        return Math.max(...mids) - Math.min(...mids);
+      });
+    expect(spread, `dock row vertical spread at ${width}px`).toBeLessThanOrEqual(6);
   }
   await page.setViewportSize({ width: 390, height: 844 });
   // Each reading sits on one line beside its label.
