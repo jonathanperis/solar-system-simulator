@@ -9,8 +9,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* Largest accepted edge in pixels; the bundled maps are at most 4096 wide. */
+/* Largest accepted edge and total pixel count; the bundled maps are at most
+ * 4096 x 2048 (8.4 M pixels), so 16 M pixels gives headroom while refusing
+ * 8192 x 8192 decompression bombs before stb allocates pixel buffers. */
 #define RENDER_IMAGE_MAX_EDGE 8192
+#define RENDER_IMAGE_MAX_PIXELS 16777216u
 
 typedef struct DecodedImage {
     unsigned char *pixels; /* row-major, top row first, `channels` bytes per pixel */

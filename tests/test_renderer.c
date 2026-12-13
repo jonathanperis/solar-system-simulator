@@ -12,8 +12,13 @@
 #include "sim/lessons.h"
 #include "sim/scene_epoch.h"
 #include "sim/solar_system.h"
-#include "sim/solar_system.h"
 #include "render/render_scale.h"
+
+_Static_assert(sizeof(((RenderResources *)0)->dot) == sizeof(Texture2D), "dot texture slot");
+_Static_assert(sizeof(((RenderFrameCache *)0)->corot_ref) == SOLAR_SYSTEM_BODY_CAPACITY * sizeof(int), "corot_ref size");
+_Static_assert(sizeof(((RenderResources *)0)->faint_star_meshes) == 8 * sizeof(Mesh), "faint star mesh array");
+_Static_assert(sizeof(((RenderResources *)0)->faint_star_counts) == 8 * sizeof(size_t), "faint star counts");
+_Static_assert(sizeof(((RenderResources *)0)->corona) == sizeof(Texture2D), "corona texture slot");
 
 static void assert_close(double actual, double expected, double epsilon)
 {
@@ -266,13 +271,11 @@ static void test_deimos_mimas_and_uranian_moons_use_honest_albedo_colors(void)
         assert(!(uc[k].r == LIGHTGRAY.r && uc[k].g == LIGHTGRAY.g && uc[k].b == LIGHTGRAY.b));
         if (k > 0) assert(uc[k].g < uc[k - 1].g);
     }
-    assert(sizeof(((RenderResources *)0)->dot) == sizeof(Texture2D));
 }
 
 static void test_corotating_trail_frame_preserves_l4_and_falls_back_cleanly(void)
 {
     assert(RENDER_TRAILS_COROTATING == 2);
-    assert(sizeof(((RenderFrameCache *)0)->corot_ref) == SOLAR_SYSTEM_BODY_CAPACITY * sizeof(int));
 
     /* 1. Fixed star + rigid circular rotation: an L4 point stays stationary. */
     {
@@ -328,8 +331,8 @@ static void test_corotating_trail_frame_preserves_l4_and_falls_back_cleanly(void
         BodyTrails trails = body_trails_create();
         body_trails_record_system(&trails, &lagrange);
 
-        const double dt = 7200.0;
-        const int steps_per_sample = 60 * 12; /* 60 days per trail sample */
+        const double dt = 43200.0; /* 12 h Yoshida-4 step keeps the 49.3-yr L4 libration 6x faster under sanitizers */
+        const int steps_per_sample = 60 * 2; /* 60 days per trail sample */
         for (int s = 0; s < 300; ++s) { /* ~49.3 years (>4 Jupiter orbits) */
             for (int k = 0; k < steps_per_sample; ++k) {
                 physics_step_with_integrator(lagrange.bodies, lagrange.body_count, dt, PHYSICS_YOSHIDA4);
@@ -1092,6 +1095,101 @@ static void test_scale_morph_blends_sizes_and_places(void)
     renderer_set_scale_morph(RENDER_SCALE_ILLUSTRATIVE, 1.0f);
     assert(renderer_body_radius(&system.bodies[earth], RENDER_SCALE_REAL) == r_real);
     assert(vec3d_length(vec3d_sub(renderer_body_position(&system, moon, RENDER_SCALE_REAL), m_real)) < 1e-12);
+
+    /* Reverse morph (REAL -> ILLUSTRATIVE) blends radii and trail points back. */
+    BodyTrails trails = body_trails_create();
+    body_trails_record_system(&trails, &system);
+    renderer_set_scale_morph(RENDER_SCALE_REAL, 0.5f);
+    float r_rev = renderer_body_radius(&system.bodies[earth], RENDER_SCALE_ILLUSTRATIVE);
+    assert(fabsf(r_rev - r_mid) / r_mid < 1e-4f);
+    Vec3d t_mid = renderer_trail_point_position(&system, &trails, moon, 0, RENDER_SCALE_ILLUSTRATIVE);
+    Vec3d expected_mid = vec3d_scale(vec3d_add(m_real, m_ill), 0.5);
+    assert(vec3d_length(vec3d_sub(t_mid, expected_mid)) < 1e-9);
+    renderer_set_scale_morph(RENDER_SCALE_REAL, 1.0f);
+    body_trails_destroy(&trails);
+}
+
+static void test_observer_blockers_targets_labels_vectors_and_trail_window(void)
+{
+    SolarSystem system = solar_system_create_current();
+
+    /* Scale mode labels and unknown-radius magnification. */
+    assert(strcmp(renderer_scale_mode_label(RENDER_SCALE_REAL), "Real scale") == 0);
+    assert(strcmp(renderer_scale_mode_label(RENDER_SCALE_ILLUSTRATIVE), "Illustrative") == 0);
+    Body unknown = body_create_identified("Unknown", BODY_KIND_MOON, (BodyId)999999, BODY_ID_SATURN,
+        0.0, 0.0, vec3d_zero(), vec3d_zero(), false);
+    unknown.radius_quality = PHYSICAL_UNKNOWN;
+    assert(renderer_radius_magnification(&unknown, RENDER_SCALE_ILLUSTRATIVE) == 0.0);
+    assert(renderer_radius_magnification(&unknown, RENDER_SCALE_REAL) == 0.0);
+
+    /* Observer-body skip and bounds safety in renderer_draw_vectors (safe without GL context). */
+    renderer_set_observer(3); /* Earth */
+    renderer_draw_vectors(&system, 3, RENDER_SCALE_REAL, vec3d_zero());
+    renderer_draw_vectors(&system, system.body_count, RENDER_SCALE_REAL, vec3d_zero());
+    renderer_draw_vectors(NULL, 0, RENDER_SCALE_REAL, vec3d_zero());
+    renderer_set_observer(-1);
+
+    /* Acceleration vector tip points from Earth toward the Sun. */
+    physics_compute_accelerations(system.bodies, system.body_count);
+    Vec3d earth_pos = renderer_body_position(&system, 3, RENDER_SCALE_ILLUSTRATIVE);
+    Vec3d sun_pos = renderer_body_position(&system, 0, RENDER_SCALE_ILLUSTRATIVE);
+    Vec3d acc_tip = renderer_vector_tip(&system, 3, RENDER_SCALE_ILLUSTRATIVE, true);
+    Vec3d acc_dir = vec3d_sub(acc_tip, earth_pos);
+    Vec3d to_sun = vec3d_sub(sun_pos, earth_pos);
+    assert(vec3d_dot(acc_dir, to_sun) / (vec3d_length(acc_dir) * vec3d_length(to_sun)) > 0.99);
+
+    /* Blockers, caption bottom, pixel scale, and empty click target picking. */
+    renderer_set_pixel_scale(2.0f);
+    renderer_set_pixel_scale(0.0f); /* clamps back to 1.0 */
+    const float rects[8] = {300.0f, 700.0f, 500.0f, 80.0f, 900.0f, 100.0f, 300.0f, 200.0f};
+    renderer_set_blockers(rects, 2);
+    assert(fabsf(renderer_caption_bottom(16.0f, 250.0f, 760.0f) - 760.0f) < 1e-4f);
+    assert(fabsf(renderer_caption_bottom(16.0f, 400.0f, 760.0f) - 700.0f) < 1e-4f);
+    renderer_set_caption_box(16.0f, 650.0f, 200.0f, 30.0f);
+    renderer_set_blockers(NULL, 0);
+    renderer_set_caption_box(0.0f, 0.0f, 0.0f, 0.0f);
+    assert(renderer_pick_target((Vector2){100.0f, 100.0f}) == -1);
+
+    /* Navigation neighbor skips unknown-radius moons in family scenes. */
+    static SolarSystem jup_family;
+    assert(solar_system_create_family(BODY_ID_JUPITER, &jup_family));
+    int jup = -1;
+    for (size_t i = 0; i < jup_family.body_count; ++i)
+        if (jup_family.bodies[i].id == BODY_ID_JUPITER) { jup = (int)i; break; }
+    assert(jup >= 0);
+    int child = renderer_navigation_neighbor(&jup_family, (size_t)jup, RENDER_NAV_DOWN);
+    assert(child >= 0 && jup_family.bodies[child].radius_quality != PHYSICAL_UNKNOWN);
+    int cur = child;
+    for (int step = 0; step < 30; ++step) {
+        cur = renderer_navigation_neighbor(&jup_family, (size_t)cur, RENDER_NAV_NEXT);
+        assert(cur >= 0 && jup_family.bodies[cur].radius_quality != PHYSICAL_UNKNOWN);
+    }
+
+    /* trail_path_pixels window (A97): measuring only [first .. point_count)
+     * over 1.5 orbits is drastically shorter than measuring 20 full orbits. */
+    SolarSystem orbit_sys = solar_system_create_sun_only();
+    Body moon = body_create_identified("FastMoon", BODY_KIND_MOON, (BodyId)501, BODY_ID_SUN,
+        1e20, 1e6, (Vec3d){1e10, 0.0, 0.0}, (Vec3d){0.0, 0.0, 1e4}, false);
+    assert(solar_system_append(&orbit_sys, &moon));
+    BodyTrails trails = body_trails_create();
+    const double pi = acos(-1.0);
+    for (int k = 0; k < 400; ++k) { /* 20 orbits at 20 samples/orbit */
+        double angle = 2.0 * pi * (double)k / 20.0;
+        orbit_sys.bodies[1].position_m = (Vec3d){1e10 * cos(angle), 0.0, -1e10 * sin(angle)};
+        orbit_sys.elapsed_seconds = (double)k * 300.0;
+        body_trails_record_system(&trails, &orbit_sys);
+    }
+    RenderFrameCache cache;
+    renderer_frame_cache_build(&cache, &orbit_sys, RENDER_SCALE_REAL);
+    Camera3D cam = {.position = {0, 20, 20}, .target = {0, 0, 0}, .up = {0, 1, 0}, .fovy = 45.0f, .projection = CAMERA_PERSPECTIVE};
+    size_t total = body_trails_point_count(&trails, 1);
+    size_t window = 30; /* 1.5 orbits */
+    double full_px = renderer_trail_window_pixels(&cache, &orbit_sys, &trails, 1, 0, total,
+        RENDER_SCALE_REAL, RENDER_TRAILS_PARENT, vec3d_zero(), cam, 720.0);
+    double win_px = renderer_trail_window_pixels(&cache, &orbit_sys, &trails, 1, total - window, window,
+        RENDER_SCALE_REAL, RENDER_TRAILS_PARENT, vec3d_zero(), cam, 720.0);
+    assert(full_px > 0.0 && win_px > 0.0 && win_px < full_px * 0.25);
+    body_trails_destroy(&trails);
 }
 
 static void test_vesta_relief_and_icy_sheen_mapping(void)
@@ -1110,18 +1208,13 @@ static void test_vesta_relief_and_icy_sheen_mapping(void)
 
 static void test_faint_star_loader_validation_and_chunk_slicing(void)
 {
-    assert(sizeof(((RenderResources *)0)->faint_star_meshes) == 8 * sizeof(Mesh));
-    assert(sizeof(((RenderResources *)0)->faint_star_mesh_counts) == 8 * sizeof(int));
-    assert(sizeof(((RenderResources *)0)->faint_star_counts) == 8 * sizeof(size_t));
-    assert(sizeof(((RenderResources *)0)->corona) == sizeof(Texture2D));
-
     /* Reject malformed headers/payloads cleanly. */
     unsigned char bad[16] = {'B', 'A', 'D', '!', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     size_t count = 99;
     assert(!render_faint_stars_header(bad, sizeof(bad), RENDER_FAINT_STAR_CAPACITY, &count));
-    unsigned char empty[8] = {'S', 'S', 'T', 'F', 0, 0, 0, 0};
+    unsigned char empty[8] = {'S', 'S', 'T', '2', 0, 0, 0, 0};
     assert(!render_faint_stars_header(empty, sizeof(empty), RENDER_FAINT_STAR_CAPACITY, &count));
-    unsigned char truncated[12] = {'S', 'S', 'T', 'F', 1, 0, 0, 0, 0, 0, 0, 0};
+    unsigned char truncated[12] = {'S', 'S', 'T', '2', 1, 0, 0, 0, 0, 0, 0, 0};
     assert(!render_faint_stars_header(truncated, sizeof(truncated), RENDER_FAINT_STAR_CAPACITY, &count));
 
     /* Only draw faint stars when fovy < 15 deg; slice matches chunk boundaries. */
@@ -1142,6 +1235,7 @@ int main(void)
     test_vesta_relief_and_icy_sheen_mapping();
     test_faint_star_loader_validation_and_chunk_slicing();
     test_scale_morph_blends_sizes_and_places();
+    test_observer_blockers_targets_labels_vectors_and_trail_window();
     test_navigation_neighbors_hop_through_the_family_tree();
     test_charon_casts_no_shadow_on_pluto_in_2026();
     test_illustrative_saturn_moons_stay_outside_the_drawn_rings();

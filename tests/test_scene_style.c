@@ -811,10 +811,34 @@ static void test_belt_sample_decodes_and_matches_the_atlas_conic(void)
         belt += bodies[k].kind == RENDER_BELT_MAIN && bodies[k].a_au > 2.1f && bodies[k].a_au < 3.3f;
     }
     assert(trojans > 5000 && belt > 15000);
-    /* Corrupt input is refused, not half-read. */
+    /* Corrupt input and malformed records are refused, not half-read. */
     assert(render_belt_decode(bytes, 10, bodies, RENDER_BELT_CAPACITY) == 0);
+    assert(render_belt_decode(bytes, length, NULL, RENDER_BELT_CAPACITY) == 0);
+    assert(render_belt_decode(bytes, length, bodies, 10) == 0);
     bytes[0] = 'X';
     assert(render_belt_decode(bytes, length, bodies, RENDER_BELT_CAPACITY) == 0);
+    {
+        unsigned char one[32] = {0};
+        memcpy(one, "SOLBELT1", 8);
+        one[8] = 1; /* count = 1 */
+        float a_ok = 2.5f;
+        memcpy(one + 16, &a_ok, sizeof(a_ok));
+        one[16 + 14] = RENDER_BELT_MAIN;
+        RenderBeltBody out1[1];
+        assert(render_belt_decode(one, sizeof(one), out1, 1) == 1);
+        /* a <= 0, NaN a, e >= 1 (65535 -> 1.0), invalid kind > MARS_CROSSER. */
+        float a_zero = 0.0f, a_nan = NAN;
+        memcpy(one + 16, &a_zero, sizeof(a_zero));
+        assert(render_belt_decode(one, sizeof(one), out1, 1) == 0);
+        memcpy(one + 16, &a_nan, sizeof(a_nan));
+        assert(render_belt_decode(one, sizeof(one), out1, 1) == 0);
+        memcpy(one + 16, &a_ok, sizeof(a_ok));
+        one[16 + 4] = 0xff; one[16 + 5] = 0xff; /* e == 1.0 */
+        assert(render_belt_decode(one, sizeof(one), out1, 1) == 0);
+        one[16 + 4] = 0; one[16 + 5] = 0;
+        one[16 + 14] = (unsigned char)(RENDER_BELT_MARS_CROSSER + 1);
+        assert(render_belt_decode(one, sizeof(one), out1, 1) == 0);
+    }
 
     /* 588 Achilles from the atlas, propagated 0 and 3,000 days. */
     const double q = 4.443339755266702, e = 0.148117524873686, inc = 10.31507282705955;
@@ -838,6 +862,7 @@ static void test_belt_sample_decodes_and_matches_the_atlas_conic(void)
 static void test_ring_strips_follow_the_ring_tables(void)
 {
     static unsigned char strip[RENDER_RING_STRIP_WIDTH * 4], wide[RENDER_RING_ILLUSTRATIVE_WIDTH * 4];
+    int checked = 0;
     for (size_t s = 0; s < RENDER_RING_SYSTEM_COUNT; ++s) {
         const RenderRingSystem *system = render_ring_system_at(s);
         assert(render_ring_system(system->planet) == system);
@@ -849,8 +874,12 @@ static void test_ring_strips_follow_the_ring_tables(void)
             assert(r->radius_m - r->width_m / 2 >= system->inner_m - 1 && r->radius_m + r->width_m / 2 <= system->outer_m + 1);
             expected += r->width_m * (1 - exp(-r->optical_depth));
         }
-        /* Rings fainter than one 8-bit step per texel round away entirely. */
-        if (expected / (system->outer_m - system->inner_m) > 0.01) assert(fabs(sum - expected) / expected < 0.03);
+        /* Rings fainter than one 8-bit step (~0.0039) per texel round away;
+         * Uranus (~0.0058) must clear this bar and conserve integrated opacity. */
+        if (expected / (system->outer_m - system->inner_m) > 0.004) {
+            assert(fabs(sum - expected) / expected < 0.03);
+            ++checked;
+        }
         render_ring_strip_illustrative(system, wide);
         double coarse = (system->outer_m - system->inner_m) / RENDER_RING_ILLUSTRATIVE_WIDTH;
         for (size_t k = 0; k < system->count; ++k) {
@@ -858,6 +887,7 @@ static void test_ring_strips_follow_the_ring_tables(void)
             assert(wide[x * 4 + 3] > 0);
         }
     }
+    assert(checked > 0);
     assert(render_ring_system(BODY_ID_SATURN) == NULL && render_ring_system(BODY_ID_EARTH) == NULL);
     /* Backlit glow (A127): Jupiter's dust rings glow most, Uranus's least. */
     assert(render_ring_system(BODY_ID_JUPITER)->dust_fraction > render_ring_system(BODY_ID_NEPTUNE)->dust_fraction);
@@ -913,7 +943,14 @@ static void test_scale_bar_picks_a_round_distance(void)
         assert(render_scale_bar(mpp, 120, &bar));
         assert(bar.pixels <= 120 + 1e-9 && bar.pixels >= 120 * 0.4);
     }
+    /* Meter format (< 1 km) and 0.1 AU format. */
+    assert(render_scale_bar(5.0, 120, &bar) && strcmp(bar.label, "500 m") == 0);
+    assert(render_scale_bar(3e8, 120, &bar) && strcmp(bar.label, "0.2 AU") == 0);
+    assert(render_scale_bar(2.5e8, 120, &bar) && strcmp(bar.label, "0.2 AU") == 0);
+    assert(render_scale_bar(1.7e8, 180, &bar) && strcmp(bar.label, "0.2 AU") == 0);
     assert(!render_scale_bar(0, 120, &bar) && !render_scale_bar(1e3, 0, &bar));
+    assert(!render_scale_bar(1e3, INFINITY, &bar) && !render_scale_bar(1e3, NAN, &bar));
+    assert(!render_scale_bar(1e308, 1e10, &bar) && !render_scale_bar(1e3, 120, NULL));
 }
 
 /* Constellation lines (SPEC A124): every endpoint is a unit direction in
@@ -990,56 +1027,102 @@ static void write_le_u32(unsigned char *p, unsigned long v)
     p[3] = (unsigned char)((v >> 24) & 0xffu);
 }
 
+static void write_le_u24(unsigned char *p, unsigned long v)
+{
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+    p[2] = (unsigned char)((v >> 16) & 0xffu);
+}
+
+static void write_le_i24(unsigned char *p, long v)
+{
+    unsigned long u = (unsigned long)v & 0xfffffful;
+    write_le_u24(p, u);
+}
+
 static void test_faint_star_binary_format_and_chunking(void)
 {
-    unsigned char buf[8 + 3 * 8];
+    /* SST2: 24-bit fixed-point RA/Dec (0.077" / 0.039" precision). */
+    unsigned char v2[8 + 3 * 10];
+    memcpy(v2, "SST2", 4);
+    write_le_u32(v2 + 4, 3);
+    /* Star 0: RA 0, Dec +90, mag 6.15, B-V 0.0 */
+    write_le_u24(v2 + 8, 0);
+    write_le_i24(v2 + 11, 8388607);
+    write_le_u16(v2 + 14, 615);
+    write_le_u16(v2 + 16, 0);
+    /* Star 1: RA 90.1234 deg, Dec -12.3456 deg, mag 7.00, B-V +0.65 */
+    unsigned long ra1 = (unsigned long)llround(90.1234 / 360.0 * 16777215.0);
+    long dec1 = llround(-12.3456 / 90.0 * 8388607.0);
+    write_le_u24(v2 + 18, ra1);
+    write_le_i24(v2 + 21, dec1);
+    write_le_u16(v2 + 24, 700);
+    write_le_u16(v2 + 26, 650);
+    /* Star 2: RA 180, Dec -90, mag 7.95, B-V -0.25 */
+    write_le_u24(v2 + 28, 8388608);
+    write_le_i24(v2 + 31, -8388607);
+    write_le_u16(v2 + 34, 795);
+    write_le_u16(v2 + 36, (unsigned)(unsigned short)(-250));
+
+    size_t count = 0;
+    assert(render_faint_stars_header(v2, sizeof(v2), RENDER_FAINT_STAR_CAPACITY, &count) && count == 3);
+    assert(!render_faint_stars_header(v2, sizeof(v2) - 1, RENDER_FAINT_STAR_CAPACITY, &count));
+    assert(!render_faint_stars_header(v2, sizeof(v2), 2, &count));
+    assert(!render_faint_stars_header(NULL, sizeof(v2), RENDER_FAINT_STAR_CAPACITY, &count));
+
+    RenderFaintStar stars[3];
+    assert(render_faint_stars_decode(v2, sizeof(v2), NULL, 3) == 0);
+    assert(render_faint_stars_decode(v2, sizeof(v2), stars, 3) == 3);
+    Vec3d e0 = orbit_icrf_direction(0.0, 90.0);
+    Vec3d e1 = orbit_icrf_direction(90.1234, -12.3456);
+    Vec3d e2 = orbit_icrf_direction(180.0, -90.0);
+    assert(vec3d_dot(stars[0].direction, e0) > 0.999999999);
+    /* 24-bit RA/Dec lands within 0.1 arcsec (< 5e-7 rad) of true direction. */
+    assert(angle_degrees(stars[1].direction, e1) * 3600.0 < 0.1);
+    assert(vec3d_dot(stars[2].direction, e2) > 0.999999999);
+    assert(fabsf(stars[0].magnitude - 6.15f) < 1e-4f && stars[0].mag_centi == 615);
+    assert(fabsf(stars[1].magnitude - 7.00f) < 1e-4f && fabsf(stars[1].bv - 0.65f) < 1e-4f);
+    assert(fabsf(stars[2].magnitude - 7.95f) < 1e-4f && fabsf(stars[2].bv + 0.25f) < 1e-4f);
+
+    /* Reject bad magic, zero count, dec = -8388608, mag <= 600, out-of-range mag/bv, non-monotonic. */
+    v2[0] = 'X';
+    assert(!render_faint_stars_header(v2, sizeof(v2), RENDER_FAINT_STAR_CAPACITY, &count));
+    assert(render_faint_stars_decode(v2, sizeof(v2), stars, 3) == 0);
+    v2[0] = 'S';
+    write_le_i24(v2 + 11, -8388608);
+    assert(render_faint_stars_decode(v2, sizeof(v2), stars, 3) == 0);
+    write_le_i24(v2 + 11, 8388607);
+    write_le_u16(v2 + 14, 600); /* <= 600 rejected */
+    assert(render_faint_stars_decode(v2, sizeof(v2), stars, 3) == 0);
+    write_le_u16(v2 + 14, 615);
+    write_le_u16(v2 + 24, 610); /* breaks brightest-first order */
+    assert(render_faint_stars_decode(v2, sizeof(v2), stars, 3) == 0);
+    write_le_u16(v2 + 24, 700);
+    write_le_u16(v2 + 34, 850); /* > 8.00 */
+    assert(render_faint_stars_decode(v2, sizeof(v2), stars, 3) == 0);
+    write_le_u16(v2 + 34, 795);
+    write_le_u16(v2 + 36, 5001); /* bv > 5.0 */
+    assert(render_faint_stars_decode(v2, sizeof(v2), stars, 3) == 0);
+    write_le_u32(v2 + 4, 0);
+    assert(!render_faint_stars_header(v2, 8, RENDER_FAINT_STAR_CAPACITY, &count));
+
+    /* Legacy SSTF 16-bit format still decodes and rejects dec = -32768. */
+    unsigned char buf[8 + 2 * 8];
     memcpy(buf, "SSTF", 4);
-    write_le_u32(buf + 4, 3);
-    /* Star 0: RA 0, Dec +90 (+Y in simulation axes), mag 6.15, B-V 0.0 */
+    write_le_u32(buf + 4, 2);
     write_le_u16(buf + 8, 0);
     write_le_u16(buf + 10, 32767);
     write_le_u16(buf + 12, 615);
     write_le_u16(buf + 14, 0);
-    /* Star 1: RA 90, Dec 0 (ICRF (0,1,0) -> sim (0,0,-1)), mag 7.00, B-V +0.65 */
     write_le_u16(buf + 16, 16384);
     write_le_u16(buf + 18, 0);
     write_le_u16(buf + 20, 700);
     write_le_u16(buf + 22, 650);
-    /* Star 2: RA 180, Dec -90 (-Y in sim), mag 7.95, B-V -0.25 */
-    write_le_u16(buf + 24, 32768);
-    write_le_u16(buf + 26, (unsigned)(unsigned short)(-32767));
-    write_le_u16(buf + 28, 795);
-    write_le_u16(buf + 30, (unsigned)(unsigned short)(-250));
+    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 2) == 2);
+    write_le_u16(buf + 10, 0x8000u); /* -32768 rejected */
+    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 2) == 0);
 
-    size_t count = 0;
-    assert(render_faint_stars_header(buf, sizeof(buf), RENDER_FAINT_STAR_CAPACITY, &count) && count == 3);
-    assert(!render_faint_stars_header(buf, sizeof(buf) - 1, RENDER_FAINT_STAR_CAPACITY, &count));
-    assert(!render_faint_stars_header(buf, sizeof(buf), 2, &count));
-    assert(!render_faint_stars_header(NULL, sizeof(buf), RENDER_FAINT_STAR_CAPACITY, &count));
-
-    RenderFaintStar stars[3];
-    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 3) == 3);
-    Vec3d e0 = orbit_icrf_direction(0.0, 90.0);
-    Vec3d e1 = orbit_icrf_direction(16384.0 * (360.0 / 65535.0), 0.0);
-    Vec3d e2 = orbit_icrf_direction(32768.0 * (360.0 / 65535.0), -90.0);
-    assert(vec3d_dot(stars[0].direction, e0) > 0.999999 && fabsf(stars[0].magnitude - 6.15f) < 1e-4f && stars[0].mag_centi == 615);
-    assert(vec3d_dot(stars[1].direction, e1) > 0.999999 && fabsf(stars[1].magnitude - 7.00f) < 1e-4f && fabsf(stars[1].bv - 0.65f) < 1e-4f);
-    assert(vec3d_dot(stars[2].direction, e2) > 0.999999 && fabsf(stars[2].magnitude - 7.95f) < 1e-4f && fabsf(stars[2].bv + 0.25f) < 1e-4f);
-
-    /* Reject bad magic, zero count, non-monotonic magnitude, out-of-range mag. */
-    buf[0] = 'X';
-    assert(!render_faint_stars_header(buf, sizeof(buf), RENDER_FAINT_STAR_CAPACITY, &count));
-    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 3) == 0);
-    buf[0] = 'S';
-    write_le_u16(buf + 20, 610); /* 6.10 < 6.15 breaks brightest-first order */
-    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 3) == 0);
-    write_le_u16(buf + 20, 700);
-    write_le_u16(buf + 28, 850); /* > 8.00 */
-    assert(render_faint_stars_decode(buf, sizeof(buf), stars, 3) == 0);
-    write_le_u32(buf + 4, 0);
-    assert(!render_faint_stars_header(buf, 8, RENDER_FAINT_STAR_CAPACITY, &count));
-
-    /* Chunking keeps every mesh <= 16,000 quads (<= 64,000 vertices). */
+    /* Chunking keeps every mesh <= 16,000 quads (<= 64,000 vertices) and resists overflow. */
     size_t chunks[RENDER_FAINT_STAR_MAX_CHUNKS] = {0};
     assert(render_faint_star_chunks(0, RENDER_FAINT_STAR_CHUNK_CAPACITY, chunks, RENDER_FAINT_STAR_MAX_CHUNKS) == 0);
     assert(render_faint_star_chunks(16000, RENDER_FAINT_STAR_CHUNK_CAPACITY, chunks, RENDER_FAINT_STAR_MAX_CHUNKS) == 1);
@@ -1050,6 +1133,7 @@ static void test_faint_star_binary_format_and_chunking(void)
     assert(chunks[0] == 16000 && chunks[1] == 16000 && chunks[2] == 4367);
     assert(render_faint_star_chunks(RENDER_FAINT_STAR_CAPACITY + 1, RENDER_FAINT_STAR_CHUNK_CAPACITY, chunks,
         RENDER_FAINT_STAR_MAX_CHUNKS) == 0);
+    assert(render_faint_star_chunks(SIZE_MAX, SIZE_MAX / 2, chunks, 4) == 3);
 
     /* Magnitude slicing across sorted faint stars. */
     const short mags[4] = {605, 650, 725, 800};
@@ -1058,7 +1142,7 @@ static void test_faint_star_binary_format_and_chunking(void)
     assert(render_faint_star_draw_count(mags, 4, 7.25) == 3);
     assert(render_faint_star_draw_count(mags, 4, 8.0) == 4);
 
-    /* Verify the pinned asset on disk if present. */
+    /* Verify the pinned SST2 asset on disk. */
     FILE *asset = fopen("assets/sky/stars_faint.bin", "rb");
     assert(asset);
     fseek(asset, 0, SEEK_END);
@@ -1068,17 +1152,37 @@ static void test_faint_star_binary_format_and_chunking(void)
     unsigned char *raw = malloc((size_t)len);
     assert(raw && fread(raw, 1, (size_t)len, asset) == (size_t)len);
     fclose(asset);
+    assert(memcmp(raw, "SST2", 4) == 0);
     assert(render_faint_stars_header(raw, (size_t)len, RENDER_FAINT_STAR_CAPACITY, &count));
     assert(count > 20000 && count <= RENDER_FAINT_STAR_CAPACITY);
     RenderFaintStar *decoded = malloc(count * sizeof(*decoded));
     assert(decoded && render_faint_stars_decode(raw, (size_t)len, decoded, count) == count);
     for (size_t k = 0; k < count; ++k) {
         assert(fabs(vec3d_length(decoded[k].direction) - 1.0) < 1e-6);
-        assert(decoded[k].magnitude >= 6.0f && decoded[k].magnitude <= 8.0f);
+        assert(decoded[k].magnitude > 6.0f && decoded[k].magnitude <= 8.0f);
         if (k > 0) assert(decoded[k].mag_centi >= decoded[k - 1].mag_centi);
     }
     free(decoded);
     free(raw);
+}
+
+static void test_mesh_16bit_overflow_and_frustum_guards(void)
+{
+    float dummy_f[16];
+    unsigned short dummy_i[16];
+    /* 16-bit vertex overflow (> 65535) and NULL guards. */
+    assert(!render_build_sphere(260, 260, dummy_f, dummy_f, dummy_f, dummy_i));
+    assert(!render_build_sphere(16, 8, NULL, dummy_f, dummy_f, dummy_i));
+    assert(!render_build_ring(40000, 1.2f, 2.4f, dummy_f, dummy_f, dummy_f, dummy_i));
+    assert(!render_build_ring(16, 1.2f, 2.4f, NULL, dummy_f, dummy_f, dummy_i));
+
+    /* Degenerate frustum inputs must produce finite normals, never NaN. */
+    RenderFrustum f0 = render_frustum((Vec3d){0, 0, 0}, (Vec3d){0, 0, 0}, (Vec3d){0, 1, 0}, 45.0, 0.0, 0.05);
+    RenderFrustum f1 = render_frustum((Vec3d){0, 0, 0}, (Vec3d){0, 1, 0}, (Vec3d){0, 1, 0}, NAN, INFINITY, -1.0);
+    for (int k = 0; k < 4; ++k) {
+        assert(isfinite(f0.normal[k].x) && isfinite(f0.normal[k].y) && isfinite(f0.normal[k].z));
+        assert(isfinite(f1.normal[k].x) && isfinite(f1.normal[k].y) && isfinite(f1.normal[k].z));
+    }
 }
 
 static void test_sun_corona_glare_size_and_icy_sheen(void)
@@ -1120,6 +1224,7 @@ static void test_sun_corona_glare_size_and_icy_sheen(void)
 int main(void)
 {
     test_faint_star_binary_format_and_chunking();
+    test_mesh_16bit_overflow_and_frustum_guards();
     test_sun_corona_glare_size_and_icy_sheen();
     test_trails_about_a_parent_keep_the_last_orbits();
     test_captions_clear_page_panels_they_would_cross();

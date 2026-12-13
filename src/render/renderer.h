@@ -28,8 +28,8 @@ typedef struct RenderSystemFrame {
  * Every texture is optional: a missing map falls back to a lit body colour. */
 typedef struct RenderResources {
     Shader shader;
-    int loc_mode, loc_light_dir, loc_view_pos, loc_atmosphere, loc_night_lights;
-    int loc_body_center, loc_body_radius, loc_ring_normal, loc_ring_radii, loc_ring_shadow, loc_ring_dust;
+    int loc_mode, loc_light_dir, loc_view_local, loc_atmosphere, loc_night_lights;
+    int loc_body_radius, loc_ring_normal, loc_ring_radii, loc_ring_shadow, loc_ring_dust;
     int loc_occluders, loc_occluder_count, loc_sun_radius;
     int loc_shine, loc_shine_color, loc_cloud_shadow, loc_relief, loc_ice_sheen; /* A161, A162, A164, C9 */
     /* Small-body cloud (A121): its own point shader and up to
@@ -46,7 +46,6 @@ typedef struct RenderResources {
     int loc_star_eye, loc_star_radius, loc_star_viewport, loc_star_pixel_scale, loc_star_gain;
     Mesh star_mesh;
     Mesh faint_star_meshes[8];
-    int faint_star_mesh_counts[8];
     size_t faint_star_counts[8];
     int faint_star_mesh_num;
     size_t faint_star_total;
@@ -63,6 +62,7 @@ typedef struct RenderResources {
     Texture2D white, glow, corona, dot;
     Font label_font;
     bool label_font_ready;
+    int max_texture_size;
     bool ready;
 } RenderResources;
 
@@ -131,6 +131,11 @@ double renderer_radius_magnification(const Body *body, RenderScaleMode mode);
 void renderer_draw_vectors(const SolarSystem *system, size_t selected, RenderScaleMode mode, Vec3d origin);
 size_t renderer_trail_sample_stride(size_t point_count);
 size_t renderer_trail_draw_segment_count(size_t point_count);
+/* Approximate on-screen path length (pixels) of a trail's drawn window
+ * [first, first + shown), used by A97 adaptive trail stride. */
+double renderer_trail_window_pixels(const RenderFrameCache *cache, const SolarSystem *system,
+    const BodyTrails *trails, size_t body_index, size_t first, size_t shown, RenderScaleMode mode,
+    RenderTrailFrame frame, Vec3d origin, Camera3D camera, double viewport_height);
 /* Scale morph (SPEC A125): blend drawing in the other mode from `from`'s
  * sizes and places; progress 1 (the default) ends it. */
 void renderer_set_scale_morph(RenderScaleMode from, float progress);

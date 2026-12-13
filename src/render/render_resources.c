@@ -7,6 +7,12 @@
 #include <rlgl.h>
 #include <string.h>
 
+#if defined(PLATFORM_WEB) || defined(GRAPHICS_API_OPENGL_ES2)
+#include <GLES2/gl2.h>
+#elif !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 #include "../sim/constants.h"
 #include "image_decode.h"
 #include "render_scale.h"
@@ -27,12 +33,14 @@
 #define SHADER_HEADER_VS "#version 100\n#define IN attribute\n#define OUT varying\n"
 /* WebGL 1 fragment shaders default to no float precision; use highp where the
  * GPU offers it (shadow and glint maths in small real-scale units needs it)
- * and fall back to mediump elsewhere. */
-#define SHADER_HEADER_FS "#version 100\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n#define IN varying\n#define TEX texture2D\n#define FRAG_COLOR gl_FragColor\n"
+ * and fall back to mediump elsewhere. EPS_SMALL stays strictly above fp16
+ * minimum normal (6.1e-5) on mediump-only GPUs so denominators never flush
+ * to zero and cause 0/0 NaNs. */
+#define SHADER_HEADER_FS "#version 100\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#define EPS_SMALL 1e-6\n#else\nprecision mediump float;\n#define EPS_SMALL 1e-4\n#endif\n#define IN varying\n#define TEX texture2D\n#define FRAG_COLOR gl_FragColor\n"
 #define SHADER_OUTPUT ""
 #else
 #define SHADER_HEADER_VS "#version 330\n#define IN in\n#define OUT out\n"
-#define SHADER_HEADER_FS "#version 330\n#define IN in\n#define TEX texture\n#define FRAG_COLOR finalColor\n"
+#define SHADER_HEADER_FS "#version 330\n#define EPS_SMALL 1e-6\n#define IN in\n#define TEX texture\n#define FRAG_COLOR finalColor\n"
 #define SHADER_OUTPUT "out vec4 finalColor;\n"
 #endif
 
@@ -45,11 +53,14 @@ static const char vertex_shader[] = SHADER_HEADER_VS
     "uniform mat4 matNormal;\n"
     "OUT vec2 fragTexCoord;\n"
     "OUT vec3 fragNormal;\n"
-    "OUT vec3 fragPosition;\n"
+    "OUT vec3 fragLocal;\n"
     "void main() {\n"
     "    fragTexCoord = vertexTexCoord;\n"
     "    fragNormal = normalize(vec3(matNormal * vec4(vertexNormal, 0.0)));\n"
-    "    fragPosition = vec3(matModel * vec4(vertexPosition, 1.0));\n"
+    /* Body-local world-oriented displacement (rotation + scale, no translation)
+     * keeps shadow and view maths near (0,0,0) with full float32 precision even
+     * for distant outer planets in Real Scale and View from Earth. */
+    "    fragLocal = (matModel * vec4(vertexPosition, 0.0)).xyz;\n"
     "    gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
     "}\n";
 
@@ -62,23 +73,22 @@ static const char vertex_shader[] = SHADER_HEADER_VS
 static const char fragment_shader[] = SHADER_HEADER_FS
     "IN vec2 fragTexCoord;\n"
     "IN vec3 fragNormal;\n"
-    "IN vec3 fragPosition;\n"
+    "IN vec3 fragLocal;\n"
     "uniform sampler2D texture0;\n"   /* surface map (white when absent) */
-    "uniform sampler2D texture1;\n"   /* Earth's city lights */
+    "uniform sampler2D texture1;\n"   /* Earth's city lights or relief normal map */
     "uniform vec4 colDiffuse;\n"      /* tint: the body colour when untextured */
     "uniform float mode;\n"
     "uniform vec3 lightDir;\n"        /* unit vector from the body toward the Sun */
-    "uniform vec3 viewPos;\n"
+    "uniform vec3 viewLocal;\n"       /* camera position relative to body centre (world units) */
     "uniform vec4 atmosphere;\n"      /* rim tint (rgb) and strength (a) */
     "uniform float nightLights;\n"    /* 1 = Earth: city lights and ocean glint */
-    "uniform sampler2D texture2;\n"   /* Saturn's ring opacity strip, for ring shadows */
-    "uniform float ringShadow;\n"     /* 1 = Saturn or its rings: cast/receive shadows */
-    "uniform vec3 bodyCenter;\n"      /* Saturn's centre and drawn radius (world units) */
-    "uniform float bodyRadius;\n"
-    "uniform vec3 ringNormal;\n"      /* Saturn's pole: the ring plane's normal */
-    "uniform vec2 ringRadii;\n"       /* ring inner/outer edge in Saturn radii */
+    "uniform sampler2D texture2;\n"   /* Saturn's ring opacity strip or Earth's cloud map */
+    "uniform float ringShadow;\n"     /* 1 = cast/receive ring shadows */
+    "uniform float bodyRadius;\n"     /* drawn radius (world units) */
+    "uniform vec3 ringNormal;\n"      /* body pole: the ring plane's normal */
+    "uniform vec2 ringRadii;\n"       /* ring inner/outer edge in planet radii */
     "uniform float ringDust;\n"       /* rings' dust fraction: forward-scattering glow (A127) */
-    "uniform vec4 occluders[4];\n"    /* eclipse casters: centre (xyz) and drawn radius (w) */
+    "uniform vec4 occluders[4];\n"    /* eclipse casters: body-relative offset (xyz) and drawn radius (w) */
     "uniform float occluderCount;\n"
     "uniform float sunRadius;\n"      /* the Sun's angular radius from this body, radians */
     "uniform vec4 shine;\n"           /* one-bounce light: unit direction to its source (xyz), exposure (w) */
@@ -89,10 +99,11 @@ static const char fragment_shader[] = SHADER_HEADER_FS
     SHADER_OUTPUT
     "vec3 toLinear(vec3 c) { return pow(c, vec3(2.2)); }\n"
     "vec3 toDisplay(vec3 c) { return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)); }\n"
+    "vec3 softShoulder(vec3 c) { return mix(c, 1.0 - 0.04 / max(c - 0.6, vec3(0.2)), step(0.8, c)); }\n"
     "void main() {\n"
     "    vec4 surface = TEX(texture0, fragTexCoord) * colDiffuse;\n"
     "    vec3 n = normalize(fragNormal);\n"
-    "    vec3 v = normalize(viewPos - fragPosition);\n"
+    "    vec3 v = normalize(viewLocal - fragLocal);\n"
     /* Sky backdrop (the real sky, A117): a contrast curve with a black point
      * just above the JPEG grain between stars, then a square, so the noise
      * goes black while stars and the Milky Way's band keep their light. */
@@ -112,25 +123,28 @@ static const char fragment_shader[] = SHADER_HEADER_FS
     "        vec3 sun = vec3(1.0, 0.66, 0.30) * limb * mix(1.0, clamp(grain, 0.3, 2.0), 0.28) * 1.35;\n"
     /* Overexposed like a photograph: the centre rolls through the same soft
      * shoulder as lit bodies toward a pale yellow-white. */
-    "        sun = mix(sun, 1.0 - 0.04 / max(sun - 0.6, vec3(0.2)), step(0.8, sun));\n"
+    "        sun = softShoulder(sun);\n"
     "        FRAG_COLOR = vec4(toDisplay(sun), 1.0);\n"
     "        return;\n"
     "    }\n"
     /* Eclipses (SPEC A111): a moon's shadow on its planet, the planet's on
      * its moons. Computed before halo/clouds/lit surfaces so atmospheric rims
-     * and clouds also dim in umbra and penumbra. */
+     * and clouds also dim in umbra and penumbra; skipped on SHADE_RING. */
     "    float sunlight = 1.0;\n"
-    "    for (int k = 0; k < 4; ++k) {\n"
-    "        if (float(k) >= occluderCount) break;\n"
-    "        vec3 d = occluders[k].xyz - fragPosition;\n"
-    "        float along = dot(d, lightDir);\n"
-    "        if (along > 0.0) {\n"
-    "            float theta = sqrt(max(dot(d, d) - along * along, 0.0)) / along;\n"
-    "            float rho = occluders[k].w / along;\n"
-    "            float inner = abs(rho - sunRadius);\n"
-    "            float s = clamp((theta - inner) / max(rho + sunRadius - inner, 1e-12), 0.0, 1.0);\n"
-    "            float area = min(rho * rho / max(sunRadius * sunRadius, 1e-24), 1.0);\n"
-    "            sunlight *= 1.0 - (1.0 - s * s * (3.0 - 2.0 * s)) * area;\n"
+    "    if (mode < 2.5 || mode > 3.5) {\n"
+    "        for (int k = 0; k < 4; ++k) {\n"
+    "            if (float(k) >= occluderCount) break;\n"
+    "            vec3 d = occluders[k].xyz - fragLocal;\n"
+    "            float along = dot(d, lightDir);\n"
+    "            if (along > 0.0) {\n"
+    "                float theta = sqrt(max(dot(d, d) - along * along, 0.0)) / along;\n"
+    "                float rho = occluders[k].w / along;\n"
+    "                float inner = abs(rho - sunRadius);\n"
+    "                float s = clamp((theta - inner) / max(rho + sunRadius - inner, EPS_SMALL), 0.0, 1.0);\n"
+    "                float ratio = rho / max(sunRadius, EPS_SMALL);\n"
+    "                float area = min(ratio * ratio, 1.0);\n"
+    "                sunlight *= 1.0 - (1.0 - s * s * (3.0 - 2.0 * s)) * area;\n"
+    "            }\n"
     "        }\n"
     "    }\n"
     /* Atmospheric halo (additive shell 3.5% above the surface). mu is the
@@ -143,7 +157,7 @@ static const char fragment_shader[] = SHADER_HEADER_FS
     "        float graze = outer * outer * (1.0 - smoothstep(0.24, 0.42, mu));\n"
     "        float day = smoothstep(-0.12, 0.45, dot(n, lightDir));\n"
     "        vec3 halo = toLinear(atmosphere.rgb) * atmosphere.a * graze * day * sunlight * 0.75;\n"
-    "        halo = mix(halo, 1.0 - 0.04 / max(halo - 0.6, vec3(0.2)), step(0.8, halo));\n"
+    "        halo = softShoulder(halo);\n"
     "        FRAG_COLOR = vec4(toDisplay(halo), 1.0);\n"
     "        return;\n"
     "    }\n";
@@ -152,10 +166,11 @@ static const char fragment_shader[] = SHADER_HEADER_FS
  * second and third literal; renderer_resources_init joins them. */
 static const char fragment_shader_lit[] =
     /* Relief (A164): tilt the normal by the measured slopes in the relief
-     * map, stored in the local (east, north, up) frame. East is the pole
-     * crossed with the normal (the direction of growing longitude, as the
-     * map's u), north completes the frame. The branch is on a uniform. */
-    "    float geometric = dot(n, lightDir);\n"
+     * map, stored in the local (east, north, up) frame. Keep the unperturbed
+     * geometric normal `nGeom` for planetary atmosphere dusk/limb/rim and
+     * night-side terminator gating. The branch is on a uniform. */
+    "    vec3 nGeom = n;\n"
+    "    float geometric = dot(nGeom, lightDir);\n"
     "    if (relief > 0.5) {\n"
     "        vec3 east = cross(ringNormal, n);\n"
     "        float cosLat = length(east);\n"
@@ -168,22 +183,16 @@ static const char fragment_shader_lit[] =
     "    vec3 albedo = toLinear(surface.rgb);\n"
     "    float ndl = dot(n, lightDir);\n"
     "    float lit = clamp((ndl + 0.05) / 1.05, 0.0, 1.0);\n"
-    /* Peaks just past the terminator may catch light, but a tilted normal
-     * must not light the whole night side. */
-    "    if (relief > 0.5) lit *= smoothstep(-0.1, 0.0, geometric);\n"
     "    if (mode > 2.5) {\n" /* rings: thin ice and dust, lit from either face */
-    /* Saturn's shadow on its rings: a ring point is dark when the ray toward
-     * the Sun (P + t L, t > 0) passes closer to Saturn's centre than its
-     * radius. b < 0 means the planet lies sunward of the point; b*b removed
-     * from |d|^2 leaves the squared miss distance (Pythagoras). */
+    /* Saturn's shadow on its rings: work in planet-radius units (fragLocal /
+     * bodyRadius) so Real Scale rings stay well above mediump underflow. */
     "        float shade = 1.0;\n"
     "        if (ringShadow > 0.5) {\n"
-    "            vec3 d = fragPosition - bodyCenter;\n"
+    "            vec3 d = fragLocal / max(bodyRadius, EPS_SMALL);\n"
     "            float b = dot(d, lightDir);\n"
     "            float miss = dot(d, d) - b * b;\n"
-        "            float r2 = bodyRadius * bodyRadius;\n"
-        "            if (b < 0.0) shade = smoothstep(r2 * 0.99, r2 * 1.01, miss);\n"
-        "        }\n"
+    "            if (b < 0.0) shade = smoothstep(0.99, 1.01, miss);\n"
+    "        }\n"
     /* From the unlit face the rings shine only by light passing through:
      * dense parts (high opacity, the B ring) go dark, sparse ones (the C ring,
      * the Cassini division) glow, as in Cassini's views from the night side. */
@@ -199,8 +208,7 @@ static const char fragment_shader_lit[] =
     "        float opp = icy * 0.45 * pow(max(dot(v, lightDir), 0.0), 8.0);\n"
     "        vec3 ringAlbedo = mix(albedo, albedo * vec3(2.35, 2.22, 1.98), icy);\n"
     "        vec3 reflected = ringAlbedo * elev * shade * through * (1.0 - 0.5 * ringDust) * (1.0 + opp);\n"
-    "        vec3 ringOut = reflected + ringAlbedo * glow * shade;\n"
-    "        ringOut = mix(ringOut, 1.0 - 0.04 / max(ringOut - 0.6, vec3(0.2)), step(0.8, ringOut));\n"
+    "        vec3 ringOut = softShoulder(reflected + ringAlbedo * glow * shade);\n"
     "        FRAG_COLOR = vec4(toDisplay(ringOut), clamp(surface.a * (1.0 + glow), 0.0, 1.0));\n"
     "        return;\n"
     "    }\n"
@@ -213,24 +221,23 @@ static const char fragment_shader_lit[] =
     "        cloudColor *= mix(vec3(1.0), vec3(1.45, 0.82, 0.55), exp(-dusk * dusk) * min(atmosphere.a * 1.2, 0.8));\n"
     "        float muView = max(dot(n, v), 0.0);\n"
     "        cloudColor *= mix(1.0, 0.35 + 0.65 * sqrt(muView), min(atmosphere.a * 1.6, 0.75));\n"
-    "        cloudColor = mix(cloudColor, 1.0 - 0.04 / max(cloudColor - 0.6, vec3(0.2)), step(0.8, cloudColor));\n"
+    "        cloudColor = softShoulder(cloudColor);\n"
     "        FRAG_COLOR = vec4(toDisplay(cloudColor), surface.r * (0.12 + 0.78 * smoothstep(-0.1, 0.3, ndl)) * edge);\n"
     "        return;\n"
     "    }\n"
-    /* The rings' shadow on Saturn: follow the ray toward the Sun to the ring
-     * plane (t from the plane equation) and read the ring strip's opacity at
-     * that radius. Dense rings cast dark bands, the Cassini gap lets light by. */
-    /* The ray is followed unconditionally (with guarded divisions) and the
-     * strip sampled once: mipmapped lookups need screen-space derivatives,
-     * which are undefined inside a per-pixel branch. Only applying the
-     * shadow is conditional. Other bodies sample a white map harmlessly. */
-    "    float facing = dot(lightDir, ringNormal);\n"
-    "    float safeFacing = abs(facing) > 0.0001 ? facing : 0.0001;\n"
-    "    float t = -dot(fragPosition - bodyCenter, ringNormal) / safeFacing;\n"
-    "    float hitRadius = length(fragPosition + lightDir * t - bodyCenter) / max(bodyRadius, 0.000001);\n"
-    "    float u = (hitRadius - ringRadii.x) / max(ringRadii.y - ringRadii.x, 0.000001);\n"
-    "    float ringAlpha = TEX(texture2, vec2(clamp(u, 0.0, 1.0), 0.5)).a;\n"
-    "    if (ringShadow > 0.5 && abs(facing) > 0.0001 && t > 0.0 && u > 0.0 && u < 1.0) lit *= 1.0 - 0.85 * ringAlpha;\n"
+    /* The rings' shadow on Saturn/Uranus: follow the ray toward the Sun to the
+     * ring plane in planet-radius units and read the ring strip's opacity.
+     * The outer branch is on a uniform so mipmap derivatives stay valid. */
+    "    if (ringShadow > 0.5) {\n"
+    "        float facing = dot(lightDir, ringNormal);\n"
+    "        float safeFacing = abs(facing) > 0.0001 ? facing : 0.0001;\n"
+    "        vec3 localR = fragLocal / max(bodyRadius, EPS_SMALL);\n"
+    "        float t = -dot(localR, ringNormal) / safeFacing;\n"
+    "        float hitRadius = length(localR + lightDir * t);\n"
+    "        float u = (hitRadius - ringRadii.x) / max(ringRadii.y - ringRadii.x, 0.0001);\n"
+    "        float ringAlpha = TEX(texture2, vec2(clamp(u, 0.0, 1.0), 0.5)).a;\n"
+    "        if (abs(facing) > 0.0001 && t > 0.0 && u > 0.0 && u < 1.0) lit *= 1.0 - 0.85 * ringAlpha;\n"
+    "    }\n"
     /* Earth's clouds shade the ground (A161): follow the ray toward the Sun
      * up to the cloud shell 1.2% of a radius above the surface, which lands
      * h tan(z) along the ground toward the Sun (z the Sun's zenith angle,
@@ -258,7 +265,11 @@ static const char fragment_shader_lit[] =
     "    if (atmosphere.a <= 0.0) {\n"
     "        float mu0 = max(ndl, 0.0);\n"
     "        lit = 0.7 * min(2.0 * mu0 / (mu0 + max(dot(n, v), 0.0) + 1e-4), 1.6) + 0.3 * lit;\n"
-    "    }\n";
+    "    }\n"
+    /* Peaks just past the terminator may catch light, but a tilted relief
+     * normal must not light crater walls deep on the night side (applied
+     * after Lommel-Seeliger so airless relief bodies stay dark at night). */
+    "    if (relief > 0.5) lit *= smoothstep(-0.1, 0.0, geometric);\n";
 
 /* The third part of main(): shadows, light sources and display. */
 static const char fragment_shader_shadows[] =
@@ -271,15 +282,15 @@ static const char fragment_shader_shadows[] =
      * log exposure); it is not eclipsed by the Sun's casters. */
     "    color += albedo * shineColor * shine.w * max(dot(n, shine.xyz), 0.0);\n"
     /* Dusk: sunlight grazing the terminator crosses a long path of air that
-     * scatters away blue, so planets with air redden there. Gaussian band in
-     * the Sun's elevation, scaled by the atmosphere's strength. */
-    "    float dusk = ndl / 0.12;\n"
+     * scatters away blue, so planets with air redden there. Uses the
+     * geometric horizon normal so relief slopes on Mars never glow mid-disc. */
+    "    float dusk = geometric / 0.12;\n"
     "    color *= mix(vec3(1.0), vec3(1.45, 0.82, 0.55), exp(-dusk * dusk) * min(atmosphere.a * 1.2, 0.8));\n"
     /* Limb darkening for bodies with air: near the edge the sight line meets
      * the haze high up, above most of the reflecting cloud deck, so giant
      * planets look round rather than like flat discs. Airless bodies skip it
      * (strength 0); the full Moon really is nearly uniform. */
-    "    float muView = max(dot(n, v), 0.0);\n"
+    "    float muView = max(dot(nGeom, v), 0.0);\n"
     "    color *= mix(1.0, 0.35 + 0.65 * sqrt(muView), min(atmosphere.a * 1.6, 0.75));\n"
     "    if (nightLights > 0.5) {\n"
     /* City lights fade in past twilight and dim beneath overcast clouds. */
@@ -287,28 +298,33 @@ static const char fragment_shader_shadows[] =
     "        color += toLinear(TEX(texture1, fragTexCoord).rgb) * night * (1.0 - 0.85 * cloud) * 2.0;\n"
     /* Sun glint: a Blinn-Phong highlight (half vector between Sun and eye)
      * masked to clear water, found where the day map is clearly bluer than
-     * it is red or green. Land, ice and clouds stay matte. */
-    "        float water = smoothstep(0.04, 0.16, surface.b - max(surface.r, surface.g));\n"
-    "        vec3 h = normalize(lightDir + v);\n"
-    "        float nh = max(dot(n, h), 0.0);\n"
-    /* A sharp core plus a subtle sheen on clear water. */
-    "        color += vec3(1.0, 0.93, 0.8) * (pow(nh, 380.0) * 1.2 + pow(nh, 64.0) * 0.015) * water * (1.0 - cloud) * max(ndl, 0.0) * sunlight;\n"
+     * it is red or green. Guarded against anti-solar lightDir + v == 0 NaN. */
+    "        vec3 hv = lightDir + v;\n"
+    "        float hl = length(hv);\n"
+    "        if (ndl > 0.0 && hl > 1e-4) {\n"
+    "            float water = smoothstep(0.04, 0.16, surface.b - max(surface.r, surface.g));\n"
+    "            float nh = max(dot(n, hv / hl), 0.0);\n"
+    "            color += vec3(1.0, 0.93, 0.8) * (pow(nh, 380.0) * 1.2 + pow(nh, 64.0) * 0.015) * water * (1.0 - cloud) * ndl * sunlight;\n"
+    "        }\n"
     "    }\n"
-    /* Subtle icy Fresnel/Blinn sheen (Europa, Enceladus). */
+    /* Subtle icy Fresnel/Blinn sheen (Europa, Enceladus), NaN-safe at opposition. */
     "    if (iceSheen > 0.01) {\n"
-    "        vec3 h = normalize(lightDir + v);\n"
-    "        float nh = max(dot(n, h), 0.0);\n"
-    "        float fresnel = 0.25 + 0.75 * pow(1.0 - muView, 3.0);\n"
-    "        float spec = pow(nh, 48.0) * 0.35 + pow(nh, 12.0) * 0.08;\n"
-    "        color += vec3(0.88, 0.94, 1.0) * iceSheen * spec * fresnel * max(ndl, 0.0) * sunlight;\n"
+    "        vec3 hv = lightDir + v;\n"
+    "        float hl = length(hv);\n"
+    "        if (ndl > 0.0 && hl > 1e-4) {\n"
+    "            float nh = max(dot(n, hv / hl), 0.0);\n"
+    "            float fresnel = 0.25 + 0.75 * pow(1.0 - muView, 3.0);\n"
+    "            float spec = pow(nh, 48.0) * 0.35 + pow(nh, 12.0) * 0.08;\n"
+    "            color += vec3(0.88, 0.94, 1.0) * iceSheen * spec * fresnel * ndl * sunlight;\n"
+    "        }\n"
     "    }\n"
     /* Atmosphere rim: grazing sight lines cross more air (Fresnel-like
-     * falloff), lit mostly on the day side. */
-    "    float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);\n"
-    "    color += toLinear(atmosphere.rgb) * atmosphere.a * rim * smoothstep(-0.12, 0.45, ndl) * sunlight;\n"
+     * falloff), lit mostly on the day side. Uses planetary geometric normal. */
+    "    float rim = pow(1.0 - muView, 3.0);\n"
+    "    color += toLinear(atmosphere.rgb) * atmosphere.a * rim * smoothstep(-0.12, 0.45, geometric) * sunlight;\n"
     /* A soft shoulder instead of a hard clip: values above ~0.8 roll toward
      * white, so bright cloud tops, glints and city lights keep their detail. */
-    "    color = mix(color, 1.0 - 0.04 / max(color - 0.6, vec3(0.2)), step(0.8, color));\n"
+    "    color = softShoulder(color);\n"
     "    FRAG_COLOR = vec4(toDisplay(color), 1.0);\n"
     "}\n";
 
@@ -456,6 +472,28 @@ static void write_star_quad(Mesh *mesh, size_t k, Vec3d d, float magnitude, floa
     for (int t = 0; t < 6; ++t) mesh->indices[k * 6 + (size_t)t] = (unsigned short)(base + order[t]);
 }
 
+/* Release CPU-side vertex arrays once UploadMesh has copied them into GPU
+ * VBOs (saving ~15 MB on belt/star/sphere meshes). raylib's DrawMesh only
+ * tests `mesh.indices != NULL` to pick rlDrawVertexArrayElements and
+ * UnloadMesh frees every non-NULL pointer with RL_FREE, so indices shrinks
+ * to a 2-byte sentinel rather than NULL. */
+static void release_mesh_cpu_buffers(Mesh *mesh)
+{
+    RL_FREE(mesh->vertices); mesh->vertices = NULL;
+    RL_FREE(mesh->texcoords); mesh->texcoords = NULL;
+    RL_FREE(mesh->texcoords2); mesh->texcoords2 = NULL;
+    RL_FREE(mesh->normals); mesh->normals = NULL;
+    RL_FREE(mesh->colors); mesh->colors = NULL;
+    if (mesh->indices) {
+        unsigned short *sentinel = RL_MALLOC(sizeof(*sentinel));
+        if (sentinel) {
+            *sentinel = 0;
+            RL_FREE(mesh->indices);
+            mesh->indices = sentinel;
+        }
+    }
+}
+
 static Mesh build_star_mesh(void)
 {
     size_t n = render_star_count();
@@ -467,6 +505,7 @@ static Mesh build_star_mesh(void)
         write_star_quad(&mesh, k, d, magnitude, bv);
     }
     UploadMesh(&mesh, false);
+    release_mesh_cpu_buffers(&mesh);
     return mesh;
 }
 
@@ -491,6 +530,7 @@ static Mesh upload_mesh(size_t vertex_count, size_t index_count, const float *po
     memcpy(mesh.texcoords, texcoords, vertex_count * 2 * sizeof(float));
     memcpy(mesh.indices, indices, index_count * sizeof(unsigned short));
     UploadMesh(&mesh, false);
+    release_mesh_cpu_buffers(&mesh);
     return mesh;
 }
 
@@ -596,23 +636,61 @@ static Texture2D build_dot(void)
     return texture;
 }
 
+static int query_max_texture_size(void)
+{
+#if defined(PLATFORM_WEB) || defined(GRAPHICS_API_OPENGL_ES2)
+    GLint max_size = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+    if (max_size > 0) return (int)max_size;
+#elif !defined(_WIN32)
+    /* Resolve glGetIntegerv at runtime from the already-linked OpenGL library
+     * so native builds need no extra link flag beyond raylib. */
+    typedef void (*GlGetIntegervFn)(unsigned int, int *);
+    void *self = dlopen(NULL, RTLD_LAZY);
+    if (self) {
+        void *sym = dlsym(self, "glGetIntegerv");
+        if (sym) {
+            GlGetIntegervFn fn = NULL;
+            memcpy(&fn, &sym, sizeof(fn));
+            int max_size = 0;
+            fn(0x0D33u /* GL_MAX_TEXTURE_SIZE */, &max_size);
+            dlclose(self);
+            if (max_size > 0) return max_size;
+            return 4096;
+        }
+        dlclose(self);
+    }
+#endif
+    return 4096;
+}
+
+static bool is_power_of_two(int value)
+{
+    return value > 0 && (value & (value - 1)) == 0;
+}
+
 bool renderer_resources_init(RenderResources *resources)
 {
+    if (!resources) return false;
     *resources = (RenderResources){0};
     static char fragment_source[sizeof(fragment_shader) + sizeof(fragment_shader_lit) + sizeof(fragment_shader_shadows)];
     snprintf(fragment_source, sizeof(fragment_source), "%s%s%s", fragment_shader, fragment_shader_lit, fragment_shader_shadows);
     resources->shader = LoadShaderFromMemory(vertex_shader, fragment_source);
     /* A compile failure yields id 0, but a link failure makes raylib quietly
-     * substitute its default shader. Treat both as unavailable so the flat
-     * colour fallback is used instead of an unlit, white-haloed scene. */
-    if (!IsShaderValid(resources->shader) || resources->shader.id == rlGetShaderIdDefault()) return false;
+     * substitute its default shader (with heap-allocated locs). Unload before
+     * returning so locs is never leaked. */
+    if (!IsShaderValid(resources->shader) || resources->shader.id == rlGetShaderIdDefault()) {
+        if (resources->shader.locs) UnloadShader(resources->shader);
+        resources->shader = (Shader){0};
+        return false;
+    }
+    resources->max_texture_size = query_max_texture_size();
     resources->loc_mode = GetShaderLocation(resources->shader, "mode");
     resources->loc_light_dir = GetShaderLocation(resources->shader, "lightDir");
-    resources->loc_view_pos = GetShaderLocation(resources->shader, "viewPos");
+    resources->loc_view_local = GetShaderLocation(resources->shader, "viewLocal");
     resources->loc_atmosphere = GetShaderLocation(resources->shader, "atmosphere");
     resources->loc_night_lights = GetShaderLocation(resources->shader, "nightLights");
     resources->loc_ring_shadow = GetShaderLocation(resources->shader, "ringShadow");
-    resources->loc_body_center = GetShaderLocation(resources->shader, "bodyCenter");
     resources->loc_body_radius = GetShaderLocation(resources->shader, "bodyRadius");
     resources->loc_ring_normal = GetShaderLocation(resources->shader, "ringNormal");
     resources->loc_ring_radii = GetShaderLocation(resources->shader, "ringRadii");
@@ -625,7 +703,7 @@ bool renderer_resources_init(RenderResources *resources)
     resources->loc_cloud_shadow = GetShaderLocation(resources->shader, "cloudShadow");
     resources->loc_relief = GetShaderLocation(resources->shader, "relief");
     resources->loc_ice_sheen = GetShaderLocation(resources->shader, "iceSheen");
-    if (resources->loc_mode < 0 || resources->loc_light_dir < 0) {
+    if (resources->loc_mode < 0 || resources->loc_light_dir < 0 || resources->loc_view_local < 0) {
         UnloadShader(resources->shader);
         resources->shader = (Shader){0};
         return false;
@@ -668,6 +746,7 @@ bool renderer_resources_init(RenderResources *resources)
         resources->belt_material = LoadMaterialDefault();
         resources->belt_material.shader = resources->belt_shader;
     } else {
+        if (resources->belt_shader.locs) UnloadShader(resources->belt_shader);
         resources->belt_shader = (Shader){0};
     }
     resources->star_shader = LoadShaderFromMemory(star_vertex_shader, star_fragment_shader);
@@ -685,6 +764,7 @@ bool renderer_resources_init(RenderResources *resources)
         resources->star_material.shader = resources->star_shader;
         resources->star_mesh = build_star_mesh();
     } else {
+        if (resources->star_shader.locs) UnloadShader(resources->star_shader);
         resources->star_shader = (Shader){0};
     }
     resources->material = LoadMaterialDefault();
@@ -696,6 +776,7 @@ bool renderer_resources_init(RenderResources *resources)
 
 void renderer_resources_unload(RenderResources *resources)
 {
+    if (!resources) return;
     for (int i = 0; i < RENDER_TEXTURE_COUNT; ++i) if (resources->texture_loaded[i]) UnloadTexture(resources->textures[i]);
     if (resources->sphere_detailed.vertexCount) UnloadMesh(resources->sphere_detailed);
     if (resources->sphere_simple.vertexCount) UnloadMesh(resources->sphere_simple);
@@ -734,26 +815,49 @@ void renderer_resources_unload(RenderResources *resources)
 bool renderer_load_texture_memory(RenderResources *resources, RenderTextureSlot slot,
     const unsigned char *bytes, size_t length)
 {
-    if (slot < 0 || slot >= RENDER_TEXTURE_COUNT) return false;
+    if (!resources || slot < 0 || slot >= RENDER_TEXTURE_COUNT) return false;
     DecodedImage decoded;
     if (!render_decode_image(bytes, length, &decoded)) return false;
     Image image = {decoded.pixels, decoded.width, decoded.height, 1,
         decoded.channels == 4 ? PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 : PIXELFORMAT_UNCOMPRESSED_R8G8B8};
-    Texture2D texture = LoadTextureFromImage(image);
-    render_free_image(&decoded);
-    if (texture.id == 0) return false;
-    /* Mipmaps keep distant planets from shimmering; every map is a power of
-     * two so WebGL 1 can build them. Maps wrap in longitude; the ring strip
-     * clamps so its inner and outer edges never bleed into each other. */
-    GenTextureMipmaps(&texture);
-    SetTextureFilter(texture, TEXTURE_FILTER_TRILINEAR);
-    if (slot == RENDER_TEXTURE_SATURN_RING) {
-        SetTextureWrap(texture, TEXTURE_WRAP_CLAMP);
+    int max_tex = resources->max_texture_size > 0 ? resources->max_texture_size : RENDER_IMAGE_MAX_EDGE;
+    Texture2D texture = {0};
+    if (decoded.width > max_tex || decoded.height > max_tex) {
+        /* Downscale by powers of two into a raylib-owned copy so constrained
+         * GPUs (e.g. 2048px WebGL 1) still display the map without failing. */
+        int target_w = decoded.width, target_h = decoded.height;
+        while (target_w > max_tex || target_h > max_tex) {
+            target_w = target_w > 1 ? target_w / 2 : 1;
+            target_h = target_h > 1 ? target_h / 2 : 1;
+        }
+        Image copy = ImageCopy(image);
+        render_free_image(&decoded);
+        if (!copy.data) return false;
+        ImageResize(&copy, target_w, target_h);
+        texture = LoadTextureFromImage(copy);
+        UnloadImage(copy);
     } else {
-        /* Repeat longitude (S) across the date line while clamping latitude (T)
-         * so opposite poles cannot bleed into each other through mipmapping. */
-        rlTextureParameters(texture.id, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_REPEAT);
-        rlTextureParameters(texture.id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+        texture = LoadTextureFromImage(image);
+        render_free_image(&decoded);
+    }
+    if (texture.id == 0) return false;
+    bool pot = is_power_of_two(texture.width) && is_power_of_two(texture.height);
+    if (pot) {
+        /* Mipmaps keep distant planets from shimmering; WebGL 1 only allows
+         * mipmaps and REPEAT wrap on power-of-two textures. */
+        GenTextureMipmaps(&texture);
+        SetTextureFilter(texture, TEXTURE_FILTER_TRILINEAR);
+        if (slot == RENDER_TEXTURE_SATURN_RING) {
+            SetTextureWrap(texture, TEXTURE_WRAP_CLAMP);
+        } else {
+            /* Repeat longitude (S) across the date line while clamping latitude
+             * (T) so opposite poles cannot bleed through mipmapping. */
+            rlTextureParameters(texture.id, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_REPEAT);
+            rlTextureParameters(texture.id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+        }
+    } else {
+        SetTextureFilter(texture, TEXTURE_FILTER_BILINEAR);
+        SetTextureWrap(texture, TEXTURE_WRAP_CLAMP);
     }
     if (resources->texture_loaded[slot]) UnloadTexture(resources->textures[slot]);
     resources->textures[slot] = texture;
@@ -763,6 +867,7 @@ bool renderer_load_texture_memory(RenderResources *resources, RenderTextureSlot 
 
 int renderer_load_textures_from_directory(RenderResources *resources, const char *directory)
 {
+    if (!resources || !directory) return 0;
     int loaded = 0;
     for (int slot = 0; slot < RENDER_TEXTURE_COUNT; ++slot) {
         char path[1024];
@@ -778,6 +883,7 @@ int renderer_load_textures_from_directory(RenderResources *resources, const char
 
 int renderer_loaded_texture_count(const RenderResources *resources)
 {
+    if (!resources) return 0;
     int count = 0;
     for (int i = 0; i < RENDER_TEXTURE_COUNT; ++i) count += resources->texture_loaded[i];
     return count;
@@ -785,10 +891,14 @@ int renderer_loaded_texture_count(const RenderResources *resources)
 
 bool renderer_load_belt_memory(RenderResources *resources, const unsigned char *bytes, size_t length)
 {
-    static RenderBeltBody bodies[RENDER_BELT_CAPACITY];
-    if (!resources->belt_shader.id || resources->belt_mesh_count) return false;
+    if (!resources || !bytes || !resources->belt_shader.id || resources->belt_mesh_count) return false;
+    RenderBeltBody *bodies = malloc(RENDER_BELT_CAPACITY * sizeof(*bodies));
+    if (!bodies) return false;
     size_t count = render_belt_decode(bytes, length, bodies, RENDER_BELT_CAPACITY);
-    if (!count) return false;
+    if (!count) {
+        free(bodies);
+        return false;
+    }
     const size_t per_mesh = 16383; /* 4 vertices each: indices stay below 65536 */
     const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
     for (size_t first = 0; first < count && resources->belt_mesh_count < 4; first += per_mesh) {
@@ -803,7 +913,12 @@ bool renderer_load_belt_memory(RenderResources *resources, const unsigned char *
         mesh.indices = RL_MALLOC(n * 6 * sizeof(unsigned short));
         if (!mesh.vertices || !mesh.texcoords || !mesh.texcoords2 || !mesh.normals || !mesh.indices) {
             RL_FREE(mesh.vertices); RL_FREE(mesh.texcoords); RL_FREE(mesh.texcoords2); RL_FREE(mesh.normals); RL_FREE(mesh.indices);
-            break;
+            for (int u = 0; u < resources->belt_mesh_count; ++u) UnloadMesh(resources->belt_meshes[u]);
+            memset(resources->belt_meshes, 0, sizeof(resources->belt_meshes));
+            resources->belt_mesh_count = 0;
+            resources->belt_count = 0;
+            free(bodies);
+            return false;
         }
         for (size_t k = 0; k < n; ++k) {
             const RenderBeltBody *b = &bodies[first + k];
@@ -819,8 +934,10 @@ bool renderer_load_belt_memory(RenderResources *resources, const unsigned char *
             for (int t = 0; t < 6; ++t) mesh.indices[k * 6 + (size_t)t] = (unsigned short)(base + order[t]);
         }
         UploadMesh(&mesh, false);
+        release_mesh_cpu_buffers(&mesh);
         resources->belt_meshes[resources->belt_mesh_count++] = mesh;
     }
+    free(bodies);
     resources->belt_count = count;
     return resources->belt_mesh_count > 0;
 }
@@ -859,7 +976,6 @@ bool renderer_load_faint_stars_memory(RenderResources *resources, const unsigned
         if (!alloc_star_mesh(n, &mesh)) {
             for (int u = 0; u < m; ++u) UnloadMesh(resources->faint_star_meshes[u]);
             memset(resources->faint_star_meshes, 0, sizeof(resources->faint_star_meshes));
-            memset(resources->faint_star_mesh_counts, 0, sizeof(resources->faint_star_mesh_counts));
             memset(resources->faint_star_counts, 0, sizeof(resources->faint_star_counts));
             resources->faint_star_mesh_num = 0;
             resources->faint_star_total = 0;
@@ -871,8 +987,8 @@ bool renderer_load_faint_stars_memory(RenderResources *resources, const unsigned
             write_star_quad(&mesh, k, stars[first + k].direction, stars[first + k].magnitude, stars[first + k].bv);
         }
         UploadMesh(&mesh, false);
+        release_mesh_cpu_buffers(&mesh);
         resources->faint_star_meshes[m] = mesh;
-        resources->faint_star_mesh_counts[m] = (int)n;
         resources->faint_star_counts[m] = n;
         first += n;
     }

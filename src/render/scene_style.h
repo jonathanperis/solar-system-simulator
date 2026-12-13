@@ -108,7 +108,8 @@ typedef struct RenderOrientation {
     bool known;
 } RenderOrientation;
 /* IAU WGCCRE 2015 rotation model at `days_since_j2000` (TDB days, d in the
- * report). Periodic correction terms are omitted except Neptune's N term. */
+ * report). Periodic correction terms are included for Neptune, Triton, Phobos,
+ * Tethys, and Rhea. */
 RenderOrientation render_body_orientation(BodyId id, double days_since_j2000);
 /* Orientation of the Milky Way backdrop sphere (SPEC A117). The map is an
  * all-sky image in galactic coordinates, longitude increasing leftward from
@@ -364,7 +365,7 @@ double render_slide_past(double x, double y, double w, double h, const double bl
  * atlas (catalog_coordinate). Presentation only: never part of the N-body
  * state, the CSV or the inspector. Angles in radians; `mean_anomaly0` at the
  * scene epoch (JD 2461200.5). */
-#define RENDER_BELT_CAPACITY 65536
+#define RENDER_BELT_CAPACITY (4u * 16383u)
 typedef enum RenderBeltKind {
     RENDER_BELT_MAIN = 0, RENDER_BELT_TROJAN = 1, RENDER_BELT_NEAR_EARTH = 2, RENDER_BELT_OUTER = 3, RENDER_BELT_MARS_CROSSER = 4
 } RenderBeltKind;
@@ -464,10 +465,11 @@ double render_star_limit_magnitude(double fovy_degrees);
 /* How many catalogue stars (stored brightest first) reach that limit. */
 size_t render_star_draw_count(double fovy_degrees);
 
-/* Faint telescopic star catalogue (6.0 < V <= 8.0, "SSTF" binary in
- * assets/sky/stars_faint.bin). Chunked into <= 16,000-quad meshes (<= 64,000
- * vertices) to stay within 16-bit WebGL vertex indices, and drawn only when
- * vertical field of view is below 15 degrees so wide views keep 921 stars. */
+/* Faint telescopic star catalogue (6.0 < V <= 8.0, "SST2" 24-bit RA/Dec
+ * binary in assets/sky/stars_faint.bin; legacy "SSTF" 16-bit also decoded).
+ * Chunked into <= 16,000-quad meshes (<= 64,000 vertices) to stay within
+ * 16-bit WebGL vertex indices, and drawn only when vertical field of view is
+ * below 15 degrees so wide views keep 921 stars. */
 #define RENDER_FAINT_STAR_CHUNK_CAPACITY 16000u
 #define RENDER_FAINT_STAR_MAX_CHUNKS 8u
 #define RENDER_FAINT_STAR_CAPACITY (RENDER_FAINT_STAR_CHUNK_CAPACITY * RENDER_FAINT_STAR_MAX_CHUNKS)

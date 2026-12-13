@@ -15,16 +15,16 @@ constellation file is byte-identical). `python3 tools/stars.py` regenerates
 `src/render/star_catalog.inc`; `make test` checks it is current (SPEC A165).
 
 `stars_faint.bin` holds the telescopic faint-star tier (`6.0 < V <= 8.0`,
-36,367 stars, 290,944 bytes) extracted from `stars.8.json` at the same commit
-`7e720a3` of `ofrohn/d3-celestial` (BSD 3-Clause, `LICENSE-d3-celestial`). The
-5.4 MB source JSON is cached in ignored `build/sky/stars.8.json` rather than
-committed. Little-endian binary layout:
+36,367 stars, 363,678 bytes) extracted from `stars.8.json` at commit
+`7e720a3de062059d4c5400a379146a601d9010e0` of `ofrohn/d3-celestial` (BSD
+3-Clause, `LICENSE-d3-celestial`). The 5.4 MB source JSON is cached in ignored
+`build/sky/stars.8.json` rather than committed. Little-endian binary layout:
 
-- **Header (8 bytes):** 4-byte ASCII magic `"SSTF"` + `uint32_t count`.
-- **Records (`count × 8` bytes, sorted brightest first by `V`):**
-  - `uint16_t ra_u16` — `round((RA % 360.0) / 360.0 * 65535.0)`
-  - `int16_t dec_i16` — `round(clamp(Dec, -90.0, 90.0) / 90.0 * 32767.0)`
-  - `int16_t mag_centi` — `round(V * 100.0)`
+- **Header (8 bytes):** 4-byte ASCII magic `"SST2"` + `uint32_t count`.
+- **Records (`count × 10` bytes, sorted brightest first by `V`):**
+  - `uint24_t ra_u24` (3 bytes LE) — `round((RA % 360.0) / 360.0 * 16777215.0)` (0.077″ step)
+  - `int24_t dec_i24` (3 bytes LE signed) — `round(clamp(Dec, -90.0, 90.0) / 90.0 * 8388607.0)` (0.039″ step)
+  - `int16_t mag_centi` — `round(V * 100.0)` in `(600, 800]`
   - `int16_t bv_milli` — `round(clamp(B-V, -0.5, 3.5) * 1000.0)` (default `650` when absent)
 
 `python3 tools/stars.py --refresh` downloads `stars.8.json` into `build/sky/` if
