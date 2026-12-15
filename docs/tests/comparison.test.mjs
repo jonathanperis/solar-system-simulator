@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  COMPARISON_CHUNK_TICKS,
+  COMPARISON_FRAME_BUDGET_MS,
+  COMPARISON_FRAME_MAX_TICKS,
   DEFAULT_PLOT_READOUT,
+  advanceComparisonFrame,
   challengeFeedbackText,
   comparisonInputIssue,
   formatForceShare,
@@ -236,4 +240,103 @@ test('plot crosshair helpers find nearest checkpoints, step cleanly, and format 
   assert.equal(formatForceShare(0.5), '50.000%');
   assert.equal(formatForceShare(NaN), 'Unavailable');
   assert.equal(formatForceShare(Infinity), 'Unavailable');
+});
+
+test('advanceComparisonFrame time-slices multiple chunks within one RAF tick and obeys terminal/checkpoint exits', () => {
+  // 1. Multi-chunk stepping within a ~10 ms frame budget.
+  let t = 0;
+  const seenBudgets = [];
+  const multi = advanceComparisonFrame(
+    (budget, oneCheckpoint) => {
+      seenBudgets.push([budget, oneCheckpoint]);
+      t += 2;
+      return 1;
+    },
+    () => 0,
+    false,
+    0,
+    () => t,
+    COMPARISON_CHUNK_TICKS,
+    COMPARISON_FRAME_BUDGET_MS,
+    COMPARISON_FRAME_MAX_TICKS
+  );
+  assert.equal(multi.state, 1);
+  assert.equal(multi.chunks, 5);
+  assert.equal(multi.ticksUsed, 5 * COMPARISON_CHUNK_TICKS);
+  assert.equal(multi.reachedCheckpoint, false);
+  assert.ok(seenBudgets.every(([b, c]) => b === COMPARISON_CHUNK_TICKS && c === 0));
+
+  // 2. Stops immediately on terminal/error/unconfigured states (2, 0, -1).
+  for (const terminal of [2, 0, -1]) {
+    let calls = 0;
+    const stopEarly = advanceComparisonFrame(
+      () => (++calls === 2 ? terminal : 1),
+      () => 0,
+      false,
+      0,
+      () => 0,
+      4096,
+      10,
+      524288
+    );
+    assert.equal(stopEarly.state, terminal);
+    assert.equal(stopEarly.chunks, 2);
+    assert.equal(stopEarly.ticksUsed, 8192);
+  }
+
+  // 3. Respects per-frame tick cap even if clock does not advance.
+  const capped = advanceComparisonFrame(
+    () => 1,
+    () => 0,
+    false,
+    0,
+    () => 0,
+    4096,
+    10,
+    10000
+  );
+  assert.equal(capped.state, 1);
+  assert.equal(capped.ticksUsed, 10000);
+  assert.equal(capped.chunks, 3);
+
+  // 4. Single-checkpoint stepping passes oneCheckpoint=1 and stops as soon as sample_index advances.
+  let sample = 3;
+  let stepCalls = 0;
+  const stepped = advanceComparisonFrame(
+    (budget, oneCheckpoint) => {
+      stepCalls++;
+      assert.equal(oneCheckpoint, 1);
+      if (stepCalls === 2) sample = 4;
+      return 1;
+    },
+    () => sample,
+    true,
+    3,
+    () => 0,
+    4096,
+    10,
+    524288
+  );
+  assert.equal(stepped.state, 1);
+  assert.equal(stepped.chunks, 2);
+  assert.equal(stepped.reachedCheckpoint, true);
+
+  // If frame budget expires before the checkpoint finishes, yield cleanly for next RAF.
+  let slowTime = 0;
+  const yielded = advanceComparisonFrame(
+    () => {
+      slowTime += 12;
+      return 1;
+    },
+    () => 3,
+    true,
+    3,
+    () => slowTime,
+    4096,
+    10,
+    524288
+  );
+  assert.equal(yielded.state, 1);
+  assert.equal(yielded.chunks, 1);
+  assert.equal(yielded.reachedCheckpoint, false);
 });

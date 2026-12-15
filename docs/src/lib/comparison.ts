@@ -72,6 +72,54 @@ interface PlotChartState {
   dotB?: SVGCircleElement;
 }
 
+export const COMPARISON_CHUNK_TICKS = 4096;
+export const COMPARISON_FRAME_BUDGET_MS = 10;
+export const COMPARISON_FRAME_MAX_TICKS = 524_288;
+
+export interface FrameAdvanceResult {
+  state: number;
+  ticksUsed: number;
+  chunks: number;
+  reachedCheckpoint: boolean;
+}
+
+/**
+ * Time-slice C comparison integration across one animation frame: fast 2–3 body
+ * lessons (e.g. resonance) run multiple 4,096-tick chunks within ~10 ms while
+ * heavy 36-body scenes (core) yield after one chunk to keep the UI responsive.
+ */
+export function advanceComparisonFrame(
+  advance: (budget: number, oneCheckpoint: number) => number,
+  sampleIndex: () => number,
+  stepping: boolean,
+  stepStart: number,
+  now: () => number = () => performance.now(),
+  chunkTicks = COMPARISON_CHUNK_TICKS,
+  budgetMs = COMPARISON_FRAME_BUDGET_MS,
+  maxFrameTicks = COMPARISON_FRAME_MAX_TICKS
+): FrameAdvanceResult {
+  const started = now();
+  let state = 1;
+  let ticksUsed = 0;
+  let chunks = 0;
+  let reachedCheckpoint = false;
+
+  while (ticksUsed < maxFrameTicks) {
+    const budget = Math.min(chunkTicks, maxFrameTicks - ticksUsed);
+    state = advance(budget, stepping ? 1 : 0);
+    ticksUsed += budget;
+    chunks++;
+    if (state !== 1) break;
+    if (stepping && sampleIndex() > stepStart) {
+      reachedCheckpoint = true;
+      break;
+    }
+    if (now() - started >= budgetMs) break;
+  }
+
+  return { state, ticksUsed, chunks, reachedCheckpoint };
+}
+
 export async function mountComparison(root: HTMLElement): Promise<void> {
   const form = root.querySelector<HTMLFormElement>('form')!;
   const panel = root.querySelector<HTMLFieldSetElement>('fieldset')!;
@@ -96,6 +144,18 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
   const revision = lab.UTF8ToString(lab._lab_revision());
   root.querySelector('[data-lab-revision]')!.textContent = revision;
   const fieldNames = Array.from({ length: lab._lab_field_count() }, (_, i) => lab.UTF8ToString(lab._lab_field_name(i)));
+  const fieldIndexByName = new Map(fieldNames.map((name, index) => [name, index]));
+  const plotsContainer = root.querySelector('[data-plots]');
+  const plotsWaiting = root.querySelector<HTMLElement>('[data-plots-waiting]');
+  const displayedDefinitionEl = root.querySelector('[data-displayed-definition]')!;
+  const matchedTimeEl = root.querySelector('[data-matched-time]')!;
+  const retentionEl = root.querySelector('[data-retention]')!;
+  const subjectEl = root.querySelector('[data-subject]')!;
+  const trajectoryUnitsEl = root.querySelector('[data-trajectory-units]')!;
+  const measurementsTable = root.querySelector<HTMLTableSectionElement>('[data-measurements]')!;
+  const forceTables = [0, 1].map(side => root.querySelector<HTMLTableSectionElement>(`[data-force-side="${side}"]`)!);
+  const feedbackEl = root.querySelector<HTMLElement>('[data-challenge-feedback]')!;
+  const plotSvgs = [...root.querySelectorAll<SVGSVGElement>('[data-plot]')];
   const normalize = (text: string): string => {
     if (text.includes('\0') || new TextEncoder().encode(text).length >= 512) throw new Error('Descriptor exceeds 511 bytes or contains a null character.');
     const normalized = lab.ccall('lab_normalize', 'string', ['string'], [text]);
@@ -282,52 +342,91 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
     // Start and Reset record a t = 0 checkpoint at once; one point draws no
     // line, so the plot cards stay collapsed until there are two (Bugbot).
     const drawable = count >= 2;
-    root.querySelector('[data-plots]')?.toggleAttribute('data-empty', !drawable);
-    const waiting = root.querySelector<HTMLElement>('[data-plots-waiting]');
-    if (waiting) waiting.hidden = drawable;
+    plotsContainer?.toggleAttribute('data-empty', !drawable);
+    if (plotsWaiting) plotsWaiting.hidden = drawable;
     if (!drawable) {
       plotStates.forEach(state => { state.activeIndex = -1; state.hovered = false; });
     }
     if (!count) return;
-    const points = Array.from({ length: count }, (_, index) => ({
-      time: lab._lab_point(index, 0, -1), difference: lab._lab_point(index, 0, -2),
-      values: [0, 1].map(side => Object.fromEntries(fieldNames.map((name, field) => [name, lab._lab_point(index, side, field)])))
-    }));
-    const latest = points.at(-1)!;
-    root.querySelector('[data-displayed-definition]')!.textContent = activeDefinition;
+
+    // Fetch only time, discrepancy, and plotted fields across history; build
+    // the full 20-field dictionary once for the latest checkpoint.
+    const times = new Float64Array(count);
+    const differences = new Float64Array(count);
+    for (let i = 0; i < count; i++) {
+      times[i] = lab._lab_point(i, 0, -1);
+      differences[i] = lab._lab_point(i, 0, -2);
+    }
+    const lastIndex = count - 1;
+    const latestTime = times[lastIndex];
+    const latestDifference = differences[lastIndex];
+    const latestValues: [Record<string, number>, Record<string, number>] = [
+      Object.fromEntries(fieldNames.map((name, field) => [name, lab._lab_point(lastIndex, 0, field)])),
+      Object.fromEntries(fieldNames.map((name, field) => [name, lab._lab_point(lastIndex, 1, field)]))
+    ];
+
+    if (displayedDefinitionEl.textContent !== activeDefinition) displayedDefinitionEl.textContent = activeDefinition;
     const doneSamples = lab._lab_status(3), totalSamples = lab._lab_status(4);
     const ratio = totalSamples > 0 ? doneSamples / totalSamples : 0;
     progress.value = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
-    root.querySelector('[data-matched-time]')!.textContent = `${latest.time} s`;
-    root.querySelector('[data-retention]')!.textContent = `${count} points; retaining every ${lab._lab_status(6)} checkpoint(s), plus the latest endpoint.`;
-    root.querySelector('[data-subject]')!.textContent = lab.UTF8ToString(lab._lab_subject());
+    matchedTimeEl.textContent = `${latestTime} s`;
+    retentionEl.textContent = `${count} points; retaining every ${lab._lab_status(6)} checkpoint(s), plus the latest endpoint.`;
+    const subjectName = lab.UTF8ToString(lab._lab_subject());
+    if (subjectEl.textContent !== subjectName) subjectEl.textContent = subjectName;
+
     const units = input('units').value === 'au' ? 'au' : 'm';
     const divisor = units === 'au' ? auMeters : 1;
-    root.querySelectorAll<SVGSVGElement>('[data-plot]').forEach(svg => {
+    const xField = fieldIndexByName.get('x_m') ?? -1;
+    const zField = fieldIndexByName.get('z_m') ?? -1;
+    for (const svg of plotSvgs) {
       const field = svg.dataset.plot!, trajectory = field === 'trajectory';
-      const series = [0, 1].map(side => points.map(point => ({
-        x: trajectory ? point.values[side].x_m / divisor : point.time,
-        // Ecliptic Y is simulation -Z, so prograde orbits plot counterclockwise.
-        y: trajectory ? -point.values[side].z_m / divisor : field === 'difference' ? point.difference : point.values[side][field]
-      })));
-      const checkpoints: PlotCheckpoint[] = points.map((point, index) => ({
-        time: point.time,
-        a: series[0][index],
-        b: series[1][index]
-      }));
-      drawPlot(svg, checkpoints, field === 'difference' ? [series[0]] : series, trajectory, field === 'resonant_angle_deg', units);
-    });
-    root.querySelector('[data-trajectory-units]')!.textContent = `Ecliptic-plane projection seen from north (X right, Y = −z up) in ${divisor === 1 ? 'meters' : 'AU'}; equal axis scale; prograde motion is counterclockwise. Parent-relative when a parent exists, otherwise inertial. Lines join recorded checkpoints; coarse sampling can obscure orbital loops.`;
-    const table = root.querySelector<HTMLTableSectionElement>('[data-measurements]')!;
-    table.replaceChildren(...fieldNames.map(name => {
+      if (field === 'difference') {
+        const seriesA: PlotPoint[] = new Array(count);
+        const checkpoints: PlotCheckpoint[] = new Array(count);
+        for (let i = 0; i < count; i++) {
+          const point = { x: times[i], y: differences[i] };
+          seriesA[i] = point;
+          checkpoints[i] = { time: times[i], a: point, b: point };
+        }
+        drawPlot(svg, checkpoints, [seriesA], false, false, units);
+        continue;
+      }
+      const seriesA: PlotPoint[] = new Array(count);
+      const seriesB: PlotPoint[] = new Array(count);
+      const checkpoints: PlotCheckpoint[] = new Array(count);
+      if (trajectory) {
+        for (let i = 0; i < count; i++) {
+          const a = { x: lab._lab_point(i, 0, xField) / divisor, y: -lab._lab_point(i, 0, zField) / divisor };
+          const b = { x: lab._lab_point(i, 1, xField) / divisor, y: -lab._lab_point(i, 1, zField) / divisor };
+          seriesA[i] = a;
+          seriesB[i] = b;
+          checkpoints[i] = { time: times[i], a, b };
+        }
+      } else {
+        const fieldIdx = fieldIndexByName.get(field) ?? -1;
+        for (let i = 0; i < count; i++) {
+          const t = times[i];
+          const a = { x: t, y: fieldIdx >= 0 ? lab._lab_point(i, 0, fieldIdx) : NaN };
+          const b = { x: t, y: fieldIdx >= 0 ? lab._lab_point(i, 1, fieldIdx) : NaN };
+          seriesA[i] = a;
+          seriesB[i] = b;
+          checkpoints[i] = { time: t, a, b };
+        }
+      }
+      drawPlot(svg, checkpoints, [seriesA, seriesB], trajectory, field === 'resonant_angle_deg', units);
+    }
+    const unitsText = `Ecliptic-plane projection seen from north (X right, Y = −z up) in ${divisor === 1 ? 'meters' : 'AU'}; equal axis scale; prograde motion is counterclockwise. Parent-relative when a parent exists, otherwise inertial. Lines join recorded checkpoints; coarse sampling can obscure orbital loops.`;
+    if (trajectoryUnitsEl.textContent !== unitsText) trajectoryUnitsEl.textContent = unitsText;
+
+    measurementsTable.replaceChildren(...fieldNames.map(name => {
       const row = document.createElement('tr');
-      for (const value of [name, compact(latest.values[0][name]), compact(latest.values[1][name])]) {
+      for (const value of [name, compact(latestValues[0][name]), compact(latestValues[1][name])]) {
         const cell = document.createElement('td'); cell.textContent = value; row.append(cell);
       }
       return row;
     }));
     for (const side of [0, 1]) {
-      const body = root.querySelector<HTMLTableSectionElement>(`[data-force-side="${side}"]`)!;
+      const body = forceTables[side];
       const total = lab._lab_force_count(side);
       body.replaceChildren(...Array.from({ length: Math.min(total, 6) }, (_, index) => {
         const row = document.createElement('tr');
@@ -339,17 +438,16 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
       }));
       if (!total) {
         const row = document.createElement('tr'), cell = document.createElement('td'); cell.colSpan = 4;
-        cell.textContent = latest.values[side].subject_present ? 'No other known-mass sources.' : 'Tracked subject merged; per-body force is unavailable.';
+        cell.textContent = latestValues[side].subject_present ? 'No other known-mass sources.' : 'Tracked subject merged; per-body force is unavailable.';
         row.append(cell); body.append(row);
       }
     }
-    const feedback = root.querySelector<HTMLElement>('[data-challenge-feedback]')!;
-    feedback.textContent = challengeFeedbackText({
+    feedbackEl.textContent = challengeFeedbackText({
       challengeId: input('challenge').value,
       activeDefinition,
-      time: latest.time,
-      difference: latest.difference,
-      values: [latest.values[0], latest.values[1]],
+      time: latestTime,
+      difference: latestDifference,
+      values: latestValues,
       maxPhaseError: [lab._lab_status(7), lab._lab_status(8)]
     });
   };
@@ -357,12 +455,17 @@ export async function mountComparison(root: HTMLElement): Promise<void> {
   const schedule = () => { if (!frame) frame = requestAnimationFrame(tick); };
   const tick = (now: number): void => {
     frame = 0; if (!running && !stepping) return;
-    const state = lab._lab_advance(8192, stepping ? 1 : 0);
+    const { state, reachedCheckpoint } = advanceComparisonFrame(
+      (budget, oneCheckpoint) => lab._lab_advance(budget, oneCheckpoint),
+      () => lab._lab_status(3),
+      stepping,
+      stepStart
+    );
     if (state < 0) { running = stepping = false; setStatus('Numerical state became non-finite. Reduce the timestep; the last valid checkpoints are retained.'); }
     else if (state === 2) { running = stepping = false; setStatus('Comparison complete.'); }
     // 0 means C holds no configured run (lab_advance contract), so never spin.
     else if (state === 0) { running = stepping = false; setStatus('No comparison is configured. Start a comparison first.'); }
-    else if (stepping && lab._lab_status(3) > stepStart) { stepping = false; setStatus('Paused at the next matched checkpoint.'); }
+    else if (stepping && (reachedCheckpoint || lab._lab_status(3) > stepStart)) { stepping = false; setStatus('Paused at the next matched checkpoint.'); }
     if (now-lastDraw >= 150 || (!running && !stepping)) { render(); lastDraw = now; }
     if (running || stepping) schedule();
   };
