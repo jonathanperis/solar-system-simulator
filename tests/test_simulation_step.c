@@ -317,9 +317,13 @@ static void assert_rrespa_partition_for_scene(BodyId primary)
     assert(clk_b.pending_seconds == 0.0);
     assert_subcycle_mask_matches_spec(&base, &clk_a);
     assert(memcmp(clk_a.subcycle_mask, clk_b.subcycle_mask, sys_a.body_count) == 0);
+    SolarSystem fresh_mid = sys_b;
+    physics_compute_accelerations(fresh_mid.bodies, fresh_mid.body_count);
     for (size_t i = 0; i < sys_a.body_count; ++i) {
         assert(memcmp(&sys_a.bodies[i].position_m, &sys_b.bodies[i].position_m, sizeof(Vec3d)) == 0);
         assert(memcmp(&sys_a.bodies[i].velocity_mps, &sys_b.bodies[i].velocity_mps, sizeof(Vec3d)) == 0);
+        assert(memcmp(&sys_a.bodies[i].acceleration_mps2, &sys_b.bodies[i].acceleration_mps2, sizeof(Vec3d)) == 0);
+        assert(memcmp(&sys_b.bodies[i].acceleration_mps2, &fresh_mid.bodies[i].acceleration_mps2, sizeof(Vec3d)) == 0);
     }
 
     /* Resume mid-superstep from 8677 to 8704 (= 136 * 64). */
@@ -418,6 +422,40 @@ static void test_rrespa_subcycling_classification_partition_and_accuracy(void)
         }
     }
     printf("saturn-system 1-day max irregular moon rel error: %.3e\n", max_slow_rel_err);
+
+    /* Mid-cycle observable state accuracy at ticks 1 and 37 vs uniform 15s Verlet:
+     * slow irregular moons must keep exact current acceleration and < 1e-7 relative
+     * parent-relative velocity error instead of stale half-step drift values. */
+    const uint64_t mid_ticks[2] = {1, 37};
+    for (size_t m = 0; m < 2; ++m) {
+        SolarSystem u_ref = {0};
+        assert(solar_system_create_family(BODY_ID_SATURN, &u_ref));
+        SolarSystem r_mid = u_ref;
+        SimulationClock r_clk = {0};
+        physics_compute_accelerations(u_ref.bodies, u_ref.body_count);
+        for (uint64_t t = 0; t < mid_ticks[m]; ++t) {
+            physics_step_from_accelerations(u_ref.bodies, u_ref.body_count, SOLAR_APP_MAX_PHYSICS_STEP_SECONDS);
+        }
+        solar_app_step_system_with_trails(&r_mid, NULL, &r_clk,
+            (double)mid_ticks[m] * SOLAR_APP_MAX_PHYSICS_STEP_SECONDS, 100);
+        assert(r_clk.ticks == mid_ticks[m]);
+        SolarSystem exact_a = r_mid;
+        physics_compute_accelerations(exact_a.bodies, exact_a.body_count);
+        for (size_t i = 0; i < r_mid.body_count; ++i) {
+            assert(memcmp(&r_mid.bodies[i].acceleration_mps2, &exact_a.bodies[i].acceleration_mps2, sizeof(Vec3d)) == 0);
+            if (!r_clk.subcycle_mask[i]) {
+                assert(memcmp(&r_mid.bodies[i].position_m, &u_ref.bodies[i].position_m, sizeof(Vec3d)) == 0);
+                assert(memcmp(&r_mid.bodies[i].velocity_mps, &u_ref.bodies[i].velocity_mps, sizeof(Vec3d)) == 0);
+            } else {
+                int p = solar_system_parent_index(&r_mid, i);
+                assert(p >= 0);
+                Vec3d rv = vec3d_sub(r_mid.bodies[i].velocity_mps, r_mid.bodies[p].velocity_mps);
+                Vec3d uv = vec3d_sub(u_ref.bodies[i].velocity_mps, u_ref.bodies[p].velocity_mps);
+                double v_err = vec3d_length(vec3d_sub(rv, uv)) / vec3d_length(uv);
+                assert(v_err < 1e-7);
+            }
+        }
+    }
 
     /* Gating: step != 15s (e.g. 10s), monitor_contact, relativistic_1pn,
      * PHYSICS_EULER, and COLLISION_BOUNCE disable subcycling cleanly. */

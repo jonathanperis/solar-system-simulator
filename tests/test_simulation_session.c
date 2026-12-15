@@ -480,8 +480,67 @@ static void test_energy_change_unknown_radius_unbound_and_validation_boundaries(
     simulation_session_destroy(&session);
 }
 
+static void test_midcycle_subcycled_moon_inspection_and_single_step_parity(void)
+{
+    SimulationSession stepped = simulation_session_create();
+    SimulationSession steady = simulation_session_create();
+    assert(simulation_session_start_lesson(&stepped, LESSON_SATURN_SYSTEM, 1.0, PHYSICS_VERLET,
+        SOLAR_APP_MAX_PHYSICS_STEP_SECONDS));
+    assert(simulation_session_start_lesson(&steady, LESSON_SATURN_SYSTEM, 1.0, PHYSICS_VERLET,
+        SOLAR_APP_MAX_PHYSICS_STEP_SECONDS));
+
+    /* Advance 37 ticks (555 s + 0.5 s remainder so 37 ticks execute reliably),
+     * pause, single-step to tick 38, then inspect an irregular moon (Ymir). */
+    simulation_session_update(&stepped, (37.0 * SOLAR_APP_MAX_PHYSICS_STEP_SECONDS + 0.5) / SOLAR_DAY_SECONDS);
+    assert(stepped.clock.ticks == 37);
+    simulation_session_set_paused(&stepped, true);
+    simulation_session_single_step(&stepped);
+    assert(stepped.clock.ticks == 38);
+
+    int ymir = simulation_session_find_body(&stepped, "ymir", 0);
+    assert(ymir >= 0 && stepped.clock.subcycle_mask[ymir]);
+    simulation_session_select_body(&stepped, ymir);
+    BodyInspection inspected = simulation_session_inspect(&stepped);
+
+    SolarSystem exact = stepped.system;
+    physics_compute_accelerations(exact.bodies, exact.body_count);
+    assert(memcmp(&stepped.system.bodies[ymir].acceleration_mps2,
+        &exact.bodies[ymir].acceleration_mps2, sizeof(Vec3d)) == 0);
+    int saturn = solar_system_parent_index(&stepped.system, (size_t)ymir);
+    assert(saturn >= 0);
+    double expected_rel_a = vec3d_length(vec3d_sub(exact.bodies[ymir].acceleration_mps2,
+        exact.bodies[saturn].acceleration_mps2));
+    assert(fabs(inspected.acceleration_mps2 - expected_rel_a) == 0.0);
+
+    /* Compare inspected velocity against a uniform 15s Verlet run at tick 38. */
+    SolarSystem uniform = steady.initial_system;
+    physics_compute_accelerations(uniform.bodies, uniform.body_count);
+    for (int t = 0; t < 38; ++t) {
+        physics_step_from_accelerations(uniform.bodies, uniform.body_count, SOLAR_APP_MAX_PHYSICS_STEP_SECONDS);
+    }
+    Vec3d rv = inspected.relative_velocity_mps;
+    Vec3d uv = vec3d_sub(uniform.bodies[ymir].velocity_mps, uniform.bodies[saturn].velocity_mps);
+    assert(vec3d_length(vec3d_sub(rv, uv)) / vec3d_length(uv) < 1e-7);
+
+    /* Unpause and finish the 64-tick superstep; must match uninterrupted 64 ticks bit-for-bit. */
+    stepped.clock.pending_seconds = 0.0;
+    simulation_session_set_paused(&stepped, false);
+    simulation_session_update(&stepped, (26.0 * SOLAR_APP_MAX_PHYSICS_STEP_SECONDS + 0.5) / SOLAR_DAY_SECONDS);
+    simulation_session_update(&steady, (64.0 * SOLAR_APP_MAX_PHYSICS_STEP_SECONDS + 0.5) / SOLAR_DAY_SECONDS);
+    assert(stepped.clock.ticks == 64 && steady.clock.ticks == 64);
+    for (size_t i = 0; i < stepped.system.body_count; ++i) {
+        assert(memcmp(&stepped.system.bodies[i].position_m, &steady.system.bodies[i].position_m, sizeof(Vec3d)) == 0);
+        assert(memcmp(&stepped.system.bodies[i].velocity_mps, &steady.system.bodies[i].velocity_mps, sizeof(Vec3d)) == 0);
+        assert(memcmp(&stepped.system.bodies[i].acceleration_mps2, &steady.system.bodies[i].acceleration_mps2, sizeof(Vec3d)) == 0);
+    }
+
+    simulation_session_destroy(&stepped);
+    simulation_session_destroy(&steady);
+}
+
 int main(void)
 {
+    test_midcycle_subcycled_moon_inspection_and_single_step_parity();
     test_energy_change_unknown_radius_unbound_and_validation_boundaries();
     test_inspection_measures_disc_and_elongation_from_earth();
     test_inspection_measures_the_distance_from_earth();

@@ -60,6 +60,7 @@ static void classify_subcycle_bodies(const SolarSystem *system, SimulationClock 
         }
     }
     clock->subcycle_ready = true;
+    clock->subcycle_mid_valid = false;
 }
 
 static bool ensure_subcycle_state(const SolarSystem *system, SimulationClock *clock, double step)
@@ -74,6 +75,57 @@ static bool ensure_subcycle_state(const SolarSystem *system, SimulationClock *cl
     return false;
 }
 
+static void restore_subcycle_mid_state(SolarSystem *system, const SimulationClock *clock)
+{
+    if ((clock->ticks % PHYSICS_SUBCYCLE_RATIO) == 0 || !clock->subcycle_mid_valid) return;
+    const size_t count = system->body_count < SOLAR_SYSTEM_BODY_CAPACITY
+        ? system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    for (size_t i = 0; i < count; ++i) {
+        if (!clock->subcycle_mask[i] || system->bodies[i].fixed) continue;
+        system->bodies[i].velocity_mps = clock->subcycle_drift_v[i];
+        system->bodies[i].acceleration_mps2 = clock->subcycle_start_a[i];
+    }
+}
+
+static void sync_subcycle_observable_state(SolarSystem *system, SimulationClock *clock, double step)
+{
+    const uint64_t rem = clock->ticks % PHYSICS_SUBCYCLE_RATIO;
+    if (rem == 0) {
+        clock->subcycle_mid_valid = false;
+        return;
+    }
+    Body *bodies = system->bodies;
+    const size_t count = system->body_count < SOLAR_SYSTEM_BODY_CAPACITY
+        ? system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    uint8_t skip_fast[SOLAR_SYSTEM_BODY_CAPACITY] = {0};
+    for (size_t i = 0; i < count; ++i) {
+        if (clock->subcycle_mask[i]) {
+            skip_fast[i] = 0;
+            clock->subcycle_drift_v[i] = bodies[i].velocity_mps;
+            clock->subcycle_start_a[i] = bodies[i].acceleration_mps2;
+        } else {
+            skip_fast[i] = 1;
+        }
+    }
+    clock->subcycle_mid_valid = true;
+    physics_compute_accelerations_masked(bodies, count, skip_fast);
+    /* Reconstruct C0 trapezoidal velocity from v(t0) = drift - a(t0) * (H/2):
+     * v(t0 + t_rem) = v(t0) + 0.5 * t_rem * (a(t0) + a(t_now)). */
+    const double half_H = 0.5 * ((double)PHYSICS_SUBCYCLE_RATIO * step);
+    const double t_rem = (double)rem * step;
+    const double c_start = 0.5 * t_rem - half_H;
+    const double c_now = 0.5 * t_rem;
+    for (size_t i = 0; i < count; ++i) {
+        if (!clock->subcycle_mask[i] || bodies[i].fixed) continue;
+        const Vec3d drift = clock->subcycle_drift_v[i];
+        const Vec3d a0 = clock->subcycle_start_a[i];
+        const Vec3d a1 = bodies[i].acceleration_mps2;
+        bodies[i].velocity_mps.x = drift.x + a0.x * c_start + a1.x * c_now;
+        bodies[i].velocity_mps.y = drift.y + a0.y * c_start + a1.y * c_now;
+        bodies[i].velocity_mps.z = drift.z + a0.z * c_start + a1.z * c_now;
+    }
+}
+
 static void advance_rrespa_step(SolarSystem *system, SimulationClock *clock, double step)
 {
     Body *bodies = system->bodies;
@@ -81,6 +133,8 @@ static void advance_rrespa_step(SolarSystem *system, SimulationClock *clock, dou
     const double half_dt = 0.5 * step;
     const double half_H = 0.5 * ((double)PHYSICS_SUBCYCLE_RATIO * step);
     const uint64_t rem = clock->ticks % PHYSICS_SUBCYCLE_RATIO;
+
+    restore_subcycle_mid_state(system, clock);
 
     if (rem == 0) {
         for (size_t i = 0; i < count; ++i) {
@@ -122,6 +176,7 @@ static void advance_rrespa_step(SolarSystem *system, SimulationClock *clock, dou
         }
     }
     ++clock->ticks;
+    sync_subcycle_observable_state(system, clock, step);
 }
 
 static size_t ticks_until_trail_sample(const BodyTrails *trails, uint64_t current_ticks, double step, size_t max_chunk)
@@ -220,6 +275,9 @@ void solar_app_step_system_with_trails(
             ++ticks_to_run;
         }
         bool subcycle_active = ensure_subcycle_state(system, clock, step);
+        if (subcycle_active) {
+            restore_subcycle_mid_state(system, clock);
+        }
         const uint8_t *skip_init = (subcycle_active && (clock->ticks % PHYSICS_SUBCYCLE_RATIO) != 0)
             ? clock->subcycle_mask : NULL;
         physics_compute_accelerations_masked(system->bodies, system->body_count, skip_init);
@@ -241,6 +299,9 @@ void solar_app_step_system_with_trails(
             }
         }
         physics_verlet_batch_end(system->bodies, system->body_count);
+        if (subcycle_active) {
+            sync_subcycle_observable_state(system, clock, step);
+        }
         if (trails && !latest_synced) {
             body_trails_sync_latest(trails, system);
         }
