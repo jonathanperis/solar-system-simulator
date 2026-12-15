@@ -1,6 +1,7 @@
 #include "require_assert.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -107,10 +108,43 @@ static void test_cached_forces_progression_and_csv_lifecycle(void)
     assert(lab_start(NULL) == 0);
 }
 
+static void test_advance_budget_bounds_and_large_batches(void)
+{
+    /* 172800 / 15 * 2 = 23040 ticks across 48 checkpoints (480 ticks each). */
+    const char *circular_fine = "SOLAR_LAB_V1 circular 1 verlet 15 none verlet 15 none 3600 172800";
+    assert(lab_start(circular_fine) == 1);
+    assert(lab_advance(0, 0) == 1 && lab_status(3) == 0.0);
+    assert(lab_advance(-100, 0) == 1 && lab_status(3) == 0.0);
+    assert(lab_advance(8192, 0) == 1 && lab_status(3) == 17.0);
+
+    /* Budgets > 8192 complete the 23040-tick run in a single call. */
+    assert(lab_start(circular_fine) == 1);
+    assert(lab_advance(32768, 0) == 2);
+    assert(lab_status(1) == 1.0 && lab_status(3) == 48.0);
+    assert(lab_point(48, 0, -1) == 172800.0);
+
+    /* one_checkpoint=1 stops after the first checkpoint even with a large budget. */
+    assert(lab_start(circular_fine) == 1);
+    assert(lab_advance(65536, 1) == 1 && lab_status(3) == 1.0);
+
+    /* Huge budgets stay clamped to SOLAR_LAB_WEB_MAX_BUDGET (1048576):
+     * 9000000 / 15 * 2 = 1200000 ticks (2500 checkpoints) cannot finish in 1 call. */
+    const char *long_circular = "SOLAR_LAB_V1 circular 1 verlet 15 none verlet 15 none 3600 9000000";
+    assert(lab_start(long_circular) == 1);
+    assert(lab_advance(INT_MAX, 0) == 1);
+    assert(lab_status(1) == 0.0 && lab_status(3) == 2184.0);
+    assert(lab_advance(INT_MAX, 0) == 2);
+    assert(lab_status(1) == 1.0 && lab_status(3) == 2500.0);
+    assert(lab_point(lab_point_count() - 1, 0, -1) == 9000000.0);
+    assert(lab_advance(INT_MAX, 0) == 2);
+    assert(lab_start(NULL) == 0);
+}
+
 int main(void)
 {
     test_unconfigured_and_null_oob_guards();
     test_cached_forces_progression_and_csv_lifecycle();
+    test_advance_budget_bounds_and_large_batches();
     puts("test_lab_web passed");
     return 0;
 }

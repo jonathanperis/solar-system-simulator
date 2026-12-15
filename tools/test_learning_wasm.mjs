@@ -19,13 +19,13 @@ const examples = (await readdir(resolve('examples')))
   .map(name => name.slice(0, -'.solar'.length))
   .sort();
 assert(examples.length > 0, 'examples/*.solar must not be empty');
-for (const example of examples) {
+async function replayAndVerify(example, budget) {
   const filename = resolve(`examples/${example}.solar`);
   const definition = await readFile(filename, 'utf8');
   assert.equal(lab.ccall('lab_start', 'number', ['string'], [definition]), 1);
   let batches = 0;
   while (!lab._lab_status(1) && !lab._lab_status(2)) {
-    lab._lab_advance(8192, 0);
+    lab._lab_advance(budget, 0);
     assert(++batches < 100000, 'bounded fixture must complete');
   }
   assert.equal(lab._lab_status(2), 0);
@@ -78,6 +78,19 @@ for (const example of examples) {
       }
     });
   }
+  return { batches, exported };
+}
+
+for (const example of examples) {
+  await replayAndVerify(example, 8192);
 }
 assert.equal(lab.ccall('lab_start', 'number', ['string'], ['SOLAR_LAB_V99 invalid']), 0);
-console.log(`Comparison C/native/WASM replay verified: ${examples.join(', ')}.`);
+
+// Verify budgets > 8192 work in lab_advance and match native output.
+const largeBudgetExample = 'phobos';
+const baselinePhobos = await replayAndVerify(largeBudgetExample, 8192);
+const largePhobos = await replayAndVerify(largeBudgetExample, 65536);
+assert(largePhobos.batches < baselinePhobos.batches && largePhobos.batches <= 15,
+  `expected fewer batches at budget=65536 (got ${largePhobos.batches} vs ${baselinePhobos.batches})`);
+assert.equal(largePhobos.exported, baselinePhobos.exported, 'budget=65536 CSV must match budget=8192 CSV exactly');
+console.log(`Comparison C/native/WASM replay verified: ${examples.join(', ')} (plus budget=65536 on ${largeBudgetExample}: ${largePhobos.batches} batches vs ${baselinePhobos.batches}).`);

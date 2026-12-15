@@ -7,6 +7,8 @@
 #include "app/comparison.h"
 #include "app/csv_export.h"
 
+#define SOLAR_LAB_WEB_MAX_BUDGET 1048576
+
 static ComparisonRun lab;
 static char normalized[SOLAR_LAB_CONFIG_BYTES];
 static char *csv;
@@ -62,11 +64,15 @@ EMSCRIPTEN_KEEPALIVE int lab_start(const char *text)
 
 /* Returns 2 when complete, 1 while work remains, -1 after non-finite state,
  * and 0 when no comparison is configured: a caller must stop on 0 rather than
- * loop forever waiting for progress that cannot happen. */
+ * loop forever waiting for progress that cannot happen.
+ * Allow up to SOLAR_LAB_WEB_MAX_BUDGET ticks per call so time-sliced browser
+ * frames can drive lightweight lessons without artificial RAF throttling while
+ * still bounding arbitrary caller budgets. */
 EMSCRIPTEN_KEEPALIVE int lab_advance(int budget, int one_checkpoint)
 {
     if (!lab.configured) return 0;
-    size_t remaining = budget < 0 ? 0 : budget > 8192 ? 8192 : (size_t)budget;
+    size_t remaining = budget <= 0 ? 0
+        : budget > SOLAR_LAB_WEB_MAX_BUDGET ? SOLAR_LAB_WEB_MAX_BUDGET : (size_t)budget;
     uint64_t before = lab.sample_index;
     while (remaining && !lab.complete && !lab.failed && lab.configured) {
         size_t used = comparison_advance(&lab, remaining);
