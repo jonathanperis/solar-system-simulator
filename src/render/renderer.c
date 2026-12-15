@@ -815,17 +815,230 @@ static void draw_reference_grid(Vec3d origin, double camera_distance, const Came
  * [first, first + shown): the polyline through up to 128 evenly spaced samples
  * inside that window, measured at the distance of the nearest one. Only used
  * to choose how finely to draw (A97). */
+#define TRAIL_PARENT_CACHE_SLOTS 16
+#define TRAIL_CACHE_MAX_POINTS (SOLAR_TRAIL_MAX_POINTS + 1)
+
+typedef struct TrailParentSlot {
+    int parent;
+    int ref;
+    bool parent_fixed;
+    size_t parent_count;
+    size_t ref_count;
+    Vec3d p_now;
+    Vec3d d_now;
+    double len_now;
+    unsigned char raw_valid[TRAIL_CACHE_MAX_POINTS];
+    Vec3d p_raw[TRAIL_CACHE_MAX_POINTS];
+    unsigned char p_then_valid[TRAIL_CACHE_MAX_POINTS];
+    Vec3d p_then[TRAIL_CACHE_MAX_POINTS];
+    unsigned char rot_valid[TRAIL_CACHE_MAX_POINTS]; /* 0 = uncomputed, 1 = fallback, 2 = cos/sin valid */
+    double cos_a[TRAIL_CACHE_MAX_POINTS];
+    double sin_a[TRAIL_CACHE_MAX_POINTS];
+} TrailParentSlot;
+
+typedef struct TrailParentCache {
+    TrailParentSlot slots[TRAIL_PARENT_CACHE_SLOTS];
+    size_t slot_count;
+} TrailParentCache;
+
+/* Static BSS cache (~1 MB) rather than stack so WebAssembly's small stack
+ * never overflows during draw_trails. Cleared via slot_count = 0 each call. */
+static TrailParentCache trail_parent_cache;
+
+typedef struct TrailBodyDesc {
+    const BodyTrail *trail;
+    size_t point_count;
+    bool is_moon_id;
+    bool spread_around_parent;
+    double parent_base_r;
+    double parent_ring_extent;
+    double parent_vis_extent;
+    double drawn_outer_limit;
+    double ring_limit;
+    double body_r;
+    double spread;
+} TrailBodyDesc;
+
+static TrailBodyDesc trail_body_desc(const SolarSystem *system, const BodyTrails *trails, size_t body_index,
+    int parent, RenderScaleMode mode)
+{
+    TrailBodyDesc desc = {0};
+    desc.trail = &trails->trails[body_index];
+    desc.point_count = body_trails_point_count(trails, body_index);
+    const Body *body = &system->bodies[body_index];
+    desc.is_moon_id = body->id == BODY_ID_MOON;
+    if (mode != RENDER_SCALE_REAL && !morphing(mode) && parent >= 0) {
+        const Body *parent_b = &system->bodies[parent];
+        desc.spread_around_parent = !(body->kind != BODY_KIND_MOON && parent_b->kind == BODY_KIND_STAR);
+        if (desc.spread_around_parent) {
+            double rings = ring_outer_radius_m(parent_b->id);
+            const RenderRingSystem *table = render_ring_system(parent_b->id);
+            double drawn_outer = table ? table->outer_m : rings;
+            desc.parent_base_r = body_radius_raw(parent_b, mode);
+            desc.parent_ring_extent = drawn_outer > 0
+                ? desc.parent_base_r * drawn_outer / parent_b->radius_m : desc.parent_base_r;
+            desc.parent_vis_extent = visual_radius_raw(parent_b, mode);
+            desc.drawn_outer_limit = drawn_outer > 0
+                ? meters_to_render_units(drawn_outer * RENDER_RING_CLEARANCE_MARGIN) : 0.0;
+            desc.ring_limit = rings > 0 ? meters_to_render_units(rings) : 0.0;
+            desc.body_r = body_radius_raw(body, mode);
+            desc.spread = render_moon_spread_factor(parent_b->id);
+        }
+    }
+    return desc;
+}
+
+static TrailParentSlot *trail_parent_cache_acquire(const RenderFrameCache *cache, const SolarSystem *system,
+    const BodyTrails *trails, int parent, int ref, RenderScaleMode mode, RenderTrailFrame frame)
+{
+    if (parent < 0) return NULL;
+    int ref_key = frame == RENDER_TRAILS_COROTATING ? ref : -1;
+    for (size_t s = 0; s < trail_parent_cache.slot_count; ++s) {
+        TrailParentSlot *slot = &trail_parent_cache.slots[s];
+        if (slot->parent == parent && slot->ref == ref_key) return slot;
+    }
+    if (trail_parent_cache.slot_count >= TRAIL_PARENT_CACHE_SLOTS) return NULL;
+    TrailParentSlot *slot = &trail_parent_cache.slots[trail_parent_cache.slot_count++];
+    slot->parent = parent;
+    slot->ref = ref_key;
+    slot->parent_fixed = system->bodies[parent].fixed;
+    slot->parent_count = body_trails_point_count(trails, (size_t)parent);
+    slot->ref_count = ref_key >= 0 ? body_trails_point_count(trails, (size_t)ref_key) : 0;
+    slot->p_now = cache->position[parent];
+    slot->d_now = ref_key >= 0 ? vec3d_sub(cache->position[ref_key], slot->p_now) : vec3d_zero();
+    slot->len_now = ref_key >= 0 ? hypot(slot->d_now.x, slot->d_now.z) : 0.0;
+    if (mode != RENDER_SCALE_REAL && !morphing(mode)) {
+        memset(slot->raw_valid, 0, sizeof(slot->raw_valid));
+    }
+    if (frame != RENDER_TRAILS_ABSOLUTE) {
+        memset(slot->p_then_valid, 0, sizeof(slot->p_then_valid));
+        if (frame == RENDER_TRAILS_COROTATING && ref_key >= 0) {
+            memset(slot->rot_valid, 0, sizeof(slot->rot_valid));
+        }
+    }
+    return slot;
+}
+
+static inline Vec3d trail_sample_render(const BodyTrails *trails, size_t body_index, const BodyTrail *trail,
+    size_t count, size_t point_index)
+{
+    if (point_index < trail->count) return meters_vec_to_render_vec3d(trail->points[point_index]);
+    if (point_index == trail->count && point_index < count) return meters_vec_to_render_vec3d(trail->latest_position_m);
+    return meters_vec_to_render_vec3d(body_trails_point_at(trails, body_index, point_index));
+}
+
+static Vec3d trail_slot_p_then(const RenderFrameCache *cache, const SolarSystem *system, const BodyTrails *trails,
+    TrailParentSlot *slot, size_t point_index, RenderScaleMode mode)
+{
+    if (!slot->p_then_valid[point_index]) {
+        slot->p_then[point_index] = trail_point_with_parent(system, trails, (size_t)slot->parent, point_index, mode,
+            cache->parent[slot->parent]);
+        slot->p_then_valid[point_index] = 1;
+    }
+    return slot->p_then[point_index];
+}
+
+/* Equivalent bit-for-bit to renderer_trail_point_cached(), reusing cached
+ * historical parent positions and co-rotating rotations across sibling moons. */
+static Vec3d trail_point_in_slot(const RenderFrameCache *cache, const SolarSystem *system, const BodyTrails *trails,
+    size_t body_index, const TrailBodyDesc *desc, TrailParentSlot *slot, size_t point_index, RenderScaleMode mode,
+    RenderTrailFrame frame)
+{
+    if (!slot || point_index >= TRAIL_CACHE_MAX_POINTS) {
+        return renderer_trail_point_cached(cache, system, trails, body_index, point_index, mode, frame);
+    }
+    int parent = slot->parent;
+    Vec3d position;
+    if (!morphing(mode) && mode != RENDER_SCALE_REAL && desc->spread_around_parent && point_index < slot->parent_count) {
+        position = trail_sample_render(trails, body_index, desc->trail, desc->point_count, point_index);
+        if (!slot->raw_valid[point_index]) {
+            slot->p_raw[point_index] = trail_sample_render(trails, (size_t)parent, &trails->trails[parent],
+                slot->parent_count, point_index);
+            slot->raw_valid[point_index] = 1;
+        }
+        Vec3d parent_pos = slot->p_raw[point_index];
+        Vec3d relative = vec3d_sub(position, parent_pos);
+        double current_distance = vec3d_length(relative);
+        if (current_distance > 0.0) {
+            double parent_extent = desc->parent_base_r;
+            if (desc->drawn_outer_limit > 0 && current_distance > desc->drawn_outer_limit) {
+                parent_extent = desc->parent_ring_extent;
+            } else if (desc->ring_limit > 0 && current_distance > desc->ring_limit) {
+                parent_extent = desc->parent_vis_extent;
+            }
+            double required_distance = parent_extent + desc->body_r + SOLAR_ILLUSTRATIVE_SATELLITE_GAP_UNITS;
+            if (desc->is_moon_id) {
+                Vec3d expanded = vec3d_scale(relative, SOLAR_ILLUSTRATIVE_MOON_DISTANCE_FACTOR);
+                if (vec3d_length(expanded) > required_distance) {
+                    position = vec3d_add(parent_pos, expanded);
+                } else {
+                    position = vec3d_add(parent_pos, vec3d_scale(relative,
+                        (current_distance * desc->spread + required_distance) / current_distance));
+                }
+            } else {
+                position = vec3d_add(parent_pos, vec3d_scale(relative,
+                    (current_distance * desc->spread + required_distance) / current_distance));
+            }
+        }
+    } else if (!morphing(mode)) {
+        position = trail_sample_render(trails, body_index, desc->trail, desc->point_count, point_index);
+    } else {
+        position = trail_point_with_parent(system, trails, body_index, point_index, mode, parent);
+    }
+
+    if (frame == RENDER_TRAILS_ABSOLUTE) return position;
+
+    if (frame == RENDER_TRAILS_COROTATING && slot->ref >= 0 && point_index < slot->ref_count
+        && (slot->parent_fixed || point_index < slot->parent_count)) {
+        if (!slot->rot_valid[point_index]) {
+            Vec3d p_then = slot->parent_fixed ? slot->p_now
+                : trail_slot_p_then(cache, system, trails, slot, point_index, mode);
+            Vec3d r_then = trail_point_with_parent(system, trails, (size_t)slot->ref, point_index, mode,
+                cache->parent[slot->ref]);
+            Vec3d d_then = vec3d_sub(r_then, p_then);
+            double len_then = hypot(d_then.x, d_then.z);
+            if (len_then > 0.0 && slot->len_now > 0.0) {
+                double ux0 = d_then.x / len_then, uz0 = d_then.z / len_then;
+                double ux1 = slot->d_now.x / slot->len_now, uz1 = slot->d_now.z / slot->len_now;
+                slot->cos_a[point_index] = ux1 * ux0 + uz1 * uz0;
+                slot->sin_a[point_index] = uz1 * ux0 - ux1 * uz0;
+                slot->rot_valid[point_index] = 2;
+            } else {
+                slot->rot_valid[point_index] = 1;
+            }
+        }
+        if (slot->rot_valid[point_index] == 2) {
+            Vec3d p_then = slot->parent_fixed ? slot->p_now : slot->p_then[point_index];
+            Vec3d rel = vec3d_sub(position, p_then);
+            Vec3d rotated = {
+                slot->cos_a[point_index] * rel.x - slot->sin_a[point_index] * rel.z,
+                rel.y,
+                slot->sin_a[point_index] * rel.x + slot->cos_a[point_index] * rel.z,
+            };
+            return vec3d_add(slot->p_now, rotated);
+        }
+    }
+
+    if (slot->parent_fixed) return position;
+    Vec3d p_then = trail_slot_p_then(cache, system, trails, slot, point_index, mode);
+    return vec3d_add(vec3d_sub(position, p_then), slot->p_now);
+}
+
 static double trail_path_pixels(const RenderFrameCache *cache, const SolarSystem *system, const BodyTrails *trails,
-    size_t body, size_t first, size_t shown, RenderScaleMode mode, RenderTrailFrame frame, Vec3d camera_world,
-    const Camera3D *camera, double viewport_height)
+    size_t body, const TrailBodyDesc *desc, TrailParentSlot *slot, size_t first, size_t shown, RenderScaleMode mode,
+    RenderTrailFrame frame, Vec3d camera_world, const Camera3D *camera, double viewport_height)
 {
     if (shown < 2) return 0.0;
     const size_t samples = shown < 128 ? shown : 128;
-    Vec3d previous = renderer_trail_point_cached(cache, system, trails, body, first, mode, frame);
+    Vec3d previous = slot
+        ? trail_point_in_slot(cache, system, trails, body, desc, slot, first, mode, frame)
+        : renderer_trail_point_cached(cache, system, trails, body, first, mode, frame);
     double length = 0, nearest = vec3d_length(vec3d_sub(previous, camera_world));
     for (size_t k = 1; k < samples; ++k) {
         size_t index = first + (shown - 1) * k / (samples - 1);
-        Vec3d point = renderer_trail_point_cached(cache, system, trails, body, index, mode, frame);
+        Vec3d point = slot
+            ? trail_point_in_slot(cache, system, trails, body, desc, slot, index, mode, frame)
+            : renderer_trail_point_cached(cache, system, trails, body, index, mode, frame);
         length += vec3d_length(vec3d_sub(point, previous));
         nearest = fmin(nearest, vec3d_length(vec3d_sub(point, camera_world)));
         previous = point;
@@ -842,7 +1055,8 @@ double renderer_trail_window_pixels(const RenderFrameCache *cache, const SolarSy
     size_t total = body_trails_point_count(trails, body_index);
     if (first >= total || shown < 2 || shown > total - first) return 0.0;
     Vec3d camera_world = vec3d_add(origin, (Vec3d){camera.position.x, camera.position.y, camera.position.z});
-    return trail_path_pixels(cache, system, trails, body_index, first, shown, mode, frame, camera_world, &camera, viewport_height);
+    return trail_path_pixels(cache, system, trails, body_index, NULL, NULL, first, shown, mode, frame,
+        camera_world, &camera, viewport_height);
 }
 
 /* `cache` holds this frame's parents and positions: trails visit up to ~130k
@@ -936,6 +1150,7 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
         last_trail_mode = mode;
     }
     ++trail_extent_frame;
+    trail_parent_cache.slot_count = 0;
     rlBegin(RL_LINES);
     for (size_t i = 0; i < system->body_count; ++i) {
         const Body *body = &system->bodies[i];
@@ -966,12 +1181,16 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
             edge = render_edge_on_fade(vec3d_cross(vec3d_sub(body->position_m, p->position_m), vec3d_sub(body->velocity_mps, p->velocity_mps)),
                 vec3d_sub(cache->position[parent], camera_world));
         }
+        int ref = trail_frame == RENDER_TRAILS_COROTATING ? cache->corot_ref[i] : -1;
+        TrailParentSlot *slot = parent >= 0
+            ? trail_parent_cache_acquire(cache, system, trails, parent, ref, mode, trail_frame) : NULL;
+        TrailBodyDesc desc = trail_body_desc(system, trails, i, parent, mode);
         Color color = renderer_body_color(body);
         color.a = 235;
         /* Draw only as finely as the drawn trail window's on-screen length can show. */
         if (!trail_extent_valid[i] || (i + trail_extent_frame) % TRAIL_EXTENT_REFRESH_FRAMES == 0 || point_count < trail_extent_points[i]) {
-            trail_extent_pixels[i] = trail_path_pixels(cache, system, trails, i, first, shown, mode, trail_frame,
-                camera_world, camera, viewport_height);
+            trail_extent_pixels[i] = trail_path_pixels(cache, system, trails, i, &desc, slot, first, shown, mode,
+                trail_frame, camera_world, camera, viewport_height);
             trail_extent_points[i] = point_count;
             trail_extent_valid[i] = true;
         }
@@ -988,10 +1207,10 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
          * the simulation and synchronized history are immutable while drawing.
          * Opacity follows the sample's age so recent motion reads first. */
         size_t previous = first;
-        Vec3d start = renderer_trail_point_cached(cache, system, trails, i, first, mode, trail_frame);
+        Vec3d start = trail_point_in_slot(cache, system, trails, i, &desc, slot, first, mode, trail_frame);
         unsigned start_code = render_frustum_outcode(&view, start);
         for (size_t j = first + stride; j < point_count; j += stride) {
-            Vec3d end = renderer_trail_point_cached(cache, system, trails, i, j, mode, trail_frame);
+            Vec3d end = trail_point_in_slot(cache, system, trails, i, &desc, slot, j, mode, trail_frame);
             unsigned end_code = render_frustum_outcode(&view, end);
             if (!(start_code & end_code)) {
                 float alpha_a = render_trail_alpha(previous - first, shown);
@@ -1011,7 +1230,7 @@ static void draw_trails(const RenderFrameCache *cache, const SolarSystem *system
             previous = j;
         }
         if (previous + 1 < point_count) {
-            Vec3d end = renderer_trail_point_cached(cache, system, trails, i, point_count - 1, mode, trail_frame);
+            Vec3d end = trail_point_in_slot(cache, system, trails, i, &desc, slot, point_count - 1, mode, trail_frame);
             if (!(start_code & render_frustum_outcode(&view, end))) {
                 float alpha_a = render_trail_alpha(previous - first, shown);
                 if (own_fade) {
@@ -1717,19 +1936,53 @@ static inline float crossing_disc_fade(Vec3d point, Vec3d camera, const GuideDis
     return fade;
 }
 
+static inline unsigned orbit_frustum_outcode(const RenderFrustum *frustum, Vec3d point)
+{
+    double x = point.x - frustum->apex.x, y = point.y - frustum->apex.y, z = point.z - frustum->apex.z;
+    unsigned code = 0;
+    for (unsigned k = 0; k < 4; ++k) {
+        const Vec3d *n = &frustum->normal[k];
+        if (x * n->x + y * n->y + z * n->z > 0.0) code |= 1u << k;
+    }
+    return code;
+}
+
 static void draw_orbit_guides(const FrameContext *ctx)
 {
     const SolarSystem *system = ctx->system;
     Vec3d camera_world = vec3d_add(ctx->origin, (Vec3d){ctx->camera.position.x, ctx->camera.position.y, ctx->camera.position.z});
+    double aspect = render_aspect();
     RenderFrustum view = render_frustum(camera_world,
         (Vec3d){ctx->forward.x, ctx->forward.y, ctx->forward.z},
         (Vec3d){ctx->camera.up.x, ctx->camera.up.y, ctx->camera.up.z}, ctx->camera.fovy,
-        render_aspect(), 0.05);
+        aspect, 0.05);
+    /* Corner rays of the widened view pyramid, used to cull orbits whose inner
+     * radius strictly encloses the pyramid slice through their orbital plane. */
+    const double pi = 3.14159265358979323846;
+    double safe_fovy = ctx->camera.fovy > 0.0 && ctx->camera.fovy < 180.0 ? ctx->camera.fovy : 45.0;
+    double tan_y = tan(safe_fovy * pi / 360.0) * 1.05;
+    double tan_x = tan_y * aspect;
+    Vec3d fwd_v = {ctx->forward.x, ctx->forward.y, ctx->forward.z};
+    Vec3d up_v = {ctx->camera.up.x, ctx->camera.up.y, ctx->camera.up.z};
+    Vec3d side_v = vec3d_cross(fwd_v, up_v);
+    double side_len = vec3d_length(side_v);
+    if (!(side_len > 0.0)) {
+        side_v = vec3d_cross(fwd_v, fabs(fwd_v.y) < 0.9 ? (Vec3d){0, 1, 0} : (Vec3d){1, 0, 0});
+        side_len = vec3d_length(side_v);
+    }
+    Vec3d right_v = side_len > 0.0 ? vec3d_scale(side_v, 1.0 / side_len) : (Vec3d){1, 0, 0};
+    Vec3d true_up_v = vec3d_cross(right_v, fwd_v);
+    Vec3d corner_rays[4] = {
+        vec3d_add(fwd_v, vec3d_add(vec3d_scale(right_v, -tan_x), vec3d_scale(true_up_v, -tan_y))),
+        vec3d_add(fwd_v, vec3d_add(vec3d_scale(right_v,  tan_x), vec3d_scale(true_up_v, -tan_y))),
+        vec3d_add(fwd_v, vec3d_add(vec3d_scale(right_v,  tan_x), vec3d_scale(true_up_v,  tan_y))),
+        vec3d_add(fwd_v, vec3d_add(vec3d_scale(right_v, -tan_x), vec3d_scale(true_up_v,  tan_y))),
+    };
+
     /* Large on-screen body discs (radius >= 8 CSS px): fade sibling/parent
      * orbit guides that cross in front of a framed planet or moon disc. */
     GuideDisc discs[16];
     size_t disc_count = 0;
-    double min_disc_r2 = 1e30;
     for (size_t j = 0; j < system->body_count && j < SOLAR_SYSTEM_BODY_CAPACITY && disc_count < 16; ++j) {
         const Body *other = &system->bodies[j];
         if ((int)j == observer_body || other->radius_quality == PHYSICAL_UNKNOWN) continue;
@@ -1737,15 +1990,12 @@ static void draw_orbit_guides(const FrameContext *ctx)
         Vec3d to = vec3d_sub(pos, camera_world);
         double dist = vec3d_length(to);
         if (!(dist > ctx->radius[j])) continue;
-        if (vec3d_dot(to, (Vec3d){ctx->forward.x, ctx->forward.y, ctx->forward.z}) <= 0.0) continue;
+        if (vec3d_dot(to, fwd_v) <= 0.0) continue;
         if (render_projected_radius_pixels(ctx->radius[j], dist, ctx->camera.fovy, ctx->viewport_height) < 8.0) continue;
         double sin_lim = 1.6 * ctx->radius[j] / dist;
-        double r = (double)ctx->radius[j];
-        double r2 = r * r;
-        if (r2 < min_disc_r2) min_disc_r2 = r2;
         discs[disc_count++] = (GuideDisc){j, pos, vec3d_scale(to, 1.0 / dist), ctx->radius[j], dist, sin_lim * sin_lim};
     }
-    const double pi = 3.14159265358979323846;
+    bool scale_morph = morphing(ctx->mode);
     rlBegin(RL_LINES);
     for (size_t i = 0; i < system->body_count && i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
         const Body *body = &system->bodies[i];
@@ -1774,6 +2024,81 @@ static void draw_orbit_guides(const FrameContext *ctx)
             ? fmax(a_pixels * 0.5, RENDER_ORBIT_GUIDE_MIN_PIXELS) : a_pixels) : 0;
         if (!segments) continue;
 
+        bool spread = ctx->mode != RENDER_SCALE_REAL && !(body->kind != BODY_KIND_MOON && parent->kind == BODY_KIND_STAR);
+        /* Illustrative spreading pushes every moon out by its clearance
+         * (A135), so every guide follows it. The clearance depends on the
+         * distance only where an orbit crosses a ring edge; otherwise it is
+         * one number for the whole orbit. The Moon's eightfold expansion
+         * keeps the full per-vertex form. */
+        double clearance = -1.0;
+        double min_clearance = 0.0, max_clearance = 0.0;
+        if (spread) {
+            double apoapsis = meters_to_render_units(guide.semi_major_m * (1.0 + guide.eccentricity));
+            double at_apoapsis = satellite_clearance(body, parent, apoapsis, ctx->mode);
+            min_clearance = at_apoapsis;
+            max_clearance = at_apoapsis;
+            if (body->id != BODY_ID_MOON) {
+                double periapsis = meters_to_render_units(guide.semi_major_m * (1.0 - guide.eccentricity));
+                double at_periapsis = satellite_clearance(body, parent, periapsis, ctx->mode);
+                if (at_periapsis < min_clearance) min_clearance = at_periapsis;
+                if (at_periapsis > max_clearance) max_clearance = at_periapsis;
+                /* Equal unless the orbit crosses a ring edge, where the two
+                 * differ by a whole ring extent; the tolerance only absorbs
+                 * rounding. */
+                if (fabs(at_periapsis - at_apoapsis) <= 1e-9 * at_periapsis) clearance = at_periapsis;
+            }
+        }
+        /* Frustum-cull the bounding sphere and oriented orbital rectangle
+         * before trig, colour/fade evaluation, and vertex emission. */
+        double apo_true = meters_to_render_units(guide.semi_major_m * (1.0 + guide.eccentricity));
+        double spread_mult = spread ? render_moon_spread_factor(parent->id) : 1.0;
+        double bound_r = fmax(a_units * (1.0 + guide.eccentricity),
+            spread ? apo_true * spread_mult + fmax(max_clearance, drawn_distance) : apo_true);
+        if (frustum_culls_sphere(&view, parent_render, bound_r)) continue;
+        double a_true = meters_to_render_units(guide.semi_major_m);
+        double b_true = meters_to_render_units(guide.semi_minor_m);
+        Vec3d parent_delta = {0.0, 0.0, 0.0};
+        double parent_shift = 0.0;
+        if (!scale_morph && (!spread || body->id != BODY_ID_MOON)) {
+            Vec3d parent_raw_render = meters_vec_to_render_vec3d(parent->position_m);
+            parent_delta = vec3d_sub(parent_raw_render, parent_render);
+            parent_shift = vec3d_length(parent_delta);
+            double pad_units = (spread ? max_clearance : 0.0) + parent_shift * spread_mult;
+            if (render_frustum_culls_ellipse(&view, parent_render, guide.periapsis, guide.ahead,
+                a_true, b_true, guide.eccentricity, spread_mult, pad_units)) continue;
+        }
+        double peri_min = a_true * (1.0 - guide.eccentricity) * spread_mult
+            + (spread ? min_clearance : 0.0) - parent_shift * spread_mult;
+        if (!scale_morph && (!spread || body->id != BODY_ID_MOON) && peri_min > 0.0) {
+            /* If the entire view pyramid slices the orbital plane strictly
+             * inside the orbit's inner radius, no segment can cross the view. */
+            double hole_r = peri_min * 0.90;
+            double hole_r2 = hole_r * hole_r;
+            Vec3d plane_n = vec3d_cross(guide.periapsis, guide.ahead);
+            double d0 = vec3d_dot(vec3d_sub(camera_world, parent_render), plane_n);
+            if (d0 != 0.0) {
+                bool inside_hole = true;
+                for (int rc = 0; rc < 4; ++rc) {
+                    double rn = vec3d_dot(corner_rays[rc], plane_n);
+                    if (d0 * rn >= 0.0) { inside_hole = false; break; }
+                    double t = -d0 / rn;
+                    Vec3d q = vec3d_add(camera_world, vec3d_scale(corner_rays[rc], t));
+                    Vec3d dq = vec3d_sub(q, parent_render);
+                    if (vec3d_dot(dq, dq) >= hole_r2) { inside_hole = false; break; }
+                }
+                if (inside_hole) continue;
+            }
+        }
+
+        /* When zoomed onto an inner moon (e.g. Pan), distant irregular moons
+         * around the same parent have a huge a_units / parent_distance, yet the
+         * moons themselves sit far off-screen. Only use dense u^3 cubic
+         * sampling when the body sits in/near view and close to the camera;
+         * off-screen faint unknown-radius moons also drop to a coarse curve. */
+        bool body_near_view = !frustum_culls_sphere(&view, ctx->cache.position[i],
+            fmax((double)ctx->radius[i] * 8.0, 0.05 * a_units));
+        if (faint && !body_near_view && segments > 48) segments = 48;
+
         /* Planets read first, then dwarf planets and moons; markers of
          * unknown size (mostly tiny irregular moons) stay faint, so a 291-moon
          * family is a haze of paths, not a scribble. Small guides fade in. */
@@ -1784,29 +2109,38 @@ static void draw_orbit_guides(const FrameContext *ctx)
         alpha *= render_edge_on_fade(vec3d_cross(guide.periapsis, guide.ahead), vec3d_sub(parent_render, camera_world));
         Color color = renderer_body_color(body);
 
-        bool spread = ctx->mode != RENDER_SCALE_REAL && !(body->kind != BODY_KIND_MOON && parent->kind == BODY_KIND_STAR);
-        /* Illustrative spreading pushes every moon out by its clearance
-         * (A135), so every guide follows it. The clearance depends on the
-         * distance only where an orbit crosses a ring edge; otherwise it is
-         * one number for the whole orbit. The Moon's eightfold expansion
-         * keeps the full per-vertex form. */
-        double clearance = -1.0;
-        if (spread && body->id != BODY_ID_MOON) {
-            double periapsis = meters_to_render_units(guide.semi_major_m * (1 - guide.eccentricity));
-            double apoapsis = meters_to_render_units(guide.semi_major_m * (1 + guide.eccentricity));
-            double at_periapsis = satellite_clearance(body, parent, periapsis, ctx->mode);
-            /* Equal unless the orbit crosses a ring edge, where the two
-             * differ by a whole ring extent; the tolerance only absorbs
-             * rounding. */
-            if (fabs(at_periapsis - satellite_clearance(body, parent, apoapsis, ctx->mode)) <= 1e-9 * at_periapsis)
-                clearance = at_periapsis;
+        /* Pre-filter large discs to only those whose fade cone and depth range
+         * can intersect this orbit's bounding shell around its parent. */
+        Vec3d own_center = ctx->cache.position[i];
+        double own_radius = body->radius_quality == PHYSICAL_UNKNOWN ? 0 : ctx->radius[i];
+        bool own_fade = own_radius > 0 && body_pixels(ctx, i, ctx->radius[i]) >= 3.0;
+        GuideDisc orbit_discs[16];
+        size_t orbit_disc_count = 0;
+        double orbit_min_disc_r2 = own_fade ? own_radius * own_radius : 1e30;
+        if (disc_count > 0) {
+            Vec3d to_orbit = vec3d_sub(parent_render, camera_world);
+            double to_orbit_len2 = vec3d_dot(to_orbit, to_orbit);
+            double min_cam_dist = fmax(peri_min - parent_distance, 0.0);
+            for (size_t d = 0; d < disc_count; ++d) {
+                if (discs[d].body == i) continue;
+                double orbit_along = vec3d_dot(to_orbit, discs[d].dir);
+                if (orbit_along - bound_r >= discs[d].distance || orbit_along + bound_r <= 0.0) continue;
+                if (discs[d].sin_limit_sq < 0.9) {
+                    double cos_lim = sqrt(1.0 - discs[d].sin_limit_sq);
+                    if (min_cam_dist * cos_lim >= discs[d].distance) continue;
+                    double perp2 = fmax(to_orbit_len2 - orbit_along * orbit_along, 0.0);
+                    double max_along = fmin(discs[d].distance, orbit_along + bound_r);
+                    double tan_lim = sqrt(discs[d].sin_limit_sq) / cos_lim;
+                    double allow = bound_r + max_along * tan_lim;
+                    if (perp2 > allow * allow) continue;
+                }
+                orbit_discs[orbit_disc_count++] = discs[d];
+                double r2 = discs[d].radius * discs[d].radius;
+                if (r2 < orbit_min_disc_r2) orbit_min_disc_r2 = r2;
+            }
         }
-        /* Frustum-cull the orbit's bounding sphere before evaluating up to
-         * 360 close-up cubic vertices for off-screen moons. */
-        double apo_true = meters_to_render_units(guide.semi_major_m * (1.0 + guide.eccentricity));
-        double bound_r = fmax(a_units * (1.0 + guide.eccentricity),
-            spread ? apo_true * render_moon_spread_factor(parent->id) + fmax(clearance, drawn_distance) : apo_true);
-        if (frustum_culls_sphere(&view, parent_render, bound_r)) continue;
+        bool has_disc_fade = own_fade || orbit_disc_count > 0;
+
         /* The body's eccentric anomaly from its perifocal coordinates:
          * x = a (cos E - e), y = b sin E. */
         double cos0 = vec3d_dot(r, guide.periapsis) / guide.semi_major_m + guide.eccentricity;
@@ -1815,20 +2149,40 @@ static void draw_orbit_guides(const FrameContext *ctx)
         cos0 = norm > 0 ? cos0 / norm : 1.0;
         sin0 = norm > 0 ? sin0 / norm : 0.0;
         double e0 = atan2(sin0, cos0);
-        bool close = a_pixels > 2500.0;
+        double body_a_pixels = render_projected_radius_pixels(a_units,
+            fmax((double)ctx->distance[i], 1e-12), ctx->camera.fovy, ctx->viewport_height);
+        bool close = a_pixels > 2500.0 && body_near_view
+            && (body_a_pixels > 2500.0 || (double)ctx->distance[i] < 0.25 * a_units);
         double step_cos = cos(2 * pi / segments), step_sin = sin(2 * pi / segments);
         /* Close-up cubic loop starts at u = -1 (E = e0 - pi, opposite side). */
         double c = close ? -cos0 : cos0, s = close ? -sin0 : sin0;
-        Vec3d previous = orbit_guide_vertex(system, parent_index, body, parent, parent_render, render_orbit_guide_point(&guide, c, s), ctx->mode, spread, clearance);
-        unsigned previous_code = render_frustum_outcode(&view, previous);
-        /* A framed body's own guide fades where it passes in front of its
-         * disc; crossing guides also fade in front of large framed discs. */
-        Vec3d own_center = ctx->cache.position[i];
-        double own_radius = body->radius_quality == PHYSICAL_UNKNOWN ? 0 : ctx->radius[i];
-        bool own_fade = own_radius > 0 && body_pixels(ctx, i, ctx->radius[i]) >= 3.0;
-        float previous_fade = own_fade ? render_own_disc_fade(previous, camera_world, own_center, own_radius) : 1.0f;
-        if (disc_count > 0 && previous_fade > 0.0f)
-            previous_fade = fminf(previous_fade, crossing_disc_fade(previous, camera_world, discs, disc_count, i));
+        bool fast_vertex = !scale_morph && body->id != BODY_ID_MOON && (!spread || clearance >= 0.0);
+        Vec3d u_axis = vec3d_scale(guide.periapsis, a_true);
+        Vec3d v_axis = vec3d_scale(guide.ahead, b_true);
+        double ecc = guide.eccentricity;
+        double fast_clear = clearance >= 0.0 ? clearance : 0.0;
+
+        Vec3d previous;
+        if (fast_vertex) {
+            double ce = c - ecc;
+            Vec3d rel = {parent_delta.x + u_axis.x * ce + v_axis.x * s,
+                parent_delta.y + u_axis.y * ce + v_axis.y * s,
+                parent_delta.z + u_axis.z * ce + v_axis.z * s};
+            if (spread) {
+                double d_rel = sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z);
+                if (d_rel > 0.0) {
+                    double sc = (d_rel * spread_mult + fast_clear) / d_rel;
+                    rel.x *= sc; rel.y *= sc; rel.z *= sc;
+                }
+            }
+            previous = (Vec3d){parent_render.x + rel.x, parent_render.y + rel.y, parent_render.z + rel.z};
+        } else {
+            previous = orbit_guide_vertex(system, parent_index, body, parent, parent_render,
+                render_orbit_guide_point(&guide, c, s), ctx->mode, spread, clearance);
+        }
+        unsigned previous_code = orbit_frustum_outcode(&view, previous);
+        bool prev_fade_valid = false;
+        float previous_fade = 1.0f;
         for (int k = 1; k <= segments; ++k) {
             if (close) {
                 /* u in [-1, 1] around the orbit; E - E0 = pi u^3 is dense at the
@@ -1841,19 +2195,47 @@ static void draw_orbit_guides(const FrameContext *ctx)
                 s = s * step_cos + c * step_sin;
                 c = next_c;
             }
-            Vec3d point = orbit_guide_vertex(system, parent_index, body, parent, parent_render, render_orbit_guide_point(&guide, c, s), ctx->mode, spread, clearance);
-            unsigned code = render_frustum_outcode(&view, point);
-            float fade = own_fade ? render_own_disc_fade(point, camera_world, own_center, own_radius) : 1.0f;
-            if (disc_count > 0 && fade > 0.0f)
-                fade = fminf(fade, crossing_disc_fade(point, camera_world, discs, disc_count, i));
+            Vec3d point;
+            if (fast_vertex) {
+                double ce = c - ecc;
+                Vec3d rel = {parent_delta.x + u_axis.x * ce + v_axis.x * s,
+                    parent_delta.y + u_axis.y * ce + v_axis.y * s,
+                    parent_delta.z + u_axis.z * ce + v_axis.z * s};
+                if (spread) {
+                    double d_rel = sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z);
+                    if (d_rel > 0.0) {
+                        double sc = (d_rel * spread_mult + fast_clear) / d_rel;
+                        rel.x *= sc; rel.y *= sc; rel.z *= sc;
+                    }
+                }
+                point = (Vec3d){parent_render.x + rel.x, parent_render.y + rel.y, parent_render.z + rel.z};
+            } else {
+                point = orbit_guide_vertex(system, parent_index, body, parent, parent_render,
+                    render_orbit_guide_point(&guide, c, s), ctx->mode, spread, clearance);
+            }
+            unsigned code = orbit_frustum_outcode(&view, point);
             if (!(code & previous_code)) {
-                Vec3d seg = vec3d_sub(point, previous);
-                bool check_mid = disc_count > 0 && (previous_fade < 1.0f || fade < 1.0f || vec3d_dot(seg, seg) > min_disc_r2);
+                if (has_disc_fade && !prev_fade_valid) {
+                    previous_fade = own_fade ? render_own_disc_fade(previous, camera_world, own_center, own_radius) : 1.0f;
+                    if (orbit_disc_count > 0 && previous_fade > 0.0f)
+                        previous_fade = fminf(previous_fade, crossing_disc_fade(previous, camera_world, orbit_discs, orbit_disc_count, i));
+                }
+                float fade = 1.0f;
+                if (has_disc_fade) {
+                    fade = own_fade ? render_own_disc_fade(point, camera_world, own_center, own_radius) : 1.0f;
+                    if (orbit_disc_count > 0 && fade > 0.0f)
+                        fade = fminf(fade, crossing_disc_fade(point, camera_world, orbit_discs, orbit_disc_count, i));
+                }
+                bool check_mid = false;
+                if (has_disc_fade) {
+                    Vec3d seg = vec3d_sub(point, previous);
+                    check_mid = previous_fade < 1.0f || fade < 1.0f || vec3d_dot(seg, seg) > orbit_min_disc_r2;
+                }
                 if (check_mid) {
                     Vec3d mid = vec3d_scale(vec3d_add(previous, point), 0.5);
                     float mid_fade = own_fade ? render_own_disc_fade(mid, camera_world, own_center, own_radius) : 1.0f;
-                    if (mid_fade > 0.0f)
-                        mid_fade = fminf(mid_fade, crossing_disc_fade(mid, camera_world, discs, disc_count, i));
+                    if (orbit_disc_count > 0 && mid_fade > 0.0f)
+                        mid_fade = fminf(mid_fade, crossing_disc_fade(mid, camera_world, orbit_discs, orbit_disc_count, i));
                     if (previous_fade > 0.0f || mid_fade > 0.0f) {
                         line_vertex(renderer_relative_vector(previous, ctx->origin), color, alpha * previous_fade);
                         line_vertex(renderer_relative_vector(mid, ctx->origin), color, alpha * mid_fade);
@@ -1866,10 +2248,13 @@ static void draw_orbit_guides(const FrameContext *ctx)
                     line_vertex(renderer_relative_vector(previous, ctx->origin), color, alpha * previous_fade);
                     line_vertex(renderer_relative_vector(point, ctx->origin), color, alpha * fade);
                 }
+                previous_fade = fade;
+                prev_fade_valid = has_disc_fade;
+            } else {
+                prev_fade_valid = false;
             }
             previous = point;
             previous_code = code;
-            previous_fade = fade;
         }
     }
     rlEnd();
@@ -1883,22 +2268,46 @@ static void draw_belt(const FrameContext *ctx)
 {
     const RenderResources *resources = ctx->resources;
     if (ctx->star < 0 || !resources->belt_mesh_count) return;
-    float days = (float)ctx->view->days_since_epoch;
-    float sun[3] = {ctx->star_position.x, ctx->star_position.y, ctx->star_position.z};
     float au = meters_to_render_units(SOLAR_AU_METERS);
-    float viewport[2] = {(float)GetRenderWidth(), (float)GetRenderHeight()};
-    float size = 1.4f * pixel_scale;
-    SetShaderValue(resources->belt_shader, resources->loc_belt_days, &days, SHADER_UNIFORM_FLOAT);
-    SetShaderValue(resources->belt_shader, resources->loc_belt_sun, sun, SHADER_UNIFORM_VEC3);
-    SetShaderValue(resources->belt_shader, resources->loc_belt_au, &au, SHADER_UNIFORM_FLOAT);
-    SetShaderValue(resources->belt_shader, resources->loc_belt_viewport, viewport, SHADER_UNIFORM_VEC2);
-    SetShaderValue(resources->belt_shader, resources->loc_belt_size, &size, SHADER_UNIFORM_FLOAT);
     /* In CSS pixels, like every other budget, so HiDPI does not change it. */
     float focal = (float)(ctx->viewport_height / (2.0 * tan(ctx->camera.fovy * DEG2RAD / 2.0)));
-    SetShaderValue(resources->belt_shader, resources->loc_belt_focal, &focal, SHADER_UNIFORM_FLOAT);
-    rlDrawRenderBatchActive();
-    for (int k = 0; k < resources->belt_mesh_count; ++k)
-        DrawMesh(resources->belt_meshes[k], resources->belt_material, (Matrix){1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+    Vec3d camera_world = vec3d_add(ctx->origin, (Vec3d){ctx->camera.position.x, ctx->camera.position.y, ctx->camera.position.z});
+    Vec3d sun_world = ctx->cache.position[ctx->star];
+    RenderFrustum view = render_frustum(camera_world,
+        (Vec3d){ctx->forward.x, ctx->forward.y, ctx->forward.z},
+        (Vec3d){ctx->camera.up.x, ctx->camera.up.y, ctx->camera.up.z}, ctx->camera.fovy,
+        render_aspect(), 0.05);
+    double sun_along = vec3d_dot(vec3d_sub(sun_world, camera_world),
+        (Vec3d){ctx->forward.x, ctx->forward.y, ctx->forward.z});
+
+    bool prepared = false;
+    for (int k = 0; k < resources->belt_mesh_count; ++k) {
+        const Mesh *mesh = &resources->belt_meshes[k];
+        float max_apo_au = 0.0f, max_a_au = 0.0f;
+        if (render_belt_get_mesh_bounds(mesh->vaoId, mesh->indices, &max_apo_au, &max_a_au)) {
+            double bound_r = (double)max_apo_au * (double)au * 1.005;
+            if (frustum_culls_sphere(&view, sun_world, bound_r)) continue;
+            if (sun_along > bound_r) {
+                double min_w = (sun_along - bound_r) * 0.999;
+                if ((double)max_a_au * (double)au * (double)focal / min_w <= 24.9) continue;
+            }
+        }
+        if (!prepared) {
+            float days = (float)ctx->view->days_since_epoch;
+            float sun[3] = {ctx->star_position.x, ctx->star_position.y, ctx->star_position.z};
+            float viewport[2] = {(float)GetRenderWidth(), (float)GetRenderHeight()};
+            float size = 1.4f * pixel_scale;
+            SetShaderValue(resources->belt_shader, resources->loc_belt_days, &days, SHADER_UNIFORM_FLOAT);
+            SetShaderValue(resources->belt_shader, resources->loc_belt_sun, sun, SHADER_UNIFORM_VEC3);
+            SetShaderValue(resources->belt_shader, resources->loc_belt_au, &au, SHADER_UNIFORM_FLOAT);
+            SetShaderValue(resources->belt_shader, resources->loc_belt_viewport, viewport, SHADER_UNIFORM_VEC2);
+            SetShaderValue(resources->belt_shader, resources->loc_belt_size, &size, SHADER_UNIFORM_FLOAT);
+            SetShaderValue(resources->belt_shader, resources->loc_belt_focal, &focal, SHADER_UNIFORM_FLOAT);
+            rlDrawRenderBatchActive();
+            prepared = true;
+        }
+        DrawMesh(*mesh, resources->belt_material, (Matrix){1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+    }
 }
 
 /* Phase 1. Milky Way backdrop: a huge inside-out sphere centred on the camera,

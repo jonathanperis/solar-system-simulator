@@ -398,6 +398,63 @@ unsigned render_frustum_outcode(const RenderFrustum *frustum, Vec3d point)
     return code;
 }
 
+bool render_frustum_culls_ellipse(const RenderFrustum *frustum, Vec3d focus, Vec3d periapsis, Vec3d ahead,
+    double semi_major_units, double semi_minor_units, double eccentricity, double spread_factor, double pad_units)
+{
+    if (!frustum || !(semi_major_units > 0.0) || !(semi_minor_units >= 0.0) || !(spread_factor >= 0.0) || !(pad_units >= 0.0))
+        return false;
+    double a = semi_major_units * spread_factor;
+    double b = semi_minor_units * spread_factor;
+    double ua = a + pad_units;
+    double vb = b + pad_units;
+    Vec3d center = vec3d_sub(focus, vec3d_scale(periapsis, eccentricity * a));
+    Vec3d u = vec3d_scale(periapsis, ua);
+    Vec3d v = vec3d_scale(ahead, vb);
+    /* normal[0] + normal[1] = -2 * sx * forward: catches wide ellipses behind
+     * the camera whose corners fall outside different side planes. */
+    Vec3d back = vec3d_add(frustum->normal[0], frustum->normal[1]);
+    unsigned mask = 0x1Fu;
+    for (int s0 = -1; s0 <= 1 && mask; s0 += 2) {
+        for (int s1 = -1; s1 <= 1 && mask; s1 += 2) {
+            Vec3d corner = {
+                center.x + s0 * u.x + s1 * v.x,
+                center.y + s0 * u.y + s1 * v.y,
+                center.z + s0 * u.z + s1 * v.z,
+            };
+            unsigned code = render_frustum_outcode(frustum, corner);
+            double bx = corner.x - frustum->apex.x, by = corner.y - frustum->apex.y, bz = corner.z - frustum->apex.z;
+            if (bx * back.x + by * back.y + bz * back.z > 0.0) code |= 0x10u;
+            mask &= code;
+        }
+    }
+    if (mask != 0u) return true;
+
+    /* Orbital-plane vs view-pyramid check: if the entire forward pyramid stays
+     * strictly on one side of the orbital plane containing the 4 corners, no
+     * point of the convex hull can intersect the frustum even when opposite
+     * corners lie outside different side/back planes. */
+    Vec3d plane_n = vec3d_cross(periapsis, ahead);
+    double plane_len = vec3d_length(plane_n);
+    Vec3d r2 = vec3d_sub(frustum->normal[0], frustum->normal[1]);
+    Vec3d f2 = vec3d_scale(vec3d_add(frustum->normal[0], frustum->normal[1]), -1.0);
+    Vec3d u2 = vec3d_sub(frustum->normal[2], frustum->normal[3]);
+    Vec3d fy2 = vec3d_add(frustum->normal[2], frustum->normal[3]);
+    double r2_len = vec3d_length(r2), f2_len = vec3d_length(f2), u2_len = vec3d_length(u2);
+    if (plane_len > 0.0 && r2_len > 0.0 && f2_len > 0.0 && u2_len > 0.0) {
+        Vec3d n = vec3d_scale(plane_n, 1.0 / plane_len);
+        Vec3d right = vec3d_scale(r2, 1.0 / r2_len);
+        Vec3d f = vec3d_scale(f2, 1.0 / f2_len);
+        Vec3d true_up = vec3d_scale(u2, 1.0 / u2_len);
+        double tan_x = f2_len / r2_len;
+        double tan_y = vec3d_length(fy2) / u2_len;
+        double d0 = vec3d_dot(vec3d_sub(frustum->apex, focus), n);
+        double fn = vec3d_dot(f, n);
+        double spread_lim = fabs(vec3d_dot(right, n)) * tan_x + fabs(vec3d_dot(true_up, n)) * tan_y;
+        if ((d0 > 0.0 && fn - spread_lim > 0.0) || (d0 < 0.0 && fn + spread_lim < 0.0)) return true;
+    }
+    return false;
+}
+
 static double distance_squared(Vec3d a, Vec3d b)
 {
     double x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
@@ -953,23 +1010,97 @@ double render_belt_mean_motion(double a_au)
     return sqrt(SOLAR_SUN_GM_M3PS2 / (a * a * a)) * SOLAR_DAY_SECONDS;
 }
 
-Vec3d render_belt_position(const RenderBeltBody *body, double days)
+static void belt_basis_d(const RenderBeltBody *body, double out_p[3], double out_q[3])
 {
     double e = body->e, a = body->a_au;
-    double m = fmod(body->mean_anomaly0 + render_belt_mean_motion(a) * days, 2 * PI);
+    double b = a * sqrt(1.0 - e * e);
+    /* Perifocal to ecliptic (3-1-3: periapsis, inclination, node), then to
+     * simulation axes (x, y, z)_sim = (X, Z, -Y) as orbit_ecliptic_to_simulation. */
+    double cw = cos(body->periapsis), sw = sin(body->periapsis);
+    double ci = cos(body->inclination), si = sin(body->inclination);
+    double cn = cos(body->node), sn = sin(body->node);
+    double px = cw * cn - sw * sn * ci, py = cw * sn + sw * cn * ci, pz = sw * si;
+    double qx = -(sw * cn + cw * sn * ci), qy = cw * cn * ci - sw * sn, qz = cw * si;
+    out_p[0] = a * px; out_p[1] = a * pz; out_p[2] = -a * py;
+    out_q[0] = b * qx; out_q[1] = b * qz; out_q[2] = -b * qy;
+}
+
+void render_belt_basis(const RenderBeltBody *body, float out_p[3], float out_q[3])
+{
+    double p[3], q[3];
+    belt_basis_d(body, p, q);
+    for (int c = 0; c < 3; ++c) {
+        out_p[c] = (float)p[c];
+        out_q[c] = (float)q[c];
+    }
+}
+
+Vec3d render_belt_position(const RenderBeltBody *body, double days)
+{
+    double e = body->e;
+    double m = fmod(body->mean_anomaly0 + render_belt_mean_motion(body->a_au) * days, 2 * PI);
     /* Kepler's equation M = E - e sin E by Newton's method from E = M + e sin M:
      * six steps converge to below float precision for e < 0.97. */
     double E = m + e * sin(m);
     for (int k = 0; k < 6; ++k) E -= (E - e * sin(E) - m) / (1 - e * cos(E));
-    double x = a * (cos(E) - e), y = a * sqrt(1 - e * e) * sin(E);
-    /* Perifocal to ecliptic (3-1-3: periapsis, inclination, node), then to
-     * simulation axes (x, y, z)_sim = (X, Z, -Y) as orbit_ecliptic_to_simulation. */
-    double cw = cos(body->periapsis), sw = sin(body->periapsis), ci = cos(body->inclination), si = sin(body->inclination);
-    double cn = cos(body->node), sn = sin(body->node);
-    double X = x * (cw * cn - sw * sn * ci) - y * (sw * cn + cw * sn * ci);
-    double Y = x * (cw * sn + sw * cn * ci) + y * (cw * cn * ci - sw * sn);
-    double Z = x * (sw * si) + y * (cw * si);
-    return (Vec3d){X, Z, -Y};
+    double ce = cos(E) - e, se = sin(E);
+    double p[3], q[3];
+    belt_basis_d(body, p, q);
+    return (Vec3d){p[0] * ce + q[0] * se, p[1] * ce + q[1] * se, p[2] * ce + q[2] * se};
+}
+
+typedef struct BeltMeshBoundEntry {
+    unsigned int vao_id;
+    const void *sentinel;
+    float max_apoapsis_au;
+    float max_a_au;
+    bool used;
+} BeltMeshBoundEntry;
+
+#define BELT_BOUND_TABLE_CAP 16
+static BeltMeshBoundEntry belt_bound_table[BELT_BOUND_TABLE_CAP];
+static size_t belt_bound_cursor;
+
+void render_belt_set_mesh_bounds(unsigned int vao_id, const void *sentinel, float max_apoapsis_au, float max_a_au)
+{
+    if (vao_id == 0u && sentinel == NULL) return;
+    int free_idx = -1;
+    for (int i = 0; i < BELT_BOUND_TABLE_CAP; ++i) {
+        BeltMeshBoundEntry *e = &belt_bound_table[i];
+        if (e->used && e->vao_id == vao_id && e->sentinel == sentinel) {
+            e->max_apoapsis_au = max_apoapsis_au;
+            e->max_a_au = max_a_au;
+            return;
+        }
+        if (!e->used && free_idx < 0) free_idx = i;
+    }
+    int slot = free_idx >= 0 ? free_idx : (int)(belt_bound_cursor++ % BELT_BOUND_TABLE_CAP);
+    belt_bound_table[slot] = (BeltMeshBoundEntry){vao_id, sentinel, max_apoapsis_au, max_a_au, true};
+}
+
+bool render_belt_get_mesh_bounds(unsigned int vao_id, const void *sentinel, float *max_apoapsis_au, float *max_a_au)
+{
+    if (vao_id == 0u && sentinel == NULL) return false;
+    for (int i = 0; i < BELT_BOUND_TABLE_CAP; ++i) {
+        const BeltMeshBoundEntry *e = &belt_bound_table[i];
+        if (e->used && e->vao_id == vao_id && e->sentinel == sentinel) {
+            if (max_apoapsis_au) *max_apoapsis_au = e->max_apoapsis_au;
+            if (max_a_au) *max_a_au = e->max_a_au;
+            return true;
+        }
+    }
+    return false;
+}
+
+void render_belt_clear_mesh_bounds(unsigned int vao_id, const void *sentinel)
+{
+    if (vao_id == 0u && sentinel == NULL) return;
+    for (int i = 0; i < BELT_BOUND_TABLE_CAP; ++i) {
+        if (belt_bound_table[i].used && belt_bound_table[i].vao_id == vao_id
+            && belt_bound_table[i].sentinel == sentinel) {
+            belt_bound_table[i].used = false;
+        }
+    }
 }
 
 static const RenderRing uranus_rings[] = {

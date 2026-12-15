@@ -1230,8 +1230,35 @@ static void test_faint_star_loader_validation_and_chunk_slicing(void)
     assert(n_chunks == 3 && chunks[0] == 16000 && chunks[1] == 16000 && chunks[2] == 8000);
 }
 
+static void test_trail_window_pixels_handles_all_frames_and_morph_on_saturn(void)
+{
+    static SolarSystem saturn;
+    assert(solar_system_create_family(BODY_ID_SATURN, &saturn));
+    BodyTrails trails = body_trails_create();
+    for (int step = 0; step < 5; ++step) {
+        body_trails_record_system(&trails, &saturn);
+        for (int k = 0; k < 20; ++k) physics_step(saturn.bodies, saturn.body_count, 15.0);
+        saturn.elapsed_seconds += 300.0;
+    }
+    Camera3D cam = {.position = {0, 4, 8}, .target = {0, 0, 0}, .up = {0, 1, 0}, .fovy = 45.0f, .projection = CAMERA_PERSPECTIVE};
+    for (int mode = RENDER_SCALE_ILLUSTRATIVE; mode <= RENDER_SCALE_REAL; ++mode) {
+        RenderFrameCache cache;
+        renderer_frame_cache_build(&cache, &saturn, (RenderScaleMode)mode);
+        for (int frame = RENDER_TRAILS_ABSOLUTE; frame <= RENDER_TRAILS_COROTATING; ++frame) {
+            for (size_t i = 9; i < 25; ++i) {
+                size_t n = body_trails_point_count(&trails, i);
+                double px = renderer_trail_window_pixels(&cache, &saturn, &trails, i, 0, n,
+                    (RenderScaleMode)mode, (RenderTrailFrame)frame, vec3d_zero(), cam, 720.0);
+                assert(isfinite(px) && px >= 0.0);
+            }
+        }
+    }
+    body_trails_destroy(&trails);
+}
+
 int main(void)
 {
+    test_trail_window_pixels_handles_all_frames_and_morph_on_saturn();
     test_vesta_relief_and_icy_sheen_mapping();
     test_faint_star_loader_validation_and_chunk_slicing();
     test_scale_morph_blends_sizes_and_places();

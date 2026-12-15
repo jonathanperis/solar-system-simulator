@@ -854,6 +854,16 @@ static void test_belt_sample_decodes_and_matches_the_atlas_conic(void)
             double got = c == 0 ? mine.x : c == 1 ? mine.y : mine.z;
             assert(fabs(got - expected) < 2e-5); /* float elements: ~3,000 km at 5 AU */
         }
+        /* Precomputed orbital basis P/Q reproduces render_belt_position. */
+        float bp[3], bq[3];
+        render_belt_basis(&achilles, bp, bq);
+        double m = fmod(achilles.mean_anomaly0 + render_belt_mean_motion(achilles.a_au) * days, 2 * 3.14159265358979323846);
+        double E = m + achilles.e * sin(m);
+        for (int k = 0; k < 6; ++k) E -= (E - achilles.e * sin(E) - m) / (1.0 - achilles.e * cos(E));
+        double ce = cos(E) - achilles.e, se = sin(E);
+        assert(fabs((bp[0] * ce + bq[0] * se) - mine.x) < 1e-6);
+        assert(fabs((bp[1] * ce + bq[1] * se) - mine.y) < 1e-6);
+        assert(fabs((bp[2] * ce + bq[2] * se) - mine.z) < 1e-6);
     }
 }
 
@@ -1222,8 +1232,70 @@ static void test_sun_corona_glare_size_and_icy_sheen(void)
         assert(render_icy_sheen_for_body(matte[i]) == 0.0f);
 }
 
+static void test_frustum_culls_oriented_ellipse_conservatively(void)
+{
+    RenderFrustum f = render_frustum((Vec3d){0, 0, 0}, (Vec3d){0, 0, -1}, (Vec3d){0, 1, 0}, 45.0, 1.0, 0.05);
+
+    /* 1. Camera sits inside the parent-centered bounding sphere (0.15 < 1.8),
+     * yet the inclined ellipse lies entirely behind the camera (z = +0.15). */
+    assert(render_frustum_culls_ellipse(&f, (Vec3d){0, 0, 0.15}, (Vec3d){1, 0, 0}, (Vec3d){0, 1, 0},
+        1.8, 1.7, 0.2, 1.0, 0.0));
+
+    /* 2. Ellipse off to the right in view space: culled until clearance pushes
+     * its bounding box into the frustum. */
+    assert(render_frustum_culls_ellipse(&f, (Vec3d){2.5, 0, -2.0}, (Vec3d){1, 0, 0}, (Vec3d){0, 0, -1},
+        0.5, 0.5, 0.0, 1.0, 0.0));
+    assert(!render_frustum_culls_ellipse(&f, (Vec3d){2.5, 0, -2.0}, (Vec3d){1, 0, 0}, (Vec3d){0, 0, -1},
+        0.5, 0.5, 0.0, 1.0, 1.5));
+
+    /* 3. Horizontal orbit encircling the camera and crossing the forward view
+     * cannot be culled. */
+    assert(!render_frustum_culls_ellipse(&f, (Vec3d){0, 0, 0.15}, (Vec3d){1, 0, 0}, (Vec3d){0, 0, -1},
+        1.8, 1.7, 0.1, 1.0, 0.15));
+
+    /* 3b. Steeply tilted ellipse passing behind camera on the view axis (y + z
+     * = 0.07 when camera is at (0, 0, 0) looking -Z with 45 deg FOV): its
+     * plane misses the entire forward pyramid even though corners straddle. */
+    assert(render_frustum_culls_ellipse(&f, (Vec3d){0, 0, 0.07},
+        (Vec3d){0.0, 0.7071067811865475, -0.7071067811865475}, (Vec3d){1, 0, 0},
+        1.8, 1.8, 0.0, 1.0, 0.25));
+
+    /* 4. Exhaustive zero-false-cull check across tilts, eccentricities,
+     * spreads and clearances: if culled, every sampled point must lie outside. */
+    const double pi = 3.14159265358979323846;
+    for (int c = 0; c < 36; ++c) {
+        double yaw = c * 0.41, tilt = 0.25 + (c % 5) * 0.3;
+        Vec3d focus = {1.5 * cos(yaw), 0.7 * sin(c * 0.7), -1.2 + 2.2 * sin(yaw)};
+        Vec3d p = {cos(tilt), sin(tilt), 0.0};
+        Vec3d q = {0.0, 0.0, -1.0};
+        double a = 0.6 + (c % 4) * 0.35, e = 0.05 + (c % 6) * 0.12;
+        double b = a * sqrt(1.0 - e * e);
+        double spread = (c % 3 == 0) ? 2.5 : 1.0, pad = 0.08 * (c % 4);
+        if (render_frustum_culls_ellipse(&f, focus, p, q, a, b, e, spread, pad)) {
+            for (int k = 0; k < 64; ++k) {
+                double E = 2.0 * pi * (double)k / 64.0;
+                Vec3d rel_true = vec3d_add(vec3d_scale(p, a * (cos(E) - e)), vec3d_scale(q, b * sin(E)));
+                double len = vec3d_length(rel_true);
+                Vec3d pt = vec3d_add(focus, vec3d_scale(rel_true, len > 0.0 ? (len * spread + pad) / len : spread));
+                assert(render_frustum_outcode(&f, pt) != 0);
+            }
+        }
+    }
+
+    /* 5. Belt mesh bounds registry. */
+    float max_apo = 0.0f, max_a = 0.0f;
+    assert(!render_belt_get_mesh_bounds(1u, NULL, &max_apo, &max_a));
+    int dummy_key = 0;
+    render_belt_set_mesh_bounds(0u, &dummy_key, 4.25f, 3.5f);
+    assert(render_belt_get_mesh_bounds(0u, &dummy_key, &max_apo, &max_a));
+    assert(fabsf(max_apo - 4.25f) < 1e-6f && fabsf(max_a - 3.5f) < 1e-6f);
+    render_belt_clear_mesh_bounds(0u, &dummy_key);
+    assert(!render_belt_get_mesh_bounds(0u, &dummy_key, &max_apo, &max_a));
+}
+
 int main(void)
 {
+    test_frustum_culls_oriented_ellipse_conservatively();
     test_faint_star_binary_format_and_chunking();
     test_mesh_16bit_overflow_and_frustum_guards();
     test_sun_corona_glare_size_and_icy_sheen();
