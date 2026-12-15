@@ -199,6 +199,7 @@ int main(void)
         glBindAttribLocation(belt, 0, "vertexPosition");
         glBindAttribLocation(belt, 1, "vertexTexCoord");
         glBindAttribLocation(belt, 2, "vertexNormal");
+        glBindAttribLocation(belt, 3, "vertexColor");
         glBindAttribLocation(belt, 5, "vertexTexCoord2");
         glLinkProgram(belt);
         check_link(belt, "belt shader");
@@ -213,18 +214,26 @@ int main(void)
         /* Place sunOffset so the asteroid lands right at (0, 0, -5) in view space. */
         float au_units = 10.0f;
         float sun_off[3] = {(float)(-pos_au.x * au_units), (float)(-pos_au.y * au_units), (float)(-pos_au.z * au_units - 5.0)};
-        float bv[12] = {-1,-1,0, 1,-1,0, 1,1,0, -1,1,0};
+        float bp[3], bq[3];
+        render_belt_basis(&b, bp, bq);
+        float bv[12] = {bp[0],bp[1],bp[2], bp[0],bp[1],bp[2], bp[0],bp[1],bp[2], bp[0],bp[1],bp[2]};
         float buv[8] = {b.a_au,b.e, b.a_au,b.e, b.a_au,b.e, b.a_au,b.e};
-        float buv2[8] = {b.inclination,b.node, b.inclination,b.node, b.inclination,b.node, b.inclination,b.node};
-        float bnor[12] = {b.periapsis,b.mean_anomaly0,mm, b.periapsis,b.mean_anomaly0,mm,
-            b.periapsis,b.mean_anomaly0,mm, b.periapsis,b.mean_anomaly0,mm};
+        float buv2[8] = {b.mean_anomaly0,mm, b.mean_anomaly0,mm, b.mean_anomaly0,mm, b.mean_anomaly0,mm};
+        float bnor[12] = {bq[0],bq[1],bq[2], bq[0],bq[1],bq[2], bq[0],bq[1],bq[2], bq[0],bq[1],bq[2]};
+        unsigned char bcol[16] = {
+            0, 0, b.kind, 255,
+            255, 0, b.kind, 255,
+            255, 255, b.kind, 255,
+            0, 255, b.kind, 255
+        };
         unsigned short bidx[6] = {0, 1, 2, 0, 2, 3};
-        GLuint bvao, bvb[5]; glGenVertexArrays(1, &bvao); glBindVertexArray(bvao); glGenBuffers(5, bvb);
+        GLuint bvao, bvb[6]; glGenVertexArrays(1, &bvao); glBindVertexArray(bvao); glGenBuffers(6, bvb);
         glBindBuffer(GL_ARRAY_BUFFER, bvb[0]); glBufferData(GL_ARRAY_BUFFER, sizeof(bv), bv, GL_STATIC_DRAW); glVertexAttribPointer(0, 3, GL_FLOAT, 0, 0, 0); glEnableVertexAttribArray(0);
         glBindBuffer(GL_ARRAY_BUFFER, bvb[1]); glBufferData(GL_ARRAY_BUFFER, sizeof(buv), buv, GL_STATIC_DRAW); glVertexAttribPointer(1, 2, GL_FLOAT, 0, 0, 0); glEnableVertexAttribArray(1);
         glBindBuffer(GL_ARRAY_BUFFER, bvb[2]); glBufferData(GL_ARRAY_BUFFER, sizeof(bnor), bnor, GL_STATIC_DRAW); glVertexAttribPointer(2, 3, GL_FLOAT, 0, 0, 0); glEnableVertexAttribArray(2);
-        glBindBuffer(GL_ARRAY_BUFFER, bvb[3]); glBufferData(GL_ARRAY_BUFFER, sizeof(buv2), buv2, GL_STATIC_DRAW); glVertexAttribPointer(5, 2, GL_FLOAT, 0, 0, 0); glEnableVertexAttribArray(5);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bvb[4]); glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(bidx), bidx, GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, bvb[3]); glBufferData(GL_ARRAY_BUFFER, sizeof(bcol), bcol, GL_STATIC_DRAW); glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, 0); glEnableVertexAttribArray(3);
+        glBindBuffer(GL_ARRAY_BUFFER, bvb[4]); glBufferData(GL_ARRAY_BUFFER, sizeof(buv2), buv2, GL_STATIC_DRAW); glVertexAttribPointer(5, 2, GL_FLOAT, 0, 0, 0); glEnableVertexAttribArray(5);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bvb[5]); glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(bidx), bidx, GL_STATIC_DRAW);
         float bproj[16]; perspective(bproj, 0.75f, 1.0f, 0.1f, 50.0f);
         glUseProgram(belt);
         glDisable(GL_CULL_FACE); glDisable(GL_DEPTH_TEST);
@@ -245,7 +254,7 @@ int main(void)
         EXPECT(bpx[0] > 30 && bbg[0] == 0, "belt shader places asteroid quad at render_belt_position");
         glEnable(GL_CULL_FACE); glEnable(GL_DEPTH_TEST);
         glClearColor(3/255.f, 5/255.f, 10/255.f, 1);
-        glDeleteBuffers(5, bvb); glDeleteVertexArrays(1, &bvao);
+        glDeleteBuffers(6, bvb); glDeleteVertexArrays(1, &bvao);
         glDeleteProgram(belt);
     }
 

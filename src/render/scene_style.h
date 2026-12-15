@@ -184,6 +184,14 @@ typedef struct RenderFrustum {
 } RenderFrustum;
 RenderFrustum render_frustum(Vec3d apex, Vec3d forward, Vec3d up, double fovy_degrees, double aspect, double margin);
 unsigned render_frustum_outcode(const RenderFrustum *frustum, Vec3d point);
+/* Conservative oriented-ellipse frustum cull: tests the 4 bounding corners
+ * C +/- ((a * spread + pad) * periapsis) +/- ((b * spread + pad) * ahead)
+ * where C = focus - (e * a * spread) * periapsis. Since every true or
+ * illustrative-spread ellipse point lies in that convex rectangle, all four
+ * corners sharing a frustum outcode bit guarantees zero false culls even when
+ * the camera sits inside the parent-centered bounding sphere. */
+bool render_frustum_culls_ellipse(const RenderFrustum *frustum, Vec3d focus, Vec3d periapsis, Vec3d ahead,
+    double semi_major_units, double semi_minor_units, double eccentricity, double spread_factor, double pad_units);
 
 /* Trim a trail segment a->b to the part outside a body's drawn sphere, so a
  * trail meets the planet's surface instead of running to its centre and
@@ -382,6 +390,15 @@ double render_belt_mean_motion(double a_au);
  * epoch. The vertex shader in render_resources.c computes the same thing in
  * single precision; keep the two identical. */
 Vec3d render_belt_position(const RenderBeltBody *body, double days);
+/* Precompute static 3D perifocal basis vectors in simulation axes (AU):
+ * P = a * R_sim * (1, 0, 0), Q = a * sqrt(1 - e^2) * R_sim * (0, 1, 0).
+ * Used at mesh load time so belt_vertex_shader skips static trig & sqrt. */
+void render_belt_basis(const RenderBeltBody *body, float out_p[3], float out_q[3]);
+/* Per-mesh radial bounds registry shared between render_resources.c (upload)
+ * and renderer.c (CPU frustum/density culling) without modifying renderer.h. */
+void render_belt_set_mesh_bounds(unsigned int vao_id, const void *sentinel, float max_apoapsis_au, float max_a_au);
+bool render_belt_get_mesh_bounds(unsigned int vao_id, const void *sentinel, float *max_apoapsis_au, float *max_a_au);
+void render_belt_clear_mesh_bounds(unsigned int vao_id, const void *sentinel);
 
 /* Faint ring systems (SPEC A122, A126) from the NASA NSSDC ring fact sheets:
  * each ring's mean radius, width and normal optical depth. Uranus's ten

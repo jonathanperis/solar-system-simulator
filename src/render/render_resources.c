@@ -102,12 +102,12 @@ static const char fragment_shader[] = SHADER_HEADER_FS
     "vec3 softShoulder(vec3 c) { return mix(c, 1.0 - 0.04 / max(c - 0.6, vec3(0.2)), step(0.8, c)); }\n"
     "void main() {\n"
     "    vec4 surface = TEX(texture0, fragTexCoord) * colDiffuse;\n"
-    "    vec3 n = normalize(fragNormal);\n"
-    "    vec3 v = normalize(viewLocal - fragLocal);\n"
     /* Sky backdrop (the real sky, A117): a contrast curve with a black point
      * just above the JPEG grain between stars, then a square, so the noise
      * goes black while stars and the Milky Way's band keep their light. */
     "    if (mode > 3.5 && mode < 4.5) { vec3 sky = max(surface.rgb - 0.035, 0.0); FRAG_COLOR = vec4(min(sky * sky * 2.2 + sky * 0.55, vec3(1.0)), 1.0); return; }\n"
+    "    vec3 n = normalize(fragNormal);\n"
+    "    vec3 v = normalize(viewLocal - fragLocal);\n"
     /* Star: emissive. Limb darkening follows the linear law
      * I(mu) / I(1) = 1 - u (1 - mu), mu the cosine between the surface normal
      * and the sight line: near the limb we see only the cooler, higher
@@ -205,7 +205,10 @@ static const char fragment_shader_lit[] =
     "        float icy = 1.0 - step(0.5, ringDust);\n"
     "        float mu0 = abs(ndl);\n"
     "        float elev = mix(0.02 + 0.98 * mu0, 0.42 + 0.58 * sqrt(mu0), icy);\n"
-    "        float opp = icy * 0.45 * pow(max(dot(v, lightDir), 0.0), 8.0);\n"
+    "        float oppCos = max(dot(v, lightDir), 0.0);\n"
+    "        float opp2 = oppCos * oppCos;\n"
+    "        float opp4 = opp2 * opp2;\n"
+    "        float opp = icy * 0.45 * (opp4 * opp4);\n"
     "        vec3 ringAlbedo = mix(albedo, albedo * vec3(2.35, 2.22, 1.98), icy);\n"
     "        vec3 reflected = ringAlbedo * elev * shade * through * (1.0 - 0.5 * ringDust) * (1.0 + opp);\n"
     "        vec3 ringOut = softShoulder(reflected + ringAlbedo * glow * shade);\n"
@@ -281,17 +284,14 @@ static const char fragment_shader_shadows[] =
      * from C (albedo, size, distance and lit phase of the source, through a
      * log exposure); it is not eclipsed by the Sun's casters. */
     "    color += albedo * shineColor * shine.w * max(dot(n, shine.xyz), 0.0);\n"
-    /* Dusk: sunlight grazing the terminator crosses a long path of air that
-     * scatters away blue, so planets with air redden there. Uses the
-     * geometric horizon normal so relief slopes on Mars never glow mid-disc. */
-    "    float dusk = geometric / 0.12;\n"
-    "    color *= mix(vec3(1.0), vec3(1.45, 0.82, 0.55), exp(-dusk * dusk) * min(atmosphere.a * 1.2, 0.8));\n"
-    /* Limb darkening for bodies with air: near the edge the sight line meets
-     * the haze high up, above most of the reflecting cloud deck, so giant
-     * planets look round rather than like flat discs. Airless bodies skip it
-     * (strength 0); the full Moon really is nearly uniform. */
+    /* Dusk and limb darkening only apply to bodies with air; guarding on
+     * uniform atmosphere.a avoids per-pixel exp/sqrt on airless moons. */
     "    float muView = max(dot(nGeom, v), 0.0);\n"
-    "    color *= mix(1.0, 0.35 + 0.65 * sqrt(muView), min(atmosphere.a * 1.6, 0.75));\n"
+    "    if (atmosphere.a > 0.0) {\n"
+    "        float dusk = geometric / 0.12;\n"
+    "        color *= mix(vec3(1.0), vec3(1.45, 0.82, 0.55), exp(-dusk * dusk) * min(atmosphere.a * 1.2, 0.8));\n"
+    "        color *= mix(1.0, 0.35 + 0.65 * sqrt(muView), min(atmosphere.a * 1.6, 0.75));\n"
+    "    }\n"
     "    if (nightLights > 0.5) {\n"
     /* City lights fade in past twilight and dim beneath overcast clouds. */
     "        float night = 1.0 - smoothstep(-0.22, -0.02, ndl);\n"
@@ -304,7 +304,16 @@ static const char fragment_shader_shadows[] =
     "        if (ndl > 0.0 && hl > 1e-4) {\n"
     "            float water = smoothstep(0.04, 0.16, surface.b - max(surface.r, surface.g));\n"
     "            float nh = max(dot(n, hv / hl), 0.0);\n"
-    "            color += vec3(1.0, 0.93, 0.8) * (pow(nh, 380.0) * 1.2 + pow(nh, 64.0) * 0.015) * water * (1.0 - cloud) * ndl * sunlight;\n"
+    "            float nh2 = nh * nh;\n"
+    "            float nh4 = nh2 * nh2;\n"
+    "            float nh8 = nh4 * nh4;\n"
+    "            float nh16 = nh8 * nh8;\n"
+    "            float nh32 = nh16 * nh16;\n"
+    "            float nh64 = nh32 * nh32;\n"
+    "            float nh128 = nh64 * nh64;\n"
+    "            float nh256 = nh128 * nh128;\n"
+    "            float glint = nh256 * nh64 * nh32 * nh16 * nh8 * nh4;\n"
+    "            color += vec3(1.0, 0.93, 0.8) * (glint * 1.2 + nh64 * 0.015) * water * (1.0 - cloud) * ndl * sunlight;\n"
     "        }\n"
     "    }\n"
     /* Subtle icy Fresnel/Blinn sheen (Europa, Enceladus), NaN-safe at opposition. */
@@ -313,15 +322,24 @@ static const char fragment_shader_shadows[] =
     "        float hl = length(hv);\n"
     "        if (ndl > 0.0 && hl > 1e-4) {\n"
     "            float nh = max(dot(n, hv / hl), 0.0);\n"
-    "            float fresnel = 0.25 + 0.75 * pow(1.0 - muView, 3.0);\n"
-    "            float spec = pow(nh, 48.0) * 0.35 + pow(nh, 12.0) * 0.08;\n"
+    "            float om = 1.0 - muView;\n"
+    "            float fresnel = 0.25 + 0.75 * (om * om * om);\n"
+    "            float nh2 = nh * nh;\n"
+    "            float nh4 = nh2 * nh2;\n"
+    "            float nh12 = nh4 * nh4 * nh4;\n"
+    "            float nh24 = nh12 * nh12;\n"
+    "            float nh48 = nh24 * nh24;\n"
+    "            float spec = nh48 * 0.35 + nh12 * 0.08;\n"
     "            color += vec3(0.88, 0.94, 1.0) * iceSheen * spec * fresnel * ndl * sunlight;\n"
     "        }\n"
     "    }\n"
     /* Atmosphere rim: grazing sight lines cross more air (Fresnel-like
      * falloff), lit mostly on the day side. Uses planetary geometric normal. */
-    "    float rim = pow(1.0 - muView, 3.0);\n"
-    "    color += toLinear(atmosphere.rgb) * atmosphere.a * rim * smoothstep(-0.12, 0.45, geometric) * sunlight;\n"
+    "    if (atmosphere.a > 0.0) {\n"
+    "        float om = 1.0 - muView;\n"
+    "        float rim = om * om * om;\n"
+    "        color += toLinear(atmosphere.rgb) * atmosphere.a * rim * smoothstep(-0.12, 0.45, geometric) * sunlight;\n"
+    "    }\n"
     /* A soft shoulder instead of a hard clip: values above ~0.8 roll toward
      * white, so bright cloud tops, glints and city lights keep their detail. */
     "    color = softShoulder(color);\n"
@@ -329,18 +347,20 @@ static const char fragment_shader_shadows[] =
     "}\n";
 
 /* Small-body cloud (SPEC A121). Every body is a quad of four vertices that
- * share its orbital elements; the vertex shader solves Kepler's equation for
- * the current day and moves the quad there, then spreads its corners a few
+ * share its orbital elements and precomputed 3D perifocal basis P, Q (AU,
+ * simulation axes); the vertex shader solves Kepler's equation for the
+ * current day and moves the quad there, then spreads its corners a few
  * pixels on screen. It mirrors render_belt_position in scene_style.c exactly
- * (same Newton start, six steps, 3-1-3 rotation and simulation axes); the
- * CPU never touches the 48,000 bodies per frame.
- * Attributes: position = (corner x, corner y, kind), texcoord = (a [AU], e),
- * texcoord2 = (inclination, node), normal = (periapsis, M0, n [rad/day]). */
+ * (same Newton start, six steps, simulation axes); the CPU never touches the
+ * 48,000 bodies per frame.
+ * Attributes: position = P_sim (AU), normal = Q_sim (AU), texcoord = (a [AU], e),
+ * texcoord2 = (M0, n [rad/day]), color = (corner01.x, corner01.y, kind/255, 1). */
 static const char belt_vertex_shader[] = SHADER_HEADER_VS
     "IN vec3 vertexPosition;\n"
     "IN vec2 vertexTexCoord;\n"
     "IN vec2 vertexTexCoord2;\n"
     "IN vec3 vertexNormal;\n"
+    "IN vec4 vertexColor;\n"
     "uniform mat4 mvp;\n"
     "uniform float days;\n"      /* since the scene epoch */
     "uniform vec3 sunOffset;\n"  /* the Sun relative to the view origin, render units */
@@ -352,30 +372,29 @@ static const char belt_vertex_shader[] = SHADER_HEADER_VS
     "OUT vec4 tint;\n"
     "void main() {\n"
     "    float a = vertexTexCoord.x, e = vertexTexCoord.y;\n"
-    "    float m = mod(vertexNormal.y + vertexNormal.z * days, 6.2831853);\n"
+    "    float m = mod(vertexTexCoord2.x + vertexTexCoord2.y * days, 6.2831853);\n"
     "    float E = m + e * sin(m);\n"
     "    for (int k = 0; k < 6; ++k) E -= (E - e * sin(E) - m) / (1.0 - e * cos(E));\n"
-    "    float x = a * (cos(E) - e), y = a * sqrt(1.0 - e * e) * sin(E);\n"
-    "    float cw = cos(vertexNormal.x), sw = sin(vertexNormal.x);\n"
-    "    float ci = cos(vertexTexCoord2.x), si = sin(vertexTexCoord2.x);\n"
-    "    float cn = cos(vertexTexCoord2.y), sn = sin(vertexTexCoord2.y);\n"
-    "    vec3 ecl = vec3(x * (cw * cn - sw * sn * ci) - y * (sw * cn + cw * sn * ci),\n"
-    "                    x * (cw * sn + sw * cn * ci) + y * (cw * cn * ci - sw * sn),\n"
-    "                    x * (sw * si) + y * (cw * si));\n"
-    "    vec3 world = sunOffset + vec3(ecl.x, ecl.z, -ecl.y) * auUnits;\n"
+    "    vec3 simPos = vertexPosition * (cos(E) - e) + vertexNormal * sin(E);\n"
+    "    vec3 world = sunOffset + simPos * auUnits;\n"
     "    vec4 clip = mvp * vec4(world, 1.0);\n"
-    "    corner = vertexPosition.xy;\n"
+    "    corner = vertexColor.xy * 2.0 - 1.0;\n"
     /* Density: a point fades as its own orbit shrinks on screen (a in AU times
      * pixels per AU at its depth), so 40,000 points piled into a few hundred
      * pixels around the Sun never blow out to white, while the wide Kuiper
-     * belt stays visible from afar. */
+     * belt stays visible from afar. Behind-camera or faded quads cull early. */
     "    float orbitPixels = a * auUnits * focal / max(clip.w, 1e-6);\n"
     "    float density = smoothstep(25.0, 220.0, orbitPixels);\n"
+    "    if (clip.w <= 0.0 || density <= 0.0) {\n"
+    "        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
+    "        tint = vec4(0.0);\n"
+    "        return;\n"
+    "    }\n"
     "    clip.xy += corner * pointSize / viewport * 2.0 * clip.w;\n"
     "    gl_Position = clip;\n"
     /* Muted hues by orbit class: belt stone, Trojan green, near-Earth red,
      * outer-system blue, Mars-crosser sand. */
-    "    float kind = vertexPosition.z;\n"
+    "    float kind = vertexColor.z * 255.0;\n"
     /* Quiet on purpose: the cloud is context behind the planets, never a
      * veil over them. Near-Earth objects crowd the inner system, so dimmest. */
     "    tint = kind < 0.5 ? vec4(0.62, 0.57, 0.48, 0.30) : kind < 1.5 ? vec4(0.45, 0.75, 0.5, 0.42)\n"
@@ -788,7 +807,10 @@ void renderer_resources_unload(RenderResources *resources)
     if (resources->corona.id) UnloadTexture(resources->corona);
     if (resources->dot.id) UnloadTexture(resources->dot);
     if (resources->label_font_ready) UnloadFont(resources->label_font);
-    for (int k = 0; k < resources->belt_mesh_count; ++k) UnloadMesh(resources->belt_meshes[k]);
+    for (int k = 0; k < resources->belt_mesh_count; ++k) {
+        render_belt_clear_mesh_bounds(resources->belt_meshes[k].vaoId, resources->belt_meshes[k].indices);
+        UnloadMesh(resources->belt_meshes[k]);
+    }
     if (resources->belt_shader.id) {
         RL_FREE(resources->belt_material.maps);
         UnloadShader(resources->belt_shader);
@@ -886,6 +908,22 @@ int renderer_loaded_texture_count(const RenderResources *resources)
     return count;
 }
 
+static float belt_apoapsis_au(const RenderBeltBody *b)
+{
+    return b->a_au * (1.0f + b->e);
+}
+
+static int compare_belt_apoapsis(const void *pa, const void *pb)
+{
+    const RenderBeltBody *a = pa, *b = pb;
+    float ra = belt_apoapsis_au(a), rb = belt_apoapsis_au(b);
+    if (ra < rb) return -1;
+    if (ra > rb) return 1;
+    if (a->a_au < b->a_au) return -1;
+    if (a->a_au > b->a_au) return 1;
+    return (a->e > b->e) - (a->e < b->e);
+}
+
 bool renderer_load_belt_memory(RenderResources *resources, const unsigned char *bytes, size_t length)
 {
     if (!resources || !bytes || !resources->belt_shader.id || resources->belt_mesh_count) return false;
@@ -896,10 +934,24 @@ bool renderer_load_belt_memory(RenderResources *resources, const unsigned char *
         free(bodies);
         return false;
     }
+    /* Partition bodies radially by orbital apoapsis across up to four meshes
+     * so inner-system shells stay bounded and CPU-cull cleanly when framing
+     * outer planets, while keeping each mesh within 16-bit vertex indices. */
+    qsort(bodies, count, sizeof(*bodies), compare_belt_apoapsis);
     const size_t per_mesh = 16383; /* 4 vertices each: indices stay below 65536 */
+    const float shell_apo[4] = {3.3f, 4.5f, 7.5f, 1e30f};
     const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
-    for (size_t first = 0; first < count && resources->belt_mesh_count < 4; first += per_mesh) {
-        size_t n = count - first < per_mesh ? count - first : per_mesh;
+    size_t first = 0;
+    for (int bucket = 0; bucket < 4 && first < count; ++bucket) {
+        size_t remaining = count - first;
+        size_t tail_cap = (size_t)(3 - bucket) * per_mesh;
+        size_t min_n = remaining > tail_cap ? remaining - tail_cap : 0;
+        size_t max_n = remaining < per_mesh ? remaining : per_mesh;
+        size_t n = 0;
+        while (n < max_n && (bucket == 3 || n < min_n || belt_apoapsis_au(&bodies[first + n]) <= shell_apo[bucket])) {
+            ++n;
+        }
+        if (n == 0) continue;
         Mesh mesh = {0};
         mesh.vertexCount = (int)(n * 4);
         mesh.triangleCount = (int)(n * 2);
@@ -907,32 +959,49 @@ bool renderer_load_belt_memory(RenderResources *resources, const unsigned char *
         mesh.texcoords = RL_MALLOC(n * 4 * 2 * sizeof(float));
         mesh.texcoords2 = RL_MALLOC(n * 4 * 2 * sizeof(float));
         mesh.normals = RL_MALLOC(n * 4 * 3 * sizeof(float));
+        mesh.colors = RL_MALLOC(n * 4 * 4);
         mesh.indices = RL_MALLOC(n * 6 * sizeof(unsigned short));
-        if (!mesh.vertices || !mesh.texcoords || !mesh.texcoords2 || !mesh.normals || !mesh.indices) {
-            RL_FREE(mesh.vertices); RL_FREE(mesh.texcoords); RL_FREE(mesh.texcoords2); RL_FREE(mesh.normals); RL_FREE(mesh.indices);
-            for (int u = 0; u < resources->belt_mesh_count; ++u) UnloadMesh(resources->belt_meshes[u]);
+        if (!mesh.vertices || !mesh.texcoords || !mesh.texcoords2 || !mesh.normals || !mesh.colors || !mesh.indices) {
+            RL_FREE(mesh.vertices); RL_FREE(mesh.texcoords); RL_FREE(mesh.texcoords2); RL_FREE(mesh.normals);
+            RL_FREE(mesh.colors); RL_FREE(mesh.indices);
+            for (int u = 0; u < resources->belt_mesh_count; ++u) {
+                render_belt_clear_mesh_bounds(resources->belt_meshes[u].vaoId, resources->belt_meshes[u].indices);
+                UnloadMesh(resources->belt_meshes[u]);
+            }
             memset(resources->belt_meshes, 0, sizeof(resources->belt_meshes));
             resources->belt_mesh_count = 0;
             resources->belt_count = 0;
             free(bodies);
             return false;
         }
+        float max_apo = 0.0f, max_a = 0.0f;
         for (size_t k = 0; k < n; ++k) {
             const RenderBeltBody *b = &bodies[first + k];
+            float p_sim[3], q_sim[3];
+            render_belt_basis(b, p_sim, q_sim);
             float mean_motion = (float)render_belt_mean_motion(b->a_au);
+            float apo = belt_apoapsis_au(b);
+            if (apo > max_apo) max_apo = apo;
+            if (b->a_au > max_a) max_a = b->a_au;
             for (int c = 0; c < 4; ++c) {
                 size_t v = k * 4 + (size_t)c;
-                mesh.vertices[v * 3] = corners[c][0]; mesh.vertices[v * 3 + 1] = corners[c][1]; mesh.vertices[v * 3 + 2] = b->kind;
+                mesh.vertices[v * 3] = p_sim[0]; mesh.vertices[v * 3 + 1] = p_sim[1]; mesh.vertices[v * 3 + 2] = p_sim[2];
+                mesh.normals[v * 3] = q_sim[0]; mesh.normals[v * 3 + 1] = q_sim[1]; mesh.normals[v * 3 + 2] = q_sim[2];
                 mesh.texcoords[v * 2] = b->a_au; mesh.texcoords[v * 2 + 1] = b->e;
-                mesh.texcoords2[v * 2] = b->inclination; mesh.texcoords2[v * 2 + 1] = b->node;
-                mesh.normals[v * 3] = b->periapsis; mesh.normals[v * 3 + 1] = b->mean_anomaly0; mesh.normals[v * 3 + 2] = mean_motion;
+                mesh.texcoords2[v * 2] = b->mean_anomaly0; mesh.texcoords2[v * 2 + 1] = mean_motion;
+                mesh.colors[v * 4] = (unsigned char)(corners[c][0] > 0.0f ? 255u : 0u);
+                mesh.colors[v * 4 + 1] = (unsigned char)(corners[c][1] > 0.0f ? 255u : 0u);
+                mesh.colors[v * 4 + 2] = b->kind;
+                mesh.colors[v * 4 + 3] = 255u;
             }
             const unsigned short base = (unsigned short)(k * 4), order[6] = {0, 1, 2, 0, 2, 3};
             for (int t = 0; t < 6; ++t) mesh.indices[k * 6 + (size_t)t] = (unsigned short)(base + order[t]);
         }
         UploadMesh(&mesh, false);
         release_mesh_cpu_buffers(&mesh);
+        render_belt_set_mesh_bounds(mesh.vaoId, mesh.indices, max_apo, max_a);
         resources->belt_meshes[resources->belt_mesh_count++] = mesh;
+        first += n;
     }
     free(bodies);
     resources->belt_count = count;
