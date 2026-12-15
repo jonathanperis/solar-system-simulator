@@ -28,6 +28,8 @@ typedef struct BodyTrails {
 
 BodyTrails body_trails_create(void);
 void body_trails_destroy(BodyTrails *trails);
+bool body_trails_sample_due(const BodyTrails *trails, double elapsed_seconds);
+void body_trails_sync_latest(BodyTrails *trails, const SolarSystem *system);
 void body_trails_record_system(BodyTrails *trails, const SolarSystem *system);
 size_t body_trails_point_count(const BodyTrails *trails, size_t body_index);
 Vec3d body_trails_point_at(const BodyTrails *trails, size_t body_index, size_t point_index);

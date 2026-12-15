@@ -63,9 +63,22 @@ void body_trails_destroy(BodyTrails *trails)
     *trails = body_trails_create();
 }
 
-void body_trails_record_system(BodyTrails *trails, const SolarSystem *system)
+bool body_trails_sample_due(const BodyTrails *trails, double elapsed_seconds)
 {
-    if (trails->recording_failed) {
+    if (!trails || trails->recording_failed) {
+        return false;
+    }
+
+    /* Fractional lesson ticks can reach the same boundary by multiplication
+     * while the cadence reaches it by addition. Allow roundoff, not a whole
+     * tick of lateness, so 1.1-second experiments do not slowly lose samples. */
+    double roundoff = 8.0 * DBL_EPSILON * trails->next_sample_seconds;
+    return elapsed_seconds >= trails->next_sample_seconds - roundoff;
+}
+
+void body_trails_sync_latest(BodyTrails *trails, const SolarSystem *system)
+{
+    if (!trails || !system || trails->recording_failed) {
         return;
     }
 
@@ -75,11 +88,16 @@ void body_trails_record_system(BodyTrails *trails, const SolarSystem *system)
     for (size_t i = 0; i < system->body_count && i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
         trails->trails[i].latest_position_m = system->bodies[i].position_m;
     }
-    /* Fractional lesson ticks can reach the same boundary by multiplication
-     * while the cadence reaches it by addition. Allow roundoff, not a whole
-     * tick of lateness, so 1.1-second experiments do not slowly lose samples. */
-    double roundoff = 8.0 * DBL_EPSILON * trails->next_sample_seconds;
-    if (system->elapsed_seconds < trails->next_sample_seconds - roundoff) {
+}
+
+void body_trails_record_system(BodyTrails *trails, const SolarSystem *system)
+{
+    if (!trails || !system || trails->recording_failed) {
+        return;
+    }
+
+    body_trails_sync_latest(trails, system);
+    if (!body_trails_sample_due(trails, system->elapsed_seconds)) {
         return;
     }
 

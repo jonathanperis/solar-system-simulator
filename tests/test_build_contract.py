@@ -50,6 +50,31 @@ class BuildContract(unittest.TestCase):
                     self.assertIn(flag, flags)
                 self.assertNotIn("-g", flags)
                 self.assertNotIn("-O0", flags)
+                self.assertNotIn("-ffast-math", flags)
+                self.assertNotIn("-march=native", flags)
+                self.assertNotIn("-fno-math-errno", flags)
+                self.assertNotIn("-fno-trapping-math", flags)
+
+    def test_native_vectorization_flags_and_no_fast_math(self):
+        # Native builds default to -O3 -g and probe IEEE-safe math flags so
+        # GCC/Clang vectorize SoA sqrt/div loops without dropping -ffp-contract=off
+        # or leaking non-portable -march=native / accuracy-breaking -ffast-math.
+        cc = os.environ.get("CC", "cc")
+        supports_vec = subprocess.run(
+            [cc, "-x", "c", "-fno-math-errno", "-fno-trapping-math", "-fsyntax-only", "-"],
+            input="int main(void){return 0;}\n", capture_output=True, text=True).returncode == 0
+        dry_run = self.make("-n", "-B", "build/src/sim/physics.o")
+        self.assertEqual(dry_run.returncode, 0, dry_run.stderr)
+        compiles = [line for line in dry_run.stdout.splitlines() if " -c src/sim/physics.c " in line]
+        self.assertEqual(len(compiles), 1, dry_run.stdout)
+        flags = compiles[0].split()
+        self.assertIn("-O3", flags)
+        self.assertIn("-ffp-contract=off", flags)
+        self.assertNotIn("-ffast-math", flags)
+        self.assertNotIn("-march=native", flags)
+        if supports_vec:
+            self.assertIn("-fno-math-errno", flags)
+            self.assertIn("-fno-trapping-math", flags)
 
     def test_recursive_make_does_not_duplicate_required_flags(self):
         dry_run = self.make("-n", "-B", "test-sanitize")

@@ -506,6 +506,111 @@ static void test_j2_edge_cases_zero_mass_unknown_id_and_nan_parity(void)
     assert(isnan(nan_pair[1].acceleration_mps2.x));
 }
 
+static void test_masked_and_batch_kernel_bit_identity_and_nan_edge_cases(void)
+{
+    /* Masked kernel (<=512 and >512) preserves unskipped targets bit-for-bit,
+     * leaves skipped target accelerations untouched, and matches scalar NaN/zero rules. */
+    static Body small[40];
+    static Vec3d expected[40];
+    uint8_t skip[40] = {0};
+    for (size_t i = 0; i < 40; ++i) {
+        BodyId id = (BodyId)(100 + i);
+        BodyId pid = i < 2 ? BODY_ID_NONE : (BodyId)(100 + (i % 2));
+        double mass = i < 6 ? 1e26 * (double)(i + 1) : 0.0;
+        small[i] = body_create_identified("B", i < 2 ? BODY_KIND_PLANET : BODY_KIND_MOON,
+            id, pid, mass, 1e6,
+            (Vec3d){1e9 * (double)(i + 1), -2e8 * (double)((int)(i % 9) - 4), 3e8 * (double)((int)(i % 7) - 3)},
+            (Vec3d){100.0 * (double)(i % 5), -250.0, 50.0 * (double)(i % 3)}, i == 0);
+        if (i < 2) {
+            small[i].j2 = 0.016;
+            small[i].j2_radius_m = 6e7;
+            small[i].pole = (Vec3d){0.0, 0.8, 0.6};
+        }
+        if (i >= 10 && (i % 3) == 0) {
+            skip[i] = 1;
+            small[i].acceleration_mps2 = (Vec3d){42.0, -7.0, 13.0};
+        }
+    }
+    scalar_kernel_reference(small, 40, expected);
+    physics_compute_accelerations_masked(small, 40, skip);
+    for (size_t i = 0; i < 40; ++i) {
+        if (skip[i]) {
+            Vec3d sentinel = {42.0, -7.0, 13.0};
+            assert(memcmp(&small[i].acceleration_mps2, &sentinel, sizeof(Vec3d)) == 0);
+        } else {
+            assert(memcmp(&small[i].acceleration_mps2, &expected[i], sizeof(Vec3d)) == 0);
+        }
+    }
+
+    /* Persistent SoA Verlet batch matches scalar physics_step bit-for-bit (subcycle_active = false). */
+    Body seq[40], batched[40];
+    memcpy(seq, small, sizeof(small));
+    memcpy(batched, small, sizeof(small));
+    physics_compute_accelerations(seq, 40);
+    physics_compute_accelerations(batched, 40);
+    for (int s = 0; s < 32; ++s) {
+        physics_step_from_accelerations(seq, 40, 15.0);
+    }
+    physics_verlet_batch_begin(batched, 40, NULL);
+    physics_verlet_batch_step(15.0, 0, 13, false);
+    physics_verlet_batch_sync_positions(batched, 40);
+    for (size_t i = 0; i < 40; ++i) {
+        assert(isfinite(batched[i].position_m.x));
+    }
+    physics_verlet_batch_step(15.0, 13, 19, false);
+    physics_verlet_batch_end(batched, 40);
+    for (size_t i = 0; i < 40; ++i) {
+        assert(memcmp(&batched[i].position_m, &seq[i].position_m, sizeof(Vec3d)) == 0);
+        assert(memcmp(&batched[i].velocity_mps, &seq[i].velocity_mps, sizeof(Vec3d)) == 0);
+        assert(memcmp(&batched[i].acceleration_mps2, &seq[i].acceleration_mps2, sizeof(Vec3d)) == 0);
+    }
+
+    /* Multi-block (>512) masked parity. */
+    static Body large[530];
+    static Vec3d expected_large[530];
+    static uint8_t skip_large[530];
+    for (size_t i = 0; i < 530; ++i) {
+        skip_large[i] = (i > 10 && (i % 5) == 0) ? 1 : 0;
+        large[i] = body_create_identified("L", i < 3 ? BODY_KIND_PLANET : BODY_KIND_MOON,
+            (BodyId)(5000 + i), i < 3 ? BODY_ID_NONE : (BodyId)(5000 + (i % 3)),
+            i < 3 ? 2e26 : 0.0, 1e6,
+            (Vec3d){2e9 * (double)(i + 1), 1e8 * (double)(i % 11), -3e8 * (double)(i % 7)},
+            vec3d_zero(), false);
+        if (i < 3) {
+            large[i].j2 = 0.015;
+            large[i].j2_radius_m = 6e7;
+            large[i].pole = (Vec3d){0.0, 1.0, 0.0};
+        }
+        if (skip_large[i]) {
+            large[i].acceleration_mps2 = (Vec3d){99.0, 88.0, 77.0};
+        }
+    }
+    scalar_kernel_reference(large, 530, expected_large);
+    physics_compute_accelerations_masked(large, 530, skip_large);
+    for (size_t i = 0; i < 530; ++i) {
+        if (skip_large[i]) {
+            Vec3d sentinel = {99.0, 88.0, 77.0};
+            assert(memcmp(&large[i].acceleration_mps2, &sentinel, sizeof(Vec3d)) == 0);
+        } else {
+            assert(memcmp(&large[i].acceleration_mps2, &expected_large[i], sizeof(Vec3d)) == 0);
+        }
+    }
+
+    /* Gravity branchless NaN / coincident checks: coincident finite bodies contribute
+     * 0.0 identically to scalar, and a NaN-coordinate target propagates NaN. */
+    Body grav_edge[3] = {
+        body_create("CoincidentA", BODY_KIND_STAR, 1e24, 1e5, (Vec3d){100.0, 200.0, -50.0}, vec3d_zero(), false),
+        body_create("CoincidentB", BODY_KIND_PLANET, 2e24, 1e5, (Vec3d){100.0, 200.0, -50.0}, vec3d_zero(), false),
+        body_create("NaNTarget", BODY_KIND_MOON, 0.0, 0.0, (Vec3d){NAN, 0.0, 0.0}, vec3d_zero(), false)
+    };
+    Vec3d edge_expected[3];
+    scalar_kernel_reference(grav_edge, 3, edge_expected);
+    physics_compute_accelerations(grav_edge, 3);
+    assert(memcmp(&grav_edge[0].acceleration_mps2, &edge_expected[0], sizeof(Vec3d)) == 0);
+    assert(memcmp(&grav_edge[1].acceleration_mps2, &edge_expected[1], sizeof(Vec3d)) == 0);
+    assert(isnan(grav_edge[2].acceleration_mps2.x));
+}
+
 int main(void)
 {
     test_optimized_accelerations_match_pairwise_formula();
@@ -518,6 +623,7 @@ int main(void)
     test_multiblock_520_and_66_oblate_primary_kernel_bit_identity();
     test_j2_potential_gradient_and_isolated_energy_conservation();
     test_j2_edge_cases_zero_mass_unknown_id_and_nan_parity();
+    test_masked_and_batch_kernel_bit_identity_and_nan_edge_cases();
     test_sun_only_body_acceleration_is_zero();
     test_solar_gravity_at_one_au_has_expected_magnitude_and_direction();
     test_zero_distance_contributes_no_acceleration();
