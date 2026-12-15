@@ -42,6 +42,12 @@ typedef struct SimulationClock {
      * irregular moons at the core 15s Verlet step (non-zero => slow body). */
     uint8_t subcycle_mask[SOLAR_SYSTEM_BODY_CAPACITY];
     bool subcycle_ready;
+    bool subcycle_mid_valid;
+    /* Internal r-RESPA half-step drift velocity and macro-start acceleration
+     * saved across mid-cycle exits so observable Body velocity/acceleration
+     * can be synchronized without perturbing V8 frame-partitioning parity. */
+    Vec3d subcycle_drift_v[SOLAR_SYSTEM_BODY_CAPACITY];
+    Vec3d subcycle_start_a[SOLAR_SYSTEM_BODY_CAPACITY];
 } SimulationClock;
 
 double simulation_clock_step_seconds(const SimulationClock *clock);
