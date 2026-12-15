@@ -38,6 +38,10 @@ typedef struct SimulationClock {
     uint64_t contact_tick;
     /* Lesson-only 1PN Schwarzschild teaching correction (LESSON_GR_PRECESSION). */
     bool relativistic_1pn;
+    /* Fixed-size deterministic r-RESPA subcycling mask for distant massless
+     * irregular moons at the core 15s Verlet step (non-zero => slow body). */
+    uint8_t subcycle_mask[SOLAR_SYSTEM_BODY_CAPACITY];
+    bool subcycle_ready;
 } SimulationClock;
 
 double simulation_clock_step_seconds(const SimulationClock *clock);

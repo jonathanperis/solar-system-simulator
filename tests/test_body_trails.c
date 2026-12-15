@@ -1,6 +1,7 @@
 #include "require_assert.h"
 
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -199,6 +200,62 @@ static void test_moving_star_compaction_interval_oob_and_destroy(void)
     assert(trails.sample_interval_seconds == SOLAR_TRAIL_INITIAL_INTERVAL_SECONDS);
 }
 
+static void test_sample_due_and_sync_latest_helpers(void)
+{
+    SolarSystem system = solar_system_create_sun_mercury();
+    BodyTrails direct = body_trails_create();
+    BodyTrails hoisted = body_trails_create();
+
+    assert(!body_trails_sample_due(NULL, 0.0));
+    body_trails_sync_latest(NULL, &system);
+    body_trails_sync_latest(&hoisted, NULL);
+
+    /* Sample due at t=0 matches initial record, then waits for 300s - roundoff. */
+    assert(body_trails_sample_due(&hoisted, 0.0));
+    body_trails_record_system(&direct, &system);
+    body_trails_record_system(&hoisted, &system);
+
+    assert(!body_trails_sample_due(&hoisted, 285.0));
+    assert(body_trails_sample_due(&hoisted, 300.0 - 4.0 * DBL_EPSILON * 300.0));
+    assert(body_trails_sample_due(&hoisted, 300.0));
+
+    /* Advance 3 ticks (45s): only latest position updates cleanly via sync_latest. */
+    for (int t = 1; t <= 3; ++t) {
+        system.elapsed_seconds = 15.0 * (double)t;
+        system.bodies[1].position_m.x += 1234.5;
+        body_trails_record_system(&direct, &system);
+        assert(!body_trails_sample_due(&hoisted, system.elapsed_seconds));
+    }
+    body_trails_sync_latest(&hoisted, &system);
+
+    assert(hoisted.latest_seconds == direct.latest_seconds);
+    assert(body_trails_point_count(&hoisted, 1) == body_trails_point_count(&direct, 1));
+    assert_vec3d_equal(
+        body_trails_point_at(&hoisted, 1, body_trails_point_count(&hoisted, 1) - 1),
+        body_trails_point_at(&direct, 1, body_trails_point_count(&direct, 1) - 1)
+    );
+
+    /* Next sample boundary (300s) syncs and appends identically. */
+    system.elapsed_seconds = 300.0;
+    system.bodies[1].position_m.x += 9999.0;
+    assert(body_trails_sample_due(&hoisted, system.elapsed_seconds));
+    body_trails_record_system(&direct, &system);
+    body_trails_record_system(&hoisted, &system);
+    assert(body_trails_point_count(&hoisted, 1) == 2);
+    assert(memcmp(&hoisted.trails[1].latest_position_m, &direct.trails[1].latest_position_m, sizeof(Vec3d)) == 0);
+
+    /* Failed state suppresses both sample_due and sync_latest updates. */
+    double prev_latest = hoisted.latest_seconds;
+    hoisted.recording_failed = true;
+    system.elapsed_seconds = 900.0;
+    assert(!body_trails_sample_due(&hoisted, system.elapsed_seconds));
+    body_trails_sync_latest(&hoisted, &system);
+    assert(hoisted.latest_seconds == prev_latest);
+
+    body_trails_destroy(&direct);
+    body_trails_destroy(&hoisted);
+}
+
 int main(void)
 {
     test_trails_start_empty_for_all_body_slots();
@@ -208,6 +265,7 @@ int main(void)
     test_trails_keep_full_run_endpoints_with_bounded_storage();
     test_long_curved_history_keeps_temporal_coverage_and_live_endpoint();
     test_moving_star_compaction_interval_oob_and_destroy();
+    test_sample_due_and_sync_latest_helpers();
     puts("test_body_trails passed");
     return 0;
 }

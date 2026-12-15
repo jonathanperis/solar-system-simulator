@@ -10,10 +10,11 @@ CC ?= cc
 # arm64 fuses by default while WebAssembly never does; fused and unfused
 # arithmetic round differently, so native and browser runs of the same lesson
 # would drift apart in their last digits.
-CFLAGS ?= -O2 -g
+CFLAGS ?= -O3 -g
 REQUIRED_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wstrict-prototypes -Wformat=2 -Wundef -ffp-contract=off
 NATIVE_HARDEN_CFLAGS := $(shell printf 'int main(void){return 0;}\n' | $(CC) -x c -fstack-protector-strong -fsyntax-only - >/dev/null 2>&1 && echo -fstack-protector-strong)
-ALL_CFLAGS = $(REQUIRED_CFLAGS) $(NATIVE_HARDEN_CFLAGS) $(CFLAGS)
+NATIVE_VEC_CFLAGS := $(shell printf 'int main(void){return 0;}\n' | $(CC) -x c -fno-math-errno -fno-trapping-math -fsyntax-only - >/dev/null 2>&1 && echo '-fno-math-errno -fno-trapping-math')
+ALL_CFLAGS = $(REQUIRED_CFLAGS) $(NATIVE_HARDEN_CFLAGS) $(NATIVE_VEC_CFLAGS) $(CFLAGS)
 ALL_CPPFLAGS = -Isrc -Ibuild $(CPPFLAGS)
 # Shipped WebAssembly gets its own tuning knob. The native default carries -g,
 # and in emcc that embeds DWARF sections with absolute build paths and keeps
