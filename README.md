@@ -470,3 +470,7 @@ When updating documentation, check shared claims in the README, `docs/src/lib/si
 ## Next planned iterations
 
 Each future body or moon system is added one iteration at a time, with physical constants, initial conditions, tests, and rendering checks scoped to it. Every system with a JPL ephemeris now has a scene (SPEC A78–A91, A106): all giant-planet moons, Pluto's five moons and the Didymos and Patroclus binaries. Other asteroid moons (Ida's Dactyl, Kalliope's Linus, …) have only literature orbits, no JPL ephemeris this project can pin (SPEC R23); they wait for one.
+
+## License
+
+Project source code (`src/`, `tools/`, `tests/`, `docs/`): MIT — see [LICENSE](LICENSE). Textures (Solar System Scope CC BY 4.0, USGS/NASA Public Domain), star catalogs (`d3-celestial` BSD 3-Clause), fonts (SIL OFL 1.1), and libraries (`raylib`, `stb_image`) retain their own terms — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
