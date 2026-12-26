@@ -17,7 +17,7 @@ from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from pathlib import Path
 from typing import NoReturn
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlsplit, urlparse
 from xml.etree import ElementTree
 
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -423,8 +423,16 @@ def main(argv: list[str]) -> int:
                     fail(f"catalog/index.html missing anchored, simulator-linked row: {slug}")
         if analytics_id and analytics_id not in html:
             fail(f"{route} missing configured analytics ID")
-        if not analytics_id and "googletagmanager.com" in html:
-            fail(f"{route} contacts Google Tag Manager without PUBLIC_GA_ID")
+        if not analytics_id:
+            for _, attrs in parser.elements:
+                for attr in ("src", "href", "content"):
+                    raw_val = attrs.get(attr, "")
+                    if not raw_val:
+                        continue
+                    parsed = urlparse(raw_val)
+                    host = (parsed.hostname or "").lower()
+                    if host == "googletagmanager.com" or host.endswith(".googletagmanager.com"):
+                        fail(f"{route} contacts Google Tag Manager without PUBLIC_GA_ID")
         if route in NOTEBOOK_ROUTES:
             for marker in FOOTER_MARKERS:
                 if marker not in html:
