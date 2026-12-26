@@ -145,6 +145,26 @@ test('analytics.js enforces Consent Mode v2 and rejects malformed GA IDs', async
   assert.equal(first.win.gtag, undefined);
   assert.match(first.doc.cookie, /max-age=0/);
 
+  // Re-accepting in the same page restores window.gtag without loading gtag.js twice.
+  first.banner.dispatch('click', { target: acceptTarget });
+  assert.equal(first.storage.get('jonathanperis.analytics-consent'), 'granted');
+  assert.equal(typeof first.win.gtag, 'function');
+  assert.equal(first.appended.length, 1);
+
+  // Remembered 'denied' clears pre-existing _ga cookies without loading gtag.js.
+  const deniedReturning = run('G-TEST000000', 'denied', '_ga=GA1.1.999');
+  assert.equal(deniedReturning.appended.length, 0);
+  assert.equal(deniedReturning.win.gtag, undefined);
+  assert.equal(deniedReturning.banner.hidden, true);
+  assert.match(deniedReturning.doc.cookie, /max-age=0/);
+
+  // First-visit Decline clears pre-existing _ga cookies without loading gtag.js.
+  const firstVisitDecline = run('G-TEST000000', null, '_ga=GA1.1.999');
+  firstVisitDecline.banner.dispatch('click', { target: declineTarget });
+  assert.equal(firstVisitDecline.appended.length, 0);
+  assert.equal(firstVisitDecline.win.gtag, undefined);
+  assert.match(firstVisitDecline.doc.cookie, /max-age=0/);
+
   // Returning visitor with saved 'granted' auto-loads gtag.js without showing banner.
   const returning = run('G-TEST000000', 'granted');
   assert.equal(returning.banner.hidden, true);
