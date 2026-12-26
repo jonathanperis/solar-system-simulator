@@ -363,21 +363,42 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
   font-family: system-ui, -apple-system, sans-serif;
 }
 html.instrument #analytics-consent {
+  position: absolute;
   left: max(1rem, env(safe-area-inset-left));
   right: auto;
+  bottom: 5.5rem;
+  z-index: 4;
+  width: min(23rem, calc(100% - 2rem));
 }
-@media (min-width: 761px) and (min-height: 521px) {
+@media (max-width: 760px), (max-height: 520px) {
   html.instrument #analytics-consent {
-    bottom: 5.5rem;
+    left: max(0.5rem, env(safe-area-inset-left));
+    right: max(0.5rem, env(safe-area-inset-right));
+    bottom: 0.5rem;
+    width: auto;
+    max-width: 23rem;
+    margin-inline: auto;
+    max-height: calc(100% - 1rem);
+    overflow-y: auto;
+    padding: 0.55rem 0.7rem;
+  }
+  html.instrument .analytics-consent-title {
+    margin-bottom: 0.2rem;
+    font-size: 0.9rem;
+  }
+  html.instrument .analytics-consent-text {
+    margin-bottom: 0.45rem;
+    font-size: 0.8125rem;
+    line-height: 1.35;
+  }
+  html.instrument #analytics-consent .analytics-consent-actions button {
+    font-size: 0.875rem;
+    padding: 0.4rem 0.85rem;
   }
 }
-@media (max-width: 760px) {
+@media (max-height: 520px) and (min-width: 600px) {
   html.instrument #analytics-consent {
-    top: 7.5rem;
-    bottom: auto;
-    left: max(0.75rem, env(safe-area-inset-left));
-    right: max(0.75rem, env(safe-area-inset-right));
-    width: auto;
+    margin-inline: 0;
   }
 }
 #analytics-consent[hidden] { display: none; }

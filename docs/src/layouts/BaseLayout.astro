@@ -99,6 +99,6 @@ const activeRoute = primaryRoutes.find(route => currentPath.startsWith(withBase(
         <p>By {authorName}. C11, raylib, Emscripten and Astro. Build <code>{buildRevision}</code>. Textures: <a href="https://www.solarsystemscope.com/textures/">Solar System Scope</a>, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. <a href={`${base}about/#credits`}>Credits, data and analytics</a>. <button type="button" class="analytics-settings-btn" data-analytics-settings hidden>Analytics settings</button></p>
       </footer>
     )}
-    <Analytics />
+    {variant === 'notebook' && <Analytics />}
   </body>
 </html>

@@ -1,11 +1,28 @@
 import { test, expect, assertReadableFontSizes } from './fixtures';
+import type { Page } from '@playwright/test';
 
 const base = '/solar-system-simulator/';
+
+const rectsOverlap = (a: { x: number; y: number; width: number; height: number }, b: typeof a) =>
+  Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) > 1 && Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) > 1;
+
+async function expectConsentClearOf(page: Page, selectors: string[], context: string) {
+  const banner = page.locator('#analytics-consent');
+  if (!(await banner.isVisible())) return;
+  const bannerBox = (await banner.boundingBox())!;
+  for (const selector of selectors) {
+    const target = page.locator(selector);
+    if (!(await target.isVisible())) continue;
+    const box = (await target.boundingBox())!;
+    expect(rectsOverlap(bannerBox, box), `consent banner overlaps ${selector} (${context})`).toBe(false);
+  }
+}
 
 test('phone simulator keeps every panel clear of the view, with object handoffs, filtering and dialog focus', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${base}?body=earth`);
   await expect(page.locator('[data-runtime-controls]')).toContainText('Selected body: Earth');
+  await expectConsentClearOf(page, ['.hud', '[data-date-open]', '.inspector', '.dock'], '390x844 earth');
   // On a phone the panels stack around the canvas instead of covering it.
   const canvas = (await page.locator('#canvas').boundingBox())!;
   const inspector = (await page.locator('.inspector').boundingBox())!;
@@ -50,6 +67,7 @@ test('phone simulator keeps every panel clear of the view, with object handoffs,
   await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
   // The data sheet fits a narrow phone and its close button stays inside it.
   await page.setViewportSize({ width: 320, height: 844 });
+  await expectConsentClearOf(page, ['.hud', '[data-date-open]', '.inspector', '.dock'], '320x844 earth');
   await page.getByRole('button', { name: 'Data', exact: true }).click();
   const sheet = (await page.getByRole('dialog', { name: 'Data' }).boundingBox())!;
   const close = page.getByRole('button', { name: 'Close data' });
@@ -61,18 +79,17 @@ test('phone simulator keeps every panel clear of the view, with object handoffs,
 });
 
 test('instrument panels never cover each other, from short phones to desktops, during a lesson', async ({ page }) => {
-  const overlap = (a: { x: number; y: number; width: number; height: number }, b: typeof a) =>
-    Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) > 1 && Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) > 1;
   await page.goto(`${base}?lesson=collision`);
   await expect(page.locator('[data-lesson-strip]')).toBeVisible({ timeout: 30000 });
-  for (const [width, height] of [[375, 548], [844, 390], [820, 1180], [1024, 768], [1280, 800], [1440, 900]]) {
+  for (const [width, height] of [[375, 548], [600, 390], [844, 390], [820, 1180], [1024, 768], [1280, 800], [1440, 900]]) {
     await page.setViewportSize({ width, height });
     // A long status line must wrap inside the strip, not widen it.
     await page.getByRole('button', { name: 'Load', exact: true }).click();
     await expect(page.locator('[data-lesson-status]')).not.toBeEmpty();
     const panels = await Promise.all(['.lesson-strip', '.inspector', '.dock'].map(selector => page.locator(selector).boundingBox()));
     for (let i = 0; i < panels.length; i++) for (let j = i + 1; j < panels.length; j++)
-      expect(overlap(panels[i]!, panels[j]!), `panels ${i}/${j} overlap at ${width}x${height}`).toBe(false);
+      expect(rectsOverlap(panels[i]!, panels[j]!), `panels ${i}/${j} overlap at ${width}x${height}`).toBe(false);
+    await expectConsentClearOf(page, ['.hud', '.lesson-strip', '.inspector', '.dock'], `${width}x${height} lesson`);
     // Every dock control stays reachable: in view or reachable by scrolling the instrument.
     const pause = page.getByRole('button', { name: /^(Pause|Resume)$/ });
     await pause.scrollIntoViewIfNeeded();
@@ -289,6 +306,10 @@ test('landscape phones keep the view full height with the controls beside it (SP
   expect(pause.x).toBeGreaterThanOrEqual(canvas.x + canvas.width - 1);
   expect(pause.y + pause.height).toBeLessThanOrEqual(390);
   await expect(page.getByRole('button', { name: 'Keys', exact: true })).toBeVisible();
+  await expectConsentClearOf(page, ['.hud', '.dock'], '844x390 saturn');
+  await page.setViewportSize({ width: 600, height: 390 });
+  await expectConsentClearOf(page, ['.hud', '.dock'], '600x390 saturn');
+  await page.setViewportSize({ width: 844, height: 390 });
   // A lesson's longer column scrolls to its last control.
   await page.goto(`${base}?lesson=collision`);
   await expect(page.locator('[data-lesson-strip]')).toBeVisible({ timeout: 30000 });
