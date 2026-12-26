@@ -50,11 +50,14 @@
   const banner = document.getElementById('analytics-consent');
   const apply = (choice) => {
     if (choice === 'granted') {
+      window.gtag = gtag;
       gtag('consent', 'update', { analytics_storage: 'granted' });
       load();
-    } else if (loaded) {
-      gtag('consent', 'update', { analytics_storage: 'denied' });
-      delete window.gtag;
+    } else {
+      if (loaded) {
+        gtag('consent', 'update', { analytics_storage: 'denied' });
+        delete window.gtag;
+      }
       clearCookies();
     }
   };
