@@ -371,6 +371,15 @@ html.instrument #analytics-consent {
     bottom: 5.5rem;
   }
 }
+@media (max-width: 760px) {
+  html.instrument #analytics-consent {
+    top: 7.5rem;
+    bottom: auto;
+    left: max(0.75rem, env(safe-area-inset-left));
+    right: max(0.75rem, env(safe-area-inset-right));
+    width: auto;
+  }
+}
 #analytics-consent[hidden] { display: none; }
 .analytics-consent-title { margin: 0 0 0.35rem; font: 700 1.05rem/1.2 inherit; }
 .analytics-consent-text { margin: 0 0 0.9rem; font-size: 0.92rem; line-height: 1.45; }
