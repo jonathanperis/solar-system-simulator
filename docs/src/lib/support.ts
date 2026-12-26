@@ -1,4 +1,4 @@
-const copyText = async (value: string): Promise<boolean> => {
+const copyText = async (value: string, host: HTMLElement = document.body): Promise<boolean> => {
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       await navigator.clipboard.writeText(value);
@@ -7,20 +7,23 @@ const copyText = async (value: string): Promise<boolean> => {
   } catch {
     // Fall through to execCommand fallback.
   }
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const ta = document.createElement('textarea');
+  ta.value = value;
+  ta.readOnly = true;
+  ta.tabIndex = -1;
+  ta.className = 'sr-only';
+  host.appendChild(ta);
   try {
-    const ta = document.createElement('textarea');
-    ta.value = value;
-    ta.setAttribute('readonly', '');
-    ta.setAttribute('aria-hidden', 'true');
-    ta.className = 'sr-only';
-    document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
     ta.select();
     ta.setSelectionRange(0, value.length);
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
+    return document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    ta.remove();
+    prevFocus?.focus({ preventScroll: true });
   }
 };
 
@@ -46,14 +49,15 @@ export function mountSupportCopy(root: Document | ParentNode = document): void {
     btn.addEventListener('click', async () => {
       const value = (keyEl?.textContent ?? '').trim();
       if (!value) return;
-      const ok = await copyText(value);
+      const host = btn.closest<HTMLElement>('dialog') ?? document.body;
+      const ok = await copyText(value, host);
       selectKey(keyEl);
       if (ok) {
         btn.classList.add('is-done');
         if (label) label.textContent = 'Copied';
         if (statusEl) statusEl.textContent = 'Pix key copied';
       } else if (statusEl) {
-        statusEl.textContent = 'Key selected — press Ctrl/Cmd + C';
+        statusEl.textContent = 'Key selected — copy it manually';
       }
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
