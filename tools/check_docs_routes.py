@@ -424,15 +424,16 @@ def main(argv: list[str]) -> int:
         if analytics_id and analytics_id not in html:
             fail(f"{route} missing configured analytics ID")
         if not analytics_id:
+            tokens = re.findall(r"https?://[^\s'\"<>);,]+", html)
             for _, attrs in parser.elements:
                 for attr in ("src", "href", "content"):
                     raw_val = attrs.get(attr, "")
-                    if not raw_val:
-                        continue
-                    parsed = urlparse(raw_val)
-                    host = (parsed.hostname or "").lower()
-                    if host == "googletagmanager.com" or host.endswith(".googletagmanager.com"):
-                        fail(f"{route} contacts Google Tag Manager without PUBLIC_GA_ID")
+                    if raw_val:
+                        tokens.extend(re.split(r"[\s;,]+", raw_val))
+            for tok in tokens:
+                host = (urlparse(tok).hostname or "").lower()
+                if host == "googletagmanager.com" or host.endswith(".googletagmanager.com"):
+                    fail(f"{route} contacts Google Tag Manager without PUBLIC_GA_ID")
         if route in NOTEBOOK_ROUTES:
             for marker in FOOTER_MARKERS:
                 if marker not in html:
