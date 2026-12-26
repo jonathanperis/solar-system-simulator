@@ -1,5 +1,6 @@
 ---
 import Analytics from '../components/Analytics.astro';
+import SupportSection from '../components/SupportSection.astro';
 import { authorName, buildRevision, primaryRoutes, repoUrl, siteName, withBase } from '../lib/site';
 import { normalizeBase } from '../lib/base';
 import { contentSecurityPolicy, isValidGaId } from '../lib/csp';
@@ -13,12 +14,15 @@ interface Props {
   notFound?: boolean;
   /** `instrument` is the full-viewport simulator; everything else is a notebook page. */
   variant?: 'instrument' | 'notebook';
+  /** Suppress the compact pre-footer support block on pages that render the full section. */
+  hideFooterSupport?: boolean;
 }
 
 const rawBase = import.meta.env.BASE_URL;
 const base = normalizeBase(rawBase);
 const pageTitle = Astro.props.title;
 const variant = Astro.props.variant ?? 'notebook';
+const hideFooterSupport = Astro.props.hideFooterSupport === true;
 const title = pageTitle ? `${pageTitle} · ${siteName}` : siteName;
 const defaultDescription = 'A C11 and raylib solar system simulator running in the browser: SI-unit N-body physics starting from the real sky of 2026-06-09.';
 const description = Astro.props.description || (pageTitle ? `${pageTitle}. ${defaultDescription}` : defaultDescription);
@@ -94,9 +98,14 @@ const activeRoute = primaryRoutes.find(route => currentPath.startsWith(withBase(
     <main id="main-content">
       <slot />
     </main>
+    {variant === 'notebook' && !notFound && redirectTarget === undefined && !hideFooterSupport && (
+      <aside class="footer-support-wrap" aria-label="Support Solar System Simulator">
+        <SupportSection variant="compact" idPrefix="footer-support" />
+      </aside>
+    )}
     {variant === 'notebook' && (
       <footer class="site-footer" data-site-footer>
-        <p>By {authorName}. C11, raylib, Emscripten and Astro. Build <code>{buildRevision}</code>. Textures: <a href="https://www.solarsystemscope.com/textures/">Solar System Scope</a>, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. <a href={`${base}about/#credits`}>Credits, data and analytics</a>. <button type="button" class="analytics-settings-btn" data-analytics-settings hidden>Analytics settings</button></p>
+        <p>By {authorName}. C11, raylib, Emscripten and Astro. Build <code>{buildRevision}</code>. Textures: <a href="https://www.solarsystemscope.com/textures/">Solar System Scope</a>, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. <a href={`${base}about/#support`}>Support</a> · <a href={`${base}about/#credits`}>Credits, data and analytics</a>. <button type="button" class="analytics-settings-btn" data-analytics-settings hidden>Analytics settings</button></p>
       </footer>
     )}
     {variant === 'notebook' && <Analytics />}

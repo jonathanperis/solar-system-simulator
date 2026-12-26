@@ -1,5 +1,6 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
+import SupportSection from '../components/SupportSection.astro';
 import { normalizeBase } from '../lib/base';
 import { authorName, repoUrl } from '../lib/site';
 import { sourceSections } from '../lib/sourceMap';
@@ -33,7 +34,7 @@ const sources = [
   ['Relief', 'LRO LOLA (NASA SVS), MGS MOLA MEGDR (PDS), MESSENGER DEM (USGS), Dawn Vesta HAMO DTM (PDS), public domain', 'https://svs.gsfc.nasa.gov/4720']
 ];
 ---
-<BaseLayout title="About" description="What the simulator models and leaves out, where its data comes from, how the code is organized, and how to build and test it.">
+<BaseLayout title="About" description="What the simulator models and leaves out, where its data comes from, how the code is organized, and how to build and test it." hideFooterSupport={true}>
   <div class="page">
     <h1>About</h1>
     <p class="lede">A C11 solar system you can inspect: the same physics runs natively with raylib, in the browser through WebAssembly, and in a command-line CSV runner.</p>
@@ -44,7 +45,7 @@ const sources = [
     <ul class="index">
       <li><a href="#model">Model</a></li><li><a href="#data">Data</a></li><li><a href="#code">Code</a></li>
       <li><a href="#rendering">Rendering</a></li><li><a href="#controls">Controls</a></li><li><a href="#build">Build and tests</a></li>
-      <li><a href="#roadmap">What's next</a></li><li><a href="#credits">Credits</a></li>
+      <li><a href="#roadmap">What's next</a></li><li><a href="#support">Support</a></li><li><a href="#credits">Credits</a></li>
     </ul>
 
     <h2 id="model">Model</h2>
@@ -136,6 +137,9 @@ const sources = [
 
     <h2 id="roadmap">What's next</h2>
     <p>Every moon system with a JPL ephemeris now has a scene, most recently the Patroclus–Menoetius trojan binary. Moons of other asteroids have only literature orbits, so they wait for an ephemeris. Open work is tracked in <a href={`${repoUrl}/blob/main/SPEC.md`}>SPEC.md</a>.</p>
+
+    <h2 id="support">Support</h2>
+    <SupportSection variant="notebook" idPrefix="about-support" />
 
     <h2 id="credits">Credits</h2>
     <p>Made by {authorName}. Code under the MIT licence; data are transformed extracts of NASA/JPL products; textures by Solar System Scope (CC BY 4.0); moon maps from USGS Astrogeology mosaics of NASA, ESA and DLR data (public domain); relief from LRO LOLA, MGS MOLA, MESSENGER and Dawn Vesta FC/HAMO topography (NASA, USGS, PDS; public domain); constellation lines and the bright-star catalogue from d3-celestial, © 2015 Olaf Frohn, BSD 3-Clause (licence text in the source repository's assets/sky/); fonts Cormorant Garamond and JetBrains Mono (OFL). Usage analytics run only on the deployed site, and only when configured. <a href={repoUrl}>Source on GitHub</a>.</p>
