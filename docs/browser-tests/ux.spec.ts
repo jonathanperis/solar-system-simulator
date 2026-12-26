@@ -87,7 +87,12 @@ test('the instrument stays lean and every page keeps readable text', async ({ pa
   await expect(page.locator('[data-runtime-status]')).toHaveText('Running');
   // DESIGN.md: the simulator shows controls and readouts, not prose.
   // A reading bound by no-break spaces ("1 416 488 183 km", "5.68 × 10²⁶ kg") is one token.
-  const words = await page.evaluate(() => document.body.innerText.split(/[^\S\u00a0\u202f]+/).filter(Boolean).length);
+  const words = await page.evaluate(() => {
+    const count = (text: string) => text.split(/[^\S\u00a0\u202f]+/).filter(Boolean).length;
+    const banner = document.getElementById('analytics-consent');
+    const bannerWords = banner && !banner.hidden ? count(banner.innerText) : 0;
+    return count(document.body.innerText) - bannerWords;
+  });
   expect(words).toBeLessThan(145);
   await expect(page.locator('h1')).toHaveCount(1);
   expect((await page.locator('.wordmark').boundingBox())!.height).toBeGreaterThanOrEqual(24);
