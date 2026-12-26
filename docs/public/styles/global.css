@@ -435,3 +435,51 @@ button.analytics-settings-btn[hidden] { display: none; }
   #analytics-consent .analytics-consent-accept { background: #f5c542; color: #16181f; }
   #analytics-consent .analytics-consent-decline { background: #16181f; color: #f4f1ea; }
 }
+
+/* Support / donations (Buy Me a Coffee + Pix random key copy). */
+.footer-support-wrap { max-width: 72rem; margin: 0 auto; padding: 0 1.25rem 1.5rem; }
+.support-block { display: flex; flex-direction: column; gap: 0.9rem; max-width: var(--measure); }
+.support-compact { max-width: none; padding-top: 1.25rem; border-top: 1px solid var(--rule); gap: 0.75rem; }
+.support-compact-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.75rem; }
+.support-kicker { font: 600 0.75rem/1.4 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--amber-ink); }
+.support-compact-head p { margin: 0; font-size: 0.875rem; color: var(--ink-2); }
+.support-intro { margin: 0; color: var(--ink-2); }
+.support-grid { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.75rem 1rem; align-items: stretch; }
+.support-bmc { display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem; min-height: 2.75rem; padding: 0.65rem 1.1rem; border: 1px solid var(--ink); background: var(--ink); color: var(--paper); font: 600 0.875rem/1.2 var(--mono); text-decoration: none; white-space: nowrap; }
+html.notebook .support-bmc { color: var(--paper); }
+html.notebook .support-bmc:hover { background: var(--amber-ink); border-color: var(--amber-ink); color: var(--paper); }
+.support-ext { font-size: 0.8125rem; }
+.support-ico { width: 1rem; height: 1rem; flex: none; }
+.support-pix { min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 0.4rem; padding: 0.7rem 0.9rem; border: 1px solid var(--rule); background: var(--paper-2); }
+.support-pix-label { font: 600 0.75rem/1.3 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); }
+.support-pix-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.85rem; min-width: 0; }
+.support-pix-key { min-width: 0; font: 0.8125rem/1.4 var(--mono); color: var(--ink); overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; cursor: text; }
+.support-pix-copy { display: inline-flex; align-items: center; gap: 0.4rem; min-height: 2.25rem; padding: 0.35rem 0.7rem; border: 1px solid var(--ink-2); background: var(--paper); color: var(--ink); font: 600 0.75rem/1.2 var(--mono); white-space: nowrap; cursor: pointer; }
+.support-pix-copy:hover { border-color: var(--amber-ink); color: var(--amber-ink); }
+.support-pix-copy.is-done { border-color: var(--ink); background: var(--ink); color: var(--paper); }
+.support-pix-status { font: 0.75rem/1.3 var(--mono); color: var(--amber-ink); }
+.support-pix-status:empty { display: none; }
+.support-thanks { margin: 0; font-size: 0.875rem; color: var(--ink-2); }
+.support-sheet-body { border-top: 1px solid var(--line); }
+.support-fold summary { cursor: pointer; font: 600 0.75rem/1.4 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--amber); padding: 0.25rem 0; }
+.support-fold[open] summary { margin-bottom: 0.65rem; }
+html.instrument .support-compact { border-top: 0; padding-top: 0; }
+html.instrument .support-kicker { color: var(--amber); }
+html.instrument .support-compact-head p { color: var(--text-2); }
+html.instrument .support-grid { grid-template-columns: minmax(0, 1fr); }
+html.instrument .support-bmc { width: 100%; border-color: var(--amber); background: var(--amber); color: var(--space); }
+html.instrument .support-bmc:hover { background: var(--text); border-color: var(--text); color: var(--space); }
+html.instrument .support-pix { border-color: var(--line); background: var(--space); }
+html.instrument .support-pix-label { color: var(--text-2); }
+html.instrument .support-pix-key { color: var(--text); }
+html.instrument .support-pix-copy { min-height: 2.5rem; border-color: var(--control-line); background: var(--panel); color: var(--text); }
+html.instrument .support-pix-copy:hover { border-color: var(--amber); color: var(--amber); }
+html.instrument .support-pix-copy.is-done { border-color: var(--amber); background: var(--amber); color: var(--space); }
+html.instrument .support-pix-status { color: var(--amber); }
+@media (max-width: 720px) {
+  .support-grid { grid-template-columns: minmax(0, 1fr); }
+  .support-bmc { width: 100%; }
+}
+@media (pointer: coarse) {
+  .support-pix-copy, .support-bmc { min-height: 2.75rem; }
+}
