@@ -347,3 +347,47 @@ html.instrument main { position: relative; flex: 1; min-height: 0; }
   .inspector dd[data-from-earth] { grid-column: 2; }
   .lesson-strip { order: 3; border-width: 1px 0 0; }
 }
+
+.analytics-consent {
+  position: fixed;
+  right: max(1rem, env(safe-area-inset-right));
+  bottom: max(1rem, env(safe-area-inset-bottom));
+  z-index: 9999;
+  box-sizing: border-box;
+  width: min(23rem, calc(100vw - 2rem));
+  padding: 1rem 1.1rem 1.1rem;
+  border: 2px solid #1c1b19;
+  background: #faf8f4;
+  color: #1c1b19;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
+  font-family: system-ui, -apple-system, sans-serif;
+}
+.analytics-consent[hidden] { display: none; }
+.analytics-consent-title { margin: 0 0 0.35rem; font: 700 1.05rem/1.2 inherit; }
+.analytics-consent-text { margin: 0 0 0.9rem; font-size: 0.92rem; line-height: 1.45; }
+.analytics-consent-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; }
+.analytics-consent-actions button {
+  min-height: 44px;
+  padding: 0.5rem 1rem;
+  border: 2px solid #1c1b19;
+  border-radius: 4px;
+  font: 700 0.95rem/1 inherit;
+  cursor: pointer;
+}
+.analytics-consent-accept { background: #1c1b19; color: #faf8f4; }
+.analytics-consent-decline { background: #faf8f4; color: #1c1b19; }
+.analytics-settings-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+@media (prefers-color-scheme: dark) {
+  .analytics-consent { border-color: #f4f1ea; background: #16181f; color: #f4f1ea; }
+  .analytics-consent-actions button { border-color: #f4f1ea; }
+  .analytics-consent-accept { background: #f5c542; color: #16181f; }
+  .analytics-consent-decline { background: #16181f; color: #f4f1ea; }
+}

@@ -65,36 +65,98 @@ test('isValidGaId and withBase validate inputs strictly', () => {
   assert.equal(withBase('/solar-system-simulator/', 'HTTP://example.test/x'), 'HTTP://example.test/x');
 });
 
-test('analytics.js executes cleanly in an isolated mock and rejects malformed GA IDs', async () => {
+test('analytics.js enforces Consent Mode v2 and rejects malformed GA IDs', async () => {
   const source = await readFile(new URL('../public/scripts/analytics.js', import.meta.url), 'utf8');
-  const run = gaId => {
+  class MockElement {
+    constructor(attrs = {}) {
+      this.attrs = attrs;
+      this.hidden = true;
+      this.listeners = {};
+      this.focused = false;
+    }
+    getAttribute(name) { return this.attrs[name] ?? null; }
+    closest() { return this.closestTarget ?? null; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    dispatch(type, event = {}) { for (const fn of this.listeners[type] || []) fn(event); }
+    focus() { this.focused = true; }
+  }
+  const run = (gaId, initialStorage = null, initialCookie = '') => {
     const appended = [];
-    const win = {};
+    const storage = new Map();
+    if (initialStorage !== null) storage.set('jonathanperis.analytics-consent', initialStorage);
+    const banner = new MockElement();
+    const firstBtn = new MockElement({ 'data-consent': 'granted' });
+    banner.querySelector = () => firstBtn;
+    const settingsBtn = new MockElement();
+    const doc = {
+      currentScript: gaId === null ? null : { dataset: { gaId } },
+      cookie: initialCookie,
+      createElement: tag => ({ tag, async: false, src: '' }),
+      head: { append: node => appended.push(node) },
+      getElementById: id => (id === 'analytics-consent' ? banner : null),
+      querySelectorAll: sel => (sel === '[data-analytics-settings]' ? [settingsBtn] : []),
+    };
+    const win = { dataLayer: undefined, gtag: undefined };
     const context = vm.createContext({
       window: win,
+      document: doc,
+      Element: MockElement,
+      HTMLElement: MockElement,
       Date,
       encodeURIComponent,
-      document: {
-        currentScript: gaId === null ? null : { dataset: { gaId } },
-        createElement: tag => ({ tag, async: false, src: '' }),
-        head: { append: node => appended.push(node) }
-      }
+      location: { hostname: 'jonathanperis.dev' },
+      localStorage: {
+        getItem: key => (storage.has(key) ? storage.get(key) : null),
+        setItem: (key, value) => storage.set(key, value),
+      },
     });
     vm.runInContext(source, context);
-    return { appended, win };
+    return { appended, win, banner, firstBtn, settingsBtn, storage, doc };
   };
 
-  const valid = run('G-TEST000000');
-  assert.equal(valid.appended.length, 1);
-  assert.equal(valid.appended[0].async, true);
-  assert.equal(valid.appended[0].src, 'https://www.googletagmanager.com/gtag/js?id=G-TEST000000');
-  assert.equal(Array.isArray(valid.win.dataLayer), true);
-  assert.equal(valid.win.dataLayer.length, 2);
+  // First visit: default denied, banner shown, zero external scripts requested.
+  const first = run('G-TEST000000');
+  assert.equal(first.appended.length, 0);
+  assert.equal(first.banner.hidden, false);
+  assert.equal(first.win.gtag, undefined);
+  assert.equal(first.settingsBtn.hidden, false);
+  assert.equal(Array.isArray(first.win.dataLayer), true);
+  assert.equal(first.win.dataLayer[0][0], 'consent');
+  assert.equal(first.win.dataLayer[0][1], 'default');
+  assert.equal(first.win.dataLayer[0][2].analytics_storage, 'denied');
 
-  for (const bad of [null, '', 'G-lower', 'G-123&evil=1', 'javascript:alert(1)', 'G-123" onerror="x']) {
+  // Accepting stores 'granted', hides banner, defines window.gtag, and appends gtag.js.
+  const acceptTarget = new MockElement({ 'data-consent': 'granted' });
+  acceptTarget.closestTarget = acceptTarget;
+  first.banner.dispatch('click', { target: acceptTarget });
+  assert.equal(first.storage.get('jonathanperis.analytics-consent'), 'granted');
+  assert.equal(first.banner.hidden, true);
+  assert.equal(typeof first.win.gtag, 'function');
+  assert.equal(first.appended.length, 1);
+  assert.equal(first.appended[0].async, true);
+  assert.equal(first.appended[0].src, 'https://www.googletagmanager.com/gtag/js?id=G-TEST000000');
+
+  // Declining after accept removes window.gtag and expires _ga cookies.
+  const declineTarget = new MockElement({ 'data-consent': 'denied' });
+  declineTarget.closestTarget = declineTarget;
+  first.doc.cookie = '_ga=GA1.1.123; _ga_TEST=GS1.1';
+  first.banner.dispatch('click', { target: declineTarget });
+  assert.equal(first.storage.get('jonathanperis.analytics-consent'), 'denied');
+  assert.equal(first.win.gtag, undefined);
+  assert.match(first.doc.cookie, /max-age=0/);
+
+  // Returning visitor with saved 'granted' auto-loads gtag.js without showing banner.
+  const returning = run('G-TEST000000', 'granted');
+  assert.equal(returning.banner.hidden, true);
+  assert.equal(returning.appended.length, 1);
+  assert.equal(returning.appended[0].src, 'https://www.googletagmanager.com/gtag/js?id=G-TEST000000');
+
+  // Malformed IDs are rejected before touching dataLayer or banner.
+  for (const bad of [null, '', 'G-123&evil=1', 'javascript:alert(1)', 'G-123" onerror="x']) {
     const rejected = run(bad);
     assert.deepEqual(rejected.appended, [], `should reject ${bad}`);
     assert.equal(rejected.win.gtag, undefined);
+    assert.equal(rejected.banner.hidden, true);
   }
 });
 

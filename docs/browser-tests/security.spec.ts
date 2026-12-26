@@ -54,13 +54,18 @@ test('every page runs under its CSP with self-hosted fonts and no third-party re
   expect(violations).toEqual([]);
   expect(external).toEqual([]);
   // V17: only builds carrying a valid PUBLIC_GA_ID load the analytics bootstrap,
-  // and then the CSP must admit its loader; other builds contact nobody at all.
+  // and even then Consent Mode v2 keeps gtag.js unloaded until the visitor accepts.
   const analyticsBuild = /^G-[A-Z0-9]+$/.test(process.env.PUBLIC_GA_ID ?? '');
   if (analyticsBuild) {
     await expect(page.locator('script[data-ga-id]')).toHaveCount(1);
+    await expect(page.locator('#analytics-consent')).toBeVisible();
+    expect(analyticsRequests).toEqual([]);
+    await page.getByRole('button', { name: 'Accept', exact: true }).click();
+    await expect(page.locator('#analytics-consent')).toBeHidden();
     expect(analyticsRequests.some(url => url.startsWith('https://www.googletagmanager.com/gtag/js?id='))).toBe(true);
   } else {
     await expect(page.locator('script[data-ga-id]')).toHaveCount(0);
+    await expect(page.locator('#analytics-consent')).toHaveCount(0);
     expect(analyticsRequests).toEqual([]);
   }
 });
