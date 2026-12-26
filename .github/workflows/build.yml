@@ -215,9 +215,9 @@ jobs:
 
       # PR builds are analytics-free (V17), but main builds embed PUBLIC_GA_ID.
       # Rebuild PRs once with a dummy measurement ID so the analytics variant's
-      # CSP, route checks and browser security test run before merge. The
-      # Playwright fixture stubs Google hosts, so no real page view is sent,
-      # and this throwaway dist is never uploaded (uploads are main-only).
+      # CSP, route checks, browser security test, and layout/UX tests run before
+      # merge. The Playwright fixture stubs Google hosts, so no real page view is
+      # sent, and this throwaway dist is never uploaded (uploads are main-only).
       - name: Verify the analytics build variant (pull requests)
         if: github.event_name == 'pull_request'
         working-directory: docs
@@ -226,7 +226,7 @@ jobs:
         run: |
           npm run build
           python3 ../tools/check_docs_routes.py dist
-          npm run test:browser -- security.spec.ts
+          npm run test:browser -- security.spec.ts ux.spec.ts
 
       - name: Preserve browser failure evidence
         if: failure()

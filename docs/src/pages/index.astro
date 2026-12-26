@@ -1,5 +1,6 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
+import Analytics from '../components/Analytics.astro';
 import { normalizeBase } from '../lib/base';
 import { buildRevision } from '../lib/site';
 import { lessonOptions, sceneNames } from '../lib/lessonCatalog';
@@ -37,6 +38,7 @@ const lessonChoices = lessonOptions.map(([name, label], index) => ({ name, label
         Your browser needs canvas and WebGL to display the simulation.
       </canvas>
       <p id="canvas-keys" class="sr-only">View keys: Space pauses, N steps, R restarts, P today, V scale, F system, B body, A rotation, G grid, H labels, C cycle, O orbits, W from Earth, brackets speed, ? keys. Tab leaves the view.</p>
+      <Analytics />
     </div>
 
     {/* The sky clock leads the view: the date is the one reading that always
