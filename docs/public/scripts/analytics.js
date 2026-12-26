@@ -28,6 +28,7 @@
     const s = document.createElement('script');
     s.async = true;
     s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`;
+    s.onload = () => { if (read() !== 'granted') clearCookies(); };
     document.head.append(s);
   };
   const read = () => {
@@ -66,6 +67,23 @@
   if (saved === 'granted' || saved === 'denied') apply(saved);
   else if (banner) banner.hidden = false;
 
+  let opener = null;
+  const closeBanner = () => {
+    if (!banner) return;
+    banner.hidden = true;
+    if (typeof HTMLElement !== 'undefined' && opener instanceof HTMLElement && !opener.hidden) {
+      opener.focus();
+    } else if (
+      typeof HTMLElement !== 'undefined' &&
+      document.activeElement instanceof HTMLElement &&
+      typeof banner.contains === 'function' &&
+      banner.contains(document.activeElement)
+    ) {
+      document.activeElement.blur();
+    }
+    opener = null;
+  };
+
   if (banner) {
     banner.addEventListener('click', (event) => {
       const target = typeof Element !== 'undefined' && event.target instanceof Element
@@ -75,16 +93,25 @@
       if (!choice) return;
       write(choice);
       apply(choice);
-      banner.hidden = true;
+      closeBanner();
     });
     banner.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') banner.hidden = true;
+      if (event.key === 'Escape') closeBanner();
     });
   }
   for (const button of document.querySelectorAll('[data-analytics-settings]')) {
     button.hidden = false;
     button.addEventListener('click', () => {
       if (!banner) return;
+      const dialog = typeof button.closest === 'function' ? button.closest('dialog') : null;
+      if (dialog && dialog.open && typeof dialog.close === 'function') {
+        dialog.close();
+        opener = (dialog.id && typeof document.querySelector === 'function'
+          ? document.querySelector(`[data-open-panel="${dialog.id}"]`)
+          : null) || null;
+      } else {
+        opener = button;
+      }
       banner.hidden = false;
       const first = banner.querySelector('[data-consent]');
       if (typeof HTMLElement !== 'undefined' && first instanceof HTMLElement) first.focus();
