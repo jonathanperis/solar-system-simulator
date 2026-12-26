@@ -126,13 +126,12 @@ jobs:
             build/web/build-info.json
             build/solar-system-simulator-wasm.zip
 
-  docs:
-    name: Astro docs and Pages artifact checks
-    needs: [native, wasm]
-    # Playwright supports 22.04. Its user-namespace policy permits managed
-    # Chromium's sandbox; newer Ubuntu AppArmor policy blocked browser startup.
+  docs-build:
+    name: Build and validate Astro docs
+    needs: [wasm]
+    # Stay on 22.04 to match the browser shards and PR analytics job.
     runs-on: ubuntu-22.04
-    timeout-minutes: 40
+    timeout-minutes: 20
     env:
       # Only the canonical main build carries analytics. Build and validation
       # share exactly this configuration; PRs and forks remain analytics-free.
@@ -205,27 +204,131 @@ jobs:
       - name: Smoke-check docs routes and assets
         run: python3 tools/check_docs_routes.py docs/dist
 
+      - name: Upload built docs tree for browser shards and Pages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: solar-system-docs-dist
+          path: docs/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  docs-browser:
+    name: Browser tests (${{ matrix.shard }}/4)
+    needs: [docs-build]
+    # Playwright supports 22.04. Its user-namespace policy permits managed
+    # Chromium's sandbox; newer Ubuntu AppArmor policy blocked browser startup.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      # Match docs-build so security.spec.ts validates the same build variant.
+      PUBLIC_GA_ID: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'jonathanperis/solar-system-simulator' && secrets.PUBLIC_GA_ID || '' }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download built docs tree
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: solar-system-docs-dist
+          path: docs/dist
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          # renovate: datasource=node-version depName=node versioning=node
+          node-version: 26
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install docs dependencies
+        working-directory: docs
+        run: npm ci --ignore-scripts
+
       - name: Install pinned Chromium and system dependencies
         working-directory: docs
         run: npm exec -- playwright install --with-deps chromium
 
       - name: Verify isolated browser interactions against the built site
         working-directory: docs
-        run: npm run test:browser
-
-      # PR builds are analytics-free (V17), but main builds embed PUBLIC_GA_ID.
-      # Rebuild PRs once with a dummy measurement ID so the analytics variant's
-      # CSP, route checks, browser security test, and layout/UX tests run before
-      # merge. The Playwright fixture stubs Google hosts, so no real page view is
-      # sent, and this throwaway dist is never uploaded (uploads are main-only).
-      - name: Verify the analytics build variant (pull requests)
-        if: github.event_name == 'pull_request'
-        working-directory: docs
         env:
-          PUBLIC_GA_ID: G-TEST000000
+          SHARD: ${{ matrix.shard }}
+        run: npm run test:browser -- --shard="${SHARD}/4"
+
+      - name: Preserve browser failure evidence
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: browser-failure-evidence-shard-${{ matrix.shard }}
+          path: docs/test-results
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # PR builds are analytics-free (V17), but main builds embed PUBLIC_GA_ID.
+  # Rebuild PRs once in parallel with a dummy measurement ID so the analytics
+  # variant's CSP, route checks, browser security test, and layout/UX tests run
+  # before merge. The Playwright fixture stubs Google hosts, so no real page
+  # view is sent, and this throwaway dist is never uploaded as Pages.
+  docs-analytics-pr:
+    name: Analytics build variant (pull requests)
+    needs: [wasm]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      PUBLIC_GA_ID: G-TEST000000
+      PUBLIC_BUILD_SHA: ${{ github.sha }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download WebAssembly artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: solar-system-simulator-wasm
+          path: build/download-wasm
+
+      - name: Prepare WebAssembly public assets
+        run: python3 tools/prepare_wasm.py build/download-wasm docs/public/wasm
+
+      - name: Copy simulator textures and small-body sample into the site
+        run: make docs-textures
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          # renovate: datasource=node-version depName=node versioning=node
+          node-version: 26
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install docs dependencies
+        working-directory: docs
+        run: npm ci --ignore-scripts
+
+      - name: Build analytics docs variant
+        working-directory: docs
+        run: npm run build
+
+      - name: Smoke-check analytics docs routes and assets
+        run: python3 tools/check_docs_routes.py docs/dist
+
+      - name: Install pinned Chromium and system dependencies
+        working-directory: docs
+        run: npm exec -- playwright install --with-deps chromium
+
+      - name: Verify analytics security and layout/UX browser tests
+        working-directory: docs
         run: |
-          npm run build
-          python3 ../tools/check_docs_routes.py dist
           npm run test:browser -- security.spec.ts
           npm run test:browser -- ux.spec.ts -g "phone simulator|instrument panels never cover|the instrument stays lean|landscape phones keep the view"
 
@@ -233,9 +336,48 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: browser-failure-evidence
+          name: browser-failure-evidence-analytics
           path: docs/test-results
+          retention-days: 7
           if-no-files-found: ignore
+
+  docs:
+    name: Astro docs and Pages artifact checks
+    needs: [docs-build, docs-browser, docs-analytics-pr]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Verify all docs and browser jobs succeeded
+        env:
+          DOCS_BUILD_RESULT: ${{ needs.docs-build.result }}
+          DOCS_BROWSER_RESULT: ${{ needs.docs-browser.result }}
+          DOCS_ANALYTICS_PR_RESULT: ${{ needs.docs-analytics-pr.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          echo "docs-build=$DOCS_BUILD_RESULT docs-browser=$DOCS_BROWSER_RESULT docs-analytics-pr=$DOCS_ANALYTICS_PR_RESULT event=$EVENT_NAME"
+          if [ "$DOCS_BUILD_RESULT" != "success" ] || [ "$DOCS_BROWSER_RESULT" != "success" ]; then
+            echo "Required docs build or browser shard failed." >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$DOCS_ANALYTICS_PR_RESULT" != "success" ]; then
+              echo "PR analytics variant check failed." >&2
+              exit 1
+            fi
+          elif [ "$DOCS_ANALYTICS_PR_RESULT" != "skipped" ] && [ "$DOCS_ANALYTICS_PR_RESULT" != "success" ]; then
+            echo "Unexpected docs-analytics-pr result: $DOCS_ANALYTICS_PR_RESULT" >&2
+            exit 1
+          fi
+
+      - name: Download verified Pages tree
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: solar-system-docs-dist
+          path: docs/dist
 
       - name: Upload the checked Pages tree
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
