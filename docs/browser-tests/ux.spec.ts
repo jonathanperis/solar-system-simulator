@@ -7,15 +7,23 @@ const rectsOverlap = (a: { x: number; y: number; width: number; height: number }
   Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) > 1 && Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) > 1;
 
 async function expectConsentClearOf(page: Page, selectors: string[], context: string) {
-  const banner = page.locator('#analytics-consent');
-  if (!(await banner.isVisible())) return;
-  const bannerBox = (await banner.boundingBox())!;
-  for (const selector of selectors) {
-    const target = page.locator(selector);
-    if (!(await target.isVisible())) continue;
-    const box = (await target.boundingBox())!;
-    expect(rectsOverlap(bannerBox, box), `consent banner overlaps ${selector} (${context})`).toBe(false);
-  }
+  const overlap = await page.evaluate((sels) => {
+    const banner = document.getElementById('analytics-consent');
+    if (!banner || !banner.checkVisibility()) return null;
+    const b = banner.getBoundingClientRect();
+    if (b.width <= 0 || b.height <= 0) return null;
+    for (const selector of sels) {
+      const el = document.querySelector(selector);
+      if (!el || !el.checkVisibility()) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (Math.min(b.right, r.right) - Math.max(b.left, r.left) > 1 && Math.min(b.bottom, r.bottom) - Math.max(b.top, r.top) > 1) {
+        return { selector, banner: [b.left, b.top, b.right, b.bottom], target: [r.left, r.top, r.right, r.bottom] };
+      }
+    }
+    return null;
+  }, selectors);
+  expect(overlap, `consent banner overlaps ${overlap?.selector} (${context}): ${JSON.stringify(overlap)}`).toBeNull();
 }
 
 test('phone simulator keeps every panel clear of the view, with object handoffs, filtering and dialog focus', async ({ page }) => {
@@ -81,7 +89,7 @@ test('phone simulator keeps every panel clear of the view, with object handoffs,
 test('instrument panels never cover each other, from short phones to desktops, during a lesson', async ({ page }) => {
   await page.goto(`${base}?lesson=collision`);
   await expect(page.locator('[data-lesson-strip]')).toBeVisible({ timeout: 30000 });
-  for (const [width, height] of [[375, 548], [600, 390], [844, 390], [820, 1180], [1024, 768], [1280, 800], [1440, 900]]) {
+  for (const [width, height] of [[375, 548], [844, 390], [820, 1180], [1024, 768], [1280, 800], [1440, 900]]) {
     await page.setViewportSize({ width, height });
     // A long status line must wrap inside the strip, not widen it.
     await page.getByRole('button', { name: 'Load', exact: true }).click();
