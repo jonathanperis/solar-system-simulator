@@ -69,6 +69,7 @@ def fetch(command, center):
               "TLIST": f"'{EPOCH}'", "OUT_UNITS": "KM-S", "REF_PLANE": "ECLIPTIC", "REF_SYSTEM": "ICRF",
               "VEC_TABLE": "2", "VEC_CORR": "NONE", "CSV_FORMAT": "YES", "OBJ_DATA": "NO", "MAKE_EPHEM": "YES"}
     url = f"{HORIZONS}?{urlencode(params)}"
+    result = None
     for attempt in range(3):
         try:
             with urlopen(url, timeout=120) as response:
@@ -78,6 +79,8 @@ def fetch(command, center):
             if attempt == 2:
                 raise
             time.sleep(5)
+    if result is None:
+        raise RuntimeError(f"{command}: Horizons returned no result")
     if "$$SOE" not in result:
         return None, None
     target = result.split("Target body name:")[1].split("{")[0].strip()
