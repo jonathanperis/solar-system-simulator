@@ -3,6 +3,8 @@ import { normalizeBase } from '../lib/base';
 import { isValidGaId } from '../lib/csp';
 // Present only for deployed main builds with a valid GA4 ID (V17); the page
 // CSP allow-lists the Google hosts under the same condition (src/lib/csp.ts).
+// Uses Consent Mode v2 (shared jonathanperis.analytics-consent key) via an
+// external script and stylesheet so CSP requires no 'unsafe-inline' or hashes.
 const rawGaId = import.meta.env.PUBLIC_GA_ID;
 const gaId = isValidGaId(rawGaId) ? rawGaId : undefined;
 const base = normalizeBase(import.meta.env.BASE_URL);
@@ -10,7 +12,16 @@ const base = normalizeBase(import.meta.env.BASE_URL);
 
 {gaId && (
   <>
-    <link rel="dns-prefetch" href="https://www.googletagmanager.com" />
+    <section id="analytics-consent" class="analytics-consent" aria-labelledby="analytics-consent-title" hidden>
+      <p id="analytics-consent-title" class="analytics-consent-title">Analytics</p>
+      <p class="analytics-consent-text">
+        Can we count your visit with Google Analytics? It stays off, with no cookies, unless you accept.
+      </p>
+      <div class="analytics-consent-actions">
+        <button type="button" class="analytics-consent-accept" data-consent="granted">Accept</button>
+        <button type="button" class="analytics-consent-decline" data-consent="denied">Decline</button>
+      </div>
+    </section>
     <script is:inline defer src={`${base}scripts/analytics.js`} data-ga-id={gaId}></script>
   </>
 )}

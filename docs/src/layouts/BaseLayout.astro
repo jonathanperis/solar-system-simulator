@@ -77,7 +77,6 @@ const activeRoute = primaryRoutes.find(route => currentPath.startsWith(withBase(
     {variant === 'notebook' && <link rel="preload" href={`${base}fonts/cormorant-garamond-latin.woff2`} as="font" type="font/woff2" crossorigin />}
     <link rel="stylesheet" href={`${base}styles/global.css`} />
     <slot name="head" />
-    <Analytics />
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to content</a>
@@ -97,8 +96,9 @@ const activeRoute = primaryRoutes.find(route => currentPath.startsWith(withBase(
     </main>
     {variant === 'notebook' && (
       <footer class="site-footer" data-site-footer>
-        <p>By {authorName}. C11, raylib, Emscripten and Astro. Build <code>{buildRevision}</code>. Textures: <a href="https://www.solarsystemscope.com/textures/">Solar System Scope</a>, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. <a href={`${base}about/#credits`}>Credits, data and analytics</a>.</p>
+        <p>By {authorName}. C11, raylib, Emscripten and Astro. Build <code>{buildRevision}</code>. Textures: <a href="https://www.solarsystemscope.com/textures/">Solar System Scope</a>, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. <a href={`${base}about/#credits`}>Credits, data and analytics</a>. <button type="button" class="analytics-settings-btn" data-analytics-settings hidden>Analytics settings</button></p>
       </footer>
     )}
+    <Analytics />
   </body>
 </html>
