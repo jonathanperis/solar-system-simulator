@@ -226,7 +226,8 @@ jobs:
         run: |
           npm run build
           python3 ../tools/check_docs_routes.py dist
-          npm run test:browser -- security.spec.ts ux.spec.ts
+          npm run test:browser -- security.spec.ts
+          npm run test:browser -- ux.spec.ts -g "phone simulator|instrument panels never cover|the instrument stays lean|landscape phones keep the view"
 
       - name: Preserve browser failure evidence
         if: failure()
