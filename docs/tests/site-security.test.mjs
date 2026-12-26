@@ -165,6 +165,24 @@ test('analytics.js enforces Consent Mode v2 and rejects malformed GA IDs', async
   assert.equal(firstVisitDecline.win.gtag, undefined);
   assert.match(firstVisitDecline.doc.cookie, /max-age=0/);
 
+  // Opening via settings focuses Accept; Escape hides banner and returns focus.
+  firstVisitDecline.settingsBtn.dispatch('click');
+  assert.equal(firstVisitDecline.banner.hidden, false);
+  assert.equal(firstVisitDecline.firstBtn.focused, true);
+  firstVisitDecline.banner.dispatch('keydown', { key: 'Escape' });
+  assert.equal(firstVisitDecline.banner.hidden, true);
+  assert.equal(firstVisitDecline.settingsBtn.focused, true);
+
+  // Late gtag.js onload after switching to 'denied' clears _ga cookies again.
+  const race = run('G-TEST000000');
+  race.banner.dispatch('click', { target: acceptTarget });
+  assert.equal(race.appended.length, 1);
+  assert.equal(typeof race.appended[0].onload, 'function');
+  race.banner.dispatch('click', { target: declineTarget });
+  race.doc.cookie = '_ga=GA1.1.late';
+  race.appended[0].onload();
+  assert.match(race.doc.cookie, /max-age=0/);
+
   // Returning visitor with saved 'granted' auto-loads gtag.js without showing banner.
   const returning = run('G-TEST000000', 'granted');
   assert.equal(returning.banner.hidden, true);
