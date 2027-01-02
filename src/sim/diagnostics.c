@@ -48,10 +48,12 @@ PhysicsDiagnostics physics_diagnostics(const SolarSystem *system)
 {
     PhysicsDiagnostics result = {.isolated = true};
     if (!system || system->body_count > SOLAR_SYSTEM_BODY_CAPACITY) return result;
+    size_t massive[SOLAR_SYSTEM_BODY_CAPACITY];
+    size_t massive_count = 0;
     for (size_t i = 0; i < system->body_count; ++i) {
         const Body *body = &system->bodies[i];
         if (body->fixed) result.isolated = false;
-        if (body->mass_kg == 0) continue;
+        if (body->mass_kg == 0.0) continue;
         Vec3d momentum = vec3d_scale(body->velocity_mps, body->mass_kg);
         result.total_mass_kg += body->mass_kg;
         result.kinetic_energy_j += 0.5 * body->mass_kg * vec3d_length_squared(body->velocity_mps);
@@ -59,15 +61,20 @@ PhysicsDiagnostics physics_diagnostics(const SolarSystem *system)
         result.angular_momentum_kg_m2ps = vec3d_add(result.angular_momentum_kg_m2ps,
             vec3d_cross(body->position_m, momentum));
         result.center_of_mass_m = vec3d_add(result.center_of_mass_m, vec3d_scale(body->position_m, body->mass_kg));
-        /* Each massive pair contributes once. Tracers have no backreaction and
-         * therefore no contribution to the system's energy or momentum. */
-        for (size_t j = 0; j < i; ++j) {
-            if (system->bodies[j].mass_kg == 0.0) continue;
-            double distance = vec3d_length(vec3d_sub(body->position_m, system->bodies[j].position_m));
-            if (distance > 0) result.potential_energy_j -= SOLAR_G * body->mass_kg * system->bodies[j].mass_kg / distance;
-            result.potential_energy_j += physics_oblateness_potential_j(&system->bodies[j], body) +
-                physics_oblateness_potential_j(body, &system->bodies[j]);
+        /* Each massive pair contributes once in exact ascending index order.
+         * Visiting only prior massive bodies turns O(N_massive * N_total) into
+         * O(N_massive^2 / 2) on 300-body moon family scenes. */
+        const bool body_oblate = body->j2 > 0.0;
+        for (size_t k = 0; k < massive_count; ++k) {
+            const Body *other = &system->bodies[massive[k]];
+            double distance = vec3d_length(vec3d_sub(body->position_m, other->position_m));
+            if (distance > 0.0) result.potential_energy_j -= SOLAR_G * body->mass_kg * other->mass_kg / distance;
+            if (other->j2 > 0.0 || body_oblate) {
+                result.potential_energy_j += physics_oblateness_potential_j(other, body) +
+                    physics_oblateness_potential_j(body, other);
+            }
         }
+        massive[massive_count++] = i;
     }
     if (result.total_mass_kg > 0) result.center_of_mass_m = vec3d_scale(result.center_of_mass_m, 1.0 / result.total_mass_kg);
     result.total_energy_j = result.kinetic_energy_j + result.potential_energy_j;

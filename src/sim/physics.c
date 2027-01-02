@@ -233,9 +233,11 @@ static void prescan_oblate_moons(const Body *bodies, const BodyId *pids_by_body,
     }
 }
 
-/* Portable 4-source-unrolled contiguous gravity kernel for non-x86 / WASM SIMD:
- * target_begin and target_end_padded are multiples of 8 so vectorizers omit all
- * scalar tail loops and keep 4x lower ax/ay/az memory traffic. */
+/* Portable 4-source-unrolled contiguous gravity kernel for 2-wide SIMD
+ * (WASM -msimd128, ARM64 NEON, x86-64 SSE2): target_begin and target_end_padded
+ * are multiples of 2 so vectorizers emit zero scalar tail loops without wasting
+ * padded lanes on small 2-to-4 body lessons, while keeping 4x lower ax/ay/az
+ * memory traffic and pipelined independent sqrt/div chains. */
 static inline void compute_gravity_strips_base(
     const double *tx, const double *ty, const double *tz,
     double * restrict tax, double * restrict tay, double * restrict taz,
@@ -243,7 +245,7 @@ static inline void compute_gravity_strips_base(
     const double *sx_arr, const double *sy_arr, const double *sz_arr,
     const double *sgm_arr, size_t source_count)
 {
-    const size_t n = (target_end_padded - target_begin) & ~(size_t)7u;
+    const size_t n = (target_end_padded - target_begin) & ~(size_t)1u;
     const double *bx = tx + target_begin, *by = ty + target_begin, *bz = tz + target_begin;
     double * restrict bax = tax + target_begin, * restrict bay = tay + target_begin, * restrict baz = taz + target_begin;
     for (size_t i = 0; i < n; ++i) {
@@ -447,7 +449,7 @@ static inline __attribute__((target("avx512f"))) void compute_gravity_strips_avx
 
 /* Parameterized SoA kernels so portable base, x86-64 AVX2, and x86-64 AVX-512F
  * variants compile the exact same C11 IEEE math with no code duplication. */
-#define DEFINE_SOLAR_PHYSICS_KERNELS(SFX, ATTR) \
+#define DEFINE_SOLAR_PHYSICS_KERNELS(SFX, ATTR, ALIGN) \
 static inline ATTR void accumulate_gravity_one_source_##SFX( \
     const double * restrict tx, const double * restrict ty, const double * restrict tz, \
     double * restrict tax, double * restrict tay, double * restrict taz, size_t target_count, \
@@ -761,7 +763,7 @@ static ATTR void compute_accelerations_masked_##SFX(Body *bodies, size_t body_co
                     } \
                 } \
             } \
-            const size_t padded = (body_count + 7u) & ~(size_t)7u; \
+            const size_t padded = (body_count + ((ALIGN) - 1u)) & ~((size_t)(ALIGN) - 1u); \
             for (size_t i = body_count; i < padded; ++i) { \
                 block_x[i] = 0.0; block_y[i] = 0.0; block_z[i] = 0.0; \
             } \
@@ -807,7 +809,7 @@ static ATTR void compute_accelerations_masked_##SFX(Body *bodies, size_t body_co
             } \
         } \
         if (target_count == 0) return; \
-        const size_t padded = (target_count + 7u) & ~(size_t)7u; \
+        const size_t padded = (target_count + ((ALIGN) - 1u)) & ~((size_t)(ALIGN) - 1u); \
         for (size_t i = target_count; i < padded; ++i) { \
             block_x[i] = 0.0; block_y[i] = 0.0; block_z[i] = 0.0; \
         } \
@@ -1005,6 +1007,8 @@ static ATTR void yoshida4_batch_step_##SFX(double dt_seconds, uint64_t ticks_bef
     const double d1 = YOSHIDA_W1 * dt_seconds; \
     const double d2 = YOSHIDA_W0 * dt_seconds; \
     const size_t n_fast = batch_fast_count; \
+    const size_t fast_start = batch_fast_move_start; \
+    const bool fast_mid_fixed = batch_fast_has_mid_fixed; \
     const size_t slow_start = batch_slow_start; \
     const size_t slow_end = batch_slow_end; \
     const size_t sub_soa = (track && track->subject_orig >= 0 && (size_t)track->subject_orig < batch_body_count) \
@@ -1025,14 +1029,25 @@ static ATTR void yoshida4_batch_step_##SFX(double dt_seconds, uint64_t ticks_bef
         const double stage_d[3] = {d1, d2, d1}; \
         for (int st = 0; st < 3; ++st) { \
             const double ck = stage_c[st], dk = stage_d[st]; \
-            for (size_t i = 0; i < n_fast; ++i) { \
-                if (batch_fixed[i]) continue; \
-                batch_vx[i] += batch_ax[i] * ck; \
-                batch_vy[i] += batch_ay[i] * ck; \
-                batch_vz[i] += batch_az[i] * ck; \
-                batch_x[i] += batch_vx[i] * dk; \
-                batch_y[i] += batch_vy[i] * dk; \
-                batch_z[i] += batch_vz[i] * dk; \
+            if (!fast_mid_fixed) { \
+                for (size_t i = fast_start; i < n_fast; ++i) { \
+                    batch_vx[i] += batch_ax[i] * ck; \
+                    batch_vy[i] += batch_ay[i] * ck; \
+                    batch_vz[i] += batch_az[i] * ck; \
+                    batch_x[i] += batch_vx[i] * dk; \
+                    batch_y[i] += batch_vy[i] * dk; \
+                    batch_z[i] += batch_vz[i] * dk; \
+                } \
+            } else { \
+                for (size_t i = fast_start; i < n_fast; ++i) { \
+                    if (batch_fixed[i]) continue; \
+                    batch_vx[i] += batch_ax[i] * ck; \
+                    batch_vy[i] += batch_ay[i] * ck; \
+                    batch_vz[i] += batch_az[i] * ck; \
+                    batch_x[i] += batch_vx[i] * dk; \
+                    batch_y[i] += batch_vy[i] * dk; \
+                    batch_z[i] += batch_vz[i] * dk; \
+                } \
             } \
             for (size_t i = slow_start; i < slow_end; ++i) { \
                 if (batch_fixed[i]) continue; \
@@ -1045,11 +1060,19 @@ static ATTR void yoshida4_batch_step_##SFX(double dt_seconds, uint64_t ticks_bef
             } \
             batch_eval_accelerations_##SFX(true, true); \
         } \
-        for (size_t i = 0; i < n_fast; ++i) { \
-            if (batch_fixed[i]) continue; \
-            batch_vx[i] += batch_ax[i] * c1; \
-            batch_vy[i] += batch_ay[i] * c1; \
-            batch_vz[i] += batch_az[i] * c1; \
+        if (!fast_mid_fixed) { \
+            for (size_t i = fast_start; i < n_fast; ++i) { \
+                batch_vx[i] += batch_ax[i] * c1; \
+                batch_vy[i] += batch_ay[i] * c1; \
+                batch_vz[i] += batch_az[i] * c1; \
+            } \
+        } else { \
+            for (size_t i = fast_start; i < n_fast; ++i) { \
+                if (batch_fixed[i]) continue; \
+                batch_vx[i] += batch_ax[i] * c1; \
+                batch_vy[i] += batch_ay[i] * c1; \
+                batch_vz[i] += batch_az[i] * c1; \
+            } \
         } \
         for (size_t i = slow_start; i < slow_end; ++i) { \
             if (batch_fixed[i]) continue; \
@@ -1064,10 +1087,10 @@ static ATTR void yoshida4_batch_step_##SFX(double dt_seconds, uint64_t ticks_bef
     } \
 }
 
-DEFINE_SOLAR_PHYSICS_KERNELS(base, )
+DEFINE_SOLAR_PHYSICS_KERNELS(base, , 2u)
 #if defined(SOLAR_HAVE_X86_SIMD_DISPATCH)
-DEFINE_SOLAR_PHYSICS_KERNELS(avx2, __attribute__((target("avx2"))))
-DEFINE_SOLAR_PHYSICS_KERNELS(avx512f, __attribute__((target("avx512f"))))
+DEFINE_SOLAR_PHYSICS_KERNELS(avx2, __attribute__((target("avx2"))), 4u)
+DEFINE_SOLAR_PHYSICS_KERNELS(avx512f, __attribute__((target("avx512f"))), 8u)
 #endif
 
 typedef void (*SolarComputeAccelFn)(Body *bodies, size_t body_count, const uint8_t *skip_targets);
@@ -1083,6 +1106,7 @@ static SolarBatchPrimeFn active_batch_prime = NULL;
 static SolarBatchSyncSlowFn active_batch_sync_slow = NULL;
 static SolarVerletBatchStepFn active_batch_step = NULL;
 static SolarYoshida4BatchStepFn active_yoshida4_step = NULL;
+static size_t active_simd_align = 2u;
 
 static void init_simd_dispatch(void)
 {
@@ -1093,6 +1117,7 @@ static void init_simd_dispatch(void)
         active_batch_sync_slow = batch_sync_slow_accel_avx512f;
         active_batch_step = verlet_batch_step_avx512f;
         active_yoshida4_step = yoshida4_batch_step_avx512f;
+        active_simd_align = 8u;
         return;
     }
     if (__builtin_cpu_supports("avx2")) {
@@ -1101,6 +1126,7 @@ static void init_simd_dispatch(void)
         active_batch_sync_slow = batch_sync_slow_accel_avx2;
         active_batch_step = verlet_batch_step_avx2;
         active_yoshida4_step = yoshida4_batch_step_avx2;
+        active_simd_align = 4u;
         return;
     }
 #endif
@@ -1109,6 +1135,7 @@ static void init_simd_dispatch(void)
     active_batch_sync_slow = batch_sync_slow_accel_base;
     active_batch_step = verlet_batch_step_base;
     active_yoshida4_step = yoshida4_batch_step_base;
+    active_simd_align = 2u;
 }
 
 void physics_compute_accelerations_masked(Body *bodies, size_t body_count, const uint8_t *skip_targets)
@@ -1159,11 +1186,13 @@ bool physics_verlet_batch_begin(const Body *bodies, size_t body_count, const uin
         }
     }
 
+    if (!active_compute_accel) init_simd_dispatch();
+    const size_t align_mask = active_simd_align - 1u;
     const size_t fast_n = massive_n + fast_massless_n;
-    const size_t fast_padded = (fast_n + 7u) & ~(size_t)7u;
+    const size_t fast_padded = (fast_n + align_mask) & ~align_mask;
     const size_t slow_start = fast_padded;
     const size_t slow_end = slow_start + slow_n;
-    const size_t slow_padded = (slow_end + 7u) & ~(size_t)7u;
+    const size_t slow_padded = (slow_end + align_mask) & ~align_mask;
 
     batch_body_count = body_count;
     batch_massive_count = massive_n;

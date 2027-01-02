@@ -78,8 +78,16 @@ static bool format_iso_tdb(double elapsed_seconds, char out[24])
     return true;
 }
 
+static double angular_diameter_arcsec(const Body *body, double distance_m)
+{
+    if (body->radius_quality != PHYSICAL_UNKNOWN && body->radius_m > 0.0 && distance_m > body->radius_m) {
+        return 2.0 * asin(body->radius_m / distance_m) * (180.0 / SOLAR_PI) * 3600.0;
+    }
+    return 0.0;
+}
+
 static bool sky_geometry_with_sun(const SolarSystem *system, size_t body_index, size_t earth_index,
-    size_t star_index, Vec3d to_star, double d_star, SolarSkyGeometry *out)
+    size_t star_index, Vec3d to_star, double d_star, bool need_disc, SolarSkyGeometry *out)
 {
     const Body *body = &system->bodies[body_index];
     const Body *earth = &system->bodies[earth_index];
@@ -97,13 +105,9 @@ static bool sky_geometry_with_sun(const SolarSystem *system, size_t body_index, 
     double c_elong = clamp_unit(vec3d_dot(to_body, to_star) / (d_body * d_star));
     double c_phase = clamp_unit(vec3d_dot(b_to_star, vec3d_scale(to_body, -1.0)) / (d_bs * d_body));
 
-    double disc = 0.0;
-    if (body->radius_quality != PHYSICAL_UNKNOWN && body->radius_m > 0.0 && d_body > body->radius_m)
-        disc = 2.0 * asin(body->radius_m / d_body) * degrees * 3600.0;
-
     *out = (SolarSkyGeometry){
         .distance_m = d_body,
-        .angular_diameter_arcsec = disc,
+        .angular_diameter_arcsec = need_disc ? angular_diameter_arcsec(body, d_body) : 0.0,
         .elongation_deg = acos(c_elong) * degrees,
         .illuminated_fraction = 0.5 * (1.0 + c_phase),
     };
@@ -120,7 +124,7 @@ bool solar_event_sky_geometry(const SolarSystem *system, size_t body_index, size
 
     Vec3d to_star = vec3d_sub(system->bodies[star_index].position_m, system->bodies[earth_index].position_m);
     double d_star = vec3d_length(to_star);
-    return sky_geometry_with_sun(system, body_index, earth_index, star_index, to_star, d_star, out);
+    return sky_geometry_with_sun(system, body_index, earth_index, star_index, to_star, d_star, true, out);
 }
 
 /* Computes umbral-cone geometry along the exact shadow axis (star -> caster).
@@ -318,7 +322,8 @@ static SolarEvent make_base_event(SolarEventType type, double elapsed_seconds, c
     ev.fov_deg = fov_deg;
     ev.elongation_deg = geo->elongation_deg;
     ev.illuminated_fraction = geo->illuminated_fraction;
-    ev.angular_diameter_arcsec = geo->angular_diameter_arcsec;
+    ev.angular_diameter_arcsec = geo->angular_diameter_arcsec > 0.0
+        ? geo->angular_diameter_arcsec : angular_diameter_arcsec(target, geo->distance_m);
     ev.metric = metric;
     return ev;
 }
@@ -412,9 +417,9 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
         Vec3d earth_to_sun = vec3d_sub(sys.bodies[sun].position_m, sys.bodies[earth].position_m);
         double d_earth_sun = vec3d_length(earth_to_sun);
         SolarSkyGeometry moon_geo = {0}, venus_geo = {0}, jup_geo = {0};
-        if (!sky_geometry_with_sun(&sys, (size_t)moon, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &moon_geo) ||
-            !sky_geometry_with_sun(&sys, (size_t)venus, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &venus_geo) ||
-            !sky_geometry_with_sun(&sys, (size_t)jupiter, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &jup_geo)) {
+        if (!sky_geometry_with_sun(&sys, (size_t)moon, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, false, &moon_geo) ||
+            !sky_geometry_with_sun(&sys, (size_t)venus, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, false, &venus_geo) ||
+            !sky_geometry_with_sun(&sys, (size_t)jupiter, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, false, &jup_geo)) {
             ok = false;
             break;
         }
@@ -468,7 +473,7 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
                         &sys.bodies[galilean[k]], 0.035, &jup_geo, miss_ratio);
                     snprintf(win->best_event.summary, sizeof(win->best_event.summary),
                         "%s shadow transit on Jupiter: miss %.2f R_J, %.1f deg from Sun, disc %.1f arcsec",
-                        sys.bodies[galilean[k]].name, miss_ratio, jup_geo.elongation_deg, jup_geo.angular_diameter_arcsec);
+                        sys.bodies[galilean[k]].name, miss_ratio, jup_geo.elongation_deg, win->best_event.angular_diameter_arcsec);
                 }
             } else if (win->active) {
                 win->active = false;
@@ -479,10 +484,12 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
 
         /* Umbral lunar eclipses (Moon entering Earth's umbral cone).
          * Total immersion occurs when miss <= umbra_radius - R_Moon (umbral
-         * magnitude >= 1.0); partial umbral contact when miss < umbra_radius + R_Moon. */
+         * magnitude >= 1.0); partial umbral contact when miss < umbra_radius + R_Moon.
+         * Earth's umbra spans < 1.5 deg from the anti-solar axis, so gating on
+         * elongation >= 170 deg skips ~94% of minutes with an 8.5 deg margin. */
         {
             double miss = 0.0, umbra_radius = 0.0, obs_cos = 0.0;
-            bool hit = umbra_cone_geometry(&sys.bodies[moon], &sys.bodies[earth],
+            bool hit = moon_geo.elongation_deg >= 170.0 && umbra_cone_geometry(&sys.bodies[moon], &sys.bodies[earth],
                 &sys.bodies[sun], &sys.bodies[earth], &miss, &umbra_radius, &obs_cos);
             const double moon_r = sys.bodies[moon].radius_m;
             bool active = hit && miss < umbra_radius + moon_r;
@@ -498,7 +505,7 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
                     snprintf(eclipse_window.best_event.summary, sizeof(eclipse_window.best_event.summary),
                         "%s lunar eclipse: mag %.2f, umbra miss %.2f R_Moon, %.1f deg from Sun, disc %.1f arcsec",
                         is_total ? "Total" : "Partial", umbral_mag, miss_ratio,
-                        moon_geo.elongation_deg, moon_geo.angular_diameter_arcsec);
+                        moon_geo.elongation_deg, eclipse_window.best_event.angular_diameter_arcsec);
                 }
             } else if (eclipse_window.active) {
                 eclipse_window.active = false;
@@ -509,13 +516,16 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
 
         /* Planetary oppositions and close planetary conjunctions sampled every 15 min. */
         if (tick % EVENT_TICKS_PER_QUARTER_HOUR == 0) {
+            SolarSkyGeometry opp_geo[5] = {0};
             for (size_t p = 0; p < 5; ++p) {
                 const int idx = opp_planets[p];
-                SolarSkyGeometry geo = {0};
-                if (!sky_geometry_with_sun(&sys, (size_t)idx, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &geo)) {
+                if (idx == jupiter) {
+                    opp_geo[p] = jup_geo;
+                } else if (!sky_geometry_with_sun(&sys, (size_t)idx, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, false, &opp_geo[p])) {
                     ok = false;
                     break;
                 }
+                const SolarSkyGeometry geo = opp_geo[p];
                 WindowExtremum *win = &opp_windows[p];
                 if (geo.elongation_deg >= 155.0) {
                     if (!win->active || geo.elongation_deg > win->best_score) {
@@ -533,12 +543,12 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
                         if (idx == saturn) {
                             snprintf(win->best_event.summary, sizeof(win->best_event.summary),
                                 "Saturn opposition: %.1f deg from Sun, rings tilted %.1f deg, disc %.1f arcsec",
-                                geo.elongation_deg, metric, geo.angular_diameter_arcsec);
+                                geo.elongation_deg, metric, win->best_event.angular_diameter_arcsec);
                         } else {
                             snprintf(win->best_event.summary, sizeof(win->best_event.summary),
                                 "%s opposition: %.1f deg from Sun, %.0f%% lit, disc %.1f arcsec",
                                 sys.bodies[idx].name, geo.elongation_deg, geo.illuminated_fraction * 100.0,
-                                geo.angular_diameter_arcsec);
+                                win->best_event.angular_diameter_arcsec);
                         }
                     }
                 } else if (win->active) {
@@ -548,18 +558,22 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
             }
             if (!ok || queue.stopped || queue.oom) break;
 
+            /* Reuse Venus, Jupiter, Saturn, Mars geometries already computed this step. */
             SolarSkyGeometry conj_geo[5];
+            conj_geo[0] = venus_geo;
+            conj_geo[1] = jup_geo;
+            conj_geo[2] = opp_geo[2]; /* saturn */
+            conj_geo[3] = opp_geo[0]; /* mars */
+            if (!sky_geometry_with_sun(&sys, (size_t)mercury, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, false, &conj_geo[4])) {
+                ok = false;
+                break;
+            }
             Vec3d conj_dir[5];
             for (size_t i = 0; i < 5; ++i) {
                 const int idx = conj_planets[i];
-                if (!sky_geometry_with_sun(&sys, (size_t)idx, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &conj_geo[i])) {
-                    ok = false;
-                    break;
-                }
                 Vec3d v = vec3d_sub(sys.bodies[idx].position_m, sys.bodies[earth].position_m);
                 conj_dir[i] = vec3d_scale(v, 1.0 / conj_geo[i].distance_m);
             }
-            if (!ok) break;
             size_t pair_index = 0;
             for (size_t i = 0; i < 5; ++i) {
                 for (size_t j = i + 1; j < 5; ++j, ++pair_index) {

@@ -154,6 +154,7 @@ export class ColumnarIndex {
       this.perihelion[i] = r[3] ?? Number.NaN;
       this.flags[i] = (sizeKnown(r) ? flagSizeKnown : 0) | (r[5] ? flagOrbit : 0);
       this.groups[i] = groupIndex;
+      if (this.characters + lower.length + 1 > 0xffffffff) throw new RangeError('Catalog index text exceeds 32-bit offset bound.');
       this.starts[i] = this.characters;
       if (lower.length === r[1].length && /^[\x00-\x7f]*$/.test(r[1])) {
         this.ensureCaseBits(this.characters + lower.length);
@@ -180,10 +181,24 @@ export class ColumnarIndex {
     const exact = this.exactNames.get(i);
     if (exact !== undefined) return exact;
     const start = this.starts[i], end = this.starts[i + 1] - 1;
+    let hasUpper = false;
+    for (let c = start; c < end; ++c) {
+      if (this.upper[c >> 3] & (1 << (c & 7))) { hasUpper = true; break; }
+    }
+    if (!hasUpper) return this.names.slice(start, end);
+    const len = end - start;
+    if (len <= 1024) {
+      const codes = new Array<number>(len);
+      for (let c = start; c < end; ++c) {
+        const code = this.names.charCodeAt(c);
+        codes[c - start] = (this.upper[c >> 3] & (1 << (c & 7))) ? code - 32 : code;
+      }
+      return String.fromCharCode(...codes);
+    }
     let name = '';
     for (let c = start; c < end; ++c) {
-      const char = this.names[c];
-      name += this.upper[c >> 3] & (1 << (c & 7)) ? char.toUpperCase() : char;
+      const code = this.names.charCodeAt(c);
+      name += String.fromCharCode((this.upper[c >> 3] & (1 << (c & 7))) ? code - 32 : code);
     }
     return name;
   }
@@ -199,18 +214,32 @@ export class ColumnarIndex {
     const groupIndex = filter.group ? this.classes.indexOf(filter.group) : -1;
     if (filter.group && groupIndex < 0) return { hits: [], total: 0 };
     const { qmax, size } = filter;
-    const first = page * pageSize, hits: CatalogHit[] = [];
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 0;
+    const safePageSize = Number.isFinite(pageSize) && pageSize > 0 ? Math.floor(pageSize) : 0;
+    const first = safePage * safePageSize, hits: CatalogHit[] = [];
     let total = 0;
     const accept = (i: number): void => {
       if (groupIndex >= 0 && this.groups[i] !== groupIndex) return;
       if (qmax !== Infinity && !(this.perihelion[i] <= qmax)) return;
       if (size && ((this.flags[i] & flagSizeKnown) !== 0) !== (size === 'known')) return;
-      if (total >= first && hits.length < pageSize) hits.push(this.hit(i));
+      if (total >= first && hits.length < safePageSize) hits.push(this.hit(i));
       ++total;
     };
     if (ids) {
-      const wanted = new Set(ids);
-      for (let i = 0; i < this.length; ++i) if (wanted.has(this.ids[i])) accept(i);
+      if (ids.length === 0) return { hits, total };
+      if (ids.length === 1) {
+        const id0 = ids[0];
+        for (let i = 0; i < this.length; ++i) if (this.ids[i] === id0) accept(i);
+      } else if (ids.length === 2) {
+        const id0 = ids[0], id1 = ids[1];
+        for (let i = 0; i < this.length; ++i) {
+          const id = this.ids[i];
+          if (id === id0 || id === id1) accept(i);
+        }
+      } else {
+        const wanted = new Set(ids);
+        for (let i = 0; i < this.length; ++i) if (wanted.has(this.ids[i])) accept(i);
+      }
       return { hits, total };
     }
     const needle = filter.query.trim().toLowerCase().replace(/\n/g, ' ');

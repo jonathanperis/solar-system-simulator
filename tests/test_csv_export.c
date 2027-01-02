@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -180,6 +181,35 @@ static void test_csv_begin_and_sample_format_unknown_quoted_and_non_finite_value
     simulation_session_destroy(&session);
 }
 
+static void test_csv_batched_output_flushes_large_saturn_sample_intact(void)
+{
+    SimulationSession session = simulation_session_create();
+    assert(simulation_session_start_lesson(&session, LESSON_SATURN_SYSTEM, 1.0, PHYSICS_VERLET, 15.0));
+    FILE *stream = tmpfile();
+    assert(stream);
+    assert(simulation_csv_begin(stream, &session));
+    assert(simulation_csv_sample(stream, &session));
+    assert(fflush(stream) == 0 && fseek(stream, 0, SEEK_END) == 0);
+    long len = ftell(stream);
+    assert(len > 32768); /* spans multiple 16 KiB batch flushes */
+    assert(fseek(stream, 0, SEEK_SET) == 0);
+    char *buf = malloc((size_t)len + 1);
+    assert(buf);
+    assert(fread(buf, 1, (size_t)len, stream) == (size_t)len);
+    buf[len] = '\0';
+    fclose(stream);
+
+    size_t data_lines = 0;
+    for (const char *p = buf; *p; ) {
+        const char *nl = strchr(p, '\n');
+        if (*p != '#' && strncmp(p, "time_s,", 7) != 0) ++data_lines;
+        p = nl ? nl + 1 : p + strlen(p);
+    }
+    assert(data_lines == session.system.body_count);
+    free(buf);
+    simulation_session_destroy(&session);
+}
+
 int main(int argc, char **argv)
 {
     const char *slash = argc > 0 ? strrchr(argv[0], '/') : NULL;
@@ -190,6 +220,7 @@ int main(int argc, char **argv)
     test_numbered_snapshots_skip_existing_names_and_report_exhaustion();
     test_output_replaces_writable_files_and_refuses_special_destinations();
     test_csv_begin_and_sample_format_unknown_quoted_and_non_finite_values();
+    test_csv_batched_output_flushes_large_saturn_sample_intact();
     assert(rmdir(fixture_dir) == 0);
     puts("test_csv_export passed");
     return 0;
