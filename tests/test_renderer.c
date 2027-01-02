@@ -1256,8 +1256,31 @@ static void test_trail_window_pixels_handles_all_frames_and_morph_on_saturn(void
     body_trails_destroy(&trails);
 }
 
+static void test_zero_radius_ring_parent_is_finite_and_nav_stays_consistent(void)
+{
+    SolarSystem saturn;
+    assert(solar_system_create_family(BODY_ID_SATURN, &saturn));
+    int saturn_idx = -1, titan_idx = -1;
+    for (size_t i = 0; i < saturn.body_count; ++i) {
+        if (saturn.bodies[i].id == BODY_ID_SATURN) saturn_idx = (int)i;
+        if (saturn.bodies[i].id == BODY_ID_TITAN) titan_idx = (int)i;
+    }
+    assert(saturn_idx >= 0 && titan_idx >= 0);
+    /* Navigation hops through Saturn's known-radius moons in O(N) without skipping. */
+    int next = renderer_navigation_neighbor(&saturn, (size_t)titan_idx, RENDER_NAV_NEXT);
+    int prev = renderer_navigation_neighbor(&saturn, (size_t)next, RENDER_NAV_PREVIOUS);
+    assert(prev == titan_idx);
+
+    /* Adversarial zero-radius ring-bearing parent must never divide by zero. */
+    saturn.bodies[saturn_idx].radius_m = 0.0;
+    float vr = renderer_body_visual_radius(&saturn.bodies[saturn_idx], RENDER_SCALE_ILLUSTRATIVE);
+    Vec3d tp = renderer_body_position(&saturn, (size_t)titan_idx, RENDER_SCALE_ILLUSTRATIVE);
+    assert(isfinite(vr) && isfinite(tp.x) && isfinite(tp.y) && isfinite(tp.z));
+}
+
 int main(void)
 {
+    test_zero_radius_ring_parent_is_finite_and_nav_stays_consistent();
     test_trail_window_pixels_handles_all_frames_and_morph_on_saturn();
     test_vesta_relief_and_icy_sheen_mapping();
     test_faint_star_loader_validation_and_chunk_slicing();

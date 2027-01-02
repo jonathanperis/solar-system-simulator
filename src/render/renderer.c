@@ -112,7 +112,7 @@ static float visual_radius_from(const Body *body, RenderScaleMode mode, float bo
 {
     (void)mode;
     double rings = ring_outer_radius_m(body->id);
-    if (rings <= 0) return body_radius;
+    if (rings <= 0 || !(body->radius_m > 0.0)) return body_radius;
     /* The rings scale with the drawn planet, so they follow a scale morph;
      * in real scale this is exactly their physical outer radius. */
     return body_radius * (float)(rings / body->radius_m);
@@ -132,7 +132,7 @@ static double satellite_clearance(const Body *body, const Body *parent, double t
     double rings = ring_outer_radius_m(parent->id);
     const RenderRingSystem *table = render_ring_system(parent->id);
     double drawn_outer = table ? table->outer_m : rings;
-    if (drawn_outer > 0 && true_distance > meters_to_render_units(drawn_outer * RENDER_RING_CLEARANCE_MARGIN))
+    if (drawn_outer > 0 && parent->radius_m > 0.0 && true_distance > meters_to_render_units(drawn_outer * RENDER_RING_CLEARANCE_MARGIN))
         parent_extent = body_radius_raw(parent, mode) * drawn_outer / parent->radius_m;
     else if (rings > 0 && true_distance > meters_to_render_units(rings))
         parent_extent = visual_radius_raw(parent, mode);
@@ -883,7 +883,7 @@ static TrailBodyDesc trail_body_desc(const SolarSystem *system, const BodyTrails
             const RenderRingSystem *table = render_ring_system(parent_b->id);
             double drawn_outer = table ? table->outer_m : rings;
             desc.parent_base_r = body_radius_raw(parent_b, mode);
-            desc.parent_ring_extent = drawn_outer > 0
+            desc.parent_ring_extent = drawn_outer > 0 && parent_b->radius_m > 0.0
                 ? desc.parent_base_r * drawn_outer / parent_b->radius_m : desc.parent_base_r;
             desc.parent_vis_extent = visual_radius_raw(parent_b, mode);
             desc.drawn_outer_limit = drawn_outer > 0
@@ -1422,7 +1422,9 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
         for (size_t k = 0; k < occluder_count && !hidden; ++k) {
             size_t j = occluder_indices[k];
             if (j == i || occluder_distance[j] >= distance) continue;
-            hidden = hypot(screen[i].x - screen[j].x, screen[i].y - screen[j].y) < occluder_radius[j];
+            double dx = screen[i].x - screen[j].x, dy = screen[i].y - screen[j].y;
+            double r = occluder_radius[j];
+            hidden = dx * dx + dy * dy < r * r;
         }
         if (hidden) continue;
         Vector2 text = MeasureTextEx(font, body->name, size, spacing);
@@ -1595,9 +1597,12 @@ static void draw_offscreen_markers(const SolarSystem *system, RenderScaleMode mo
                 Vector2 occluder_at = {0, 0};
                 for (size_t k = 0; k < occluders; ++k) {
                     if (occluder_index[k] == i || occluder_distance[k] >= distance) continue;
+                    if (occluder_radius[k] <= occluder_px) continue;
                     Vector2 sj = occluder_screen[k];
-                    if (occluder_radius[k] > occluder_px && hypot(at.x - sj.x, at.y - sj.y) < occluder_radius[k]) {
-                        occluder = (int)occluder_index[k]; occluder_px = occluder_radius[k]; occluder_at = sj;
+                    double dx = at.x - sj.x, dy = at.y - sj.y;
+                    double r = occluder_radius[k];
+                    if (dx * dx + dy * dy < r * r) {
+                        occluder = (int)occluder_index[k]; occluder_px = r; occluder_at = sj;
                     }
                 }
                 int panel = -1;
@@ -1857,8 +1862,16 @@ typedef struct FrameContext {
     RenderFrameCache cache;
     Vector3 position[SOLAR_SYSTEM_BODY_CAPACITY];
     float radius[SOLAR_SYSTEM_BODY_CAPACITY];
+    float visual_radius[SOLAR_SYSTEM_BODY_CAPACITY];
     double distance[SOLAR_SYSTEM_BODY_CAPACITY];
+    float dot_size[SOLAR_SYSTEM_BODY_CAPACITY];
+    unsigned char behind[SOLAR_SYSTEM_BODY_CAPACITY];
+    unsigned char draws_as_dot[SOLAR_SYSTEM_BODY_CAPACITY];
+    size_t known_bodies[SOLAR_SYSTEM_BODY_CAPACITY];
+    size_t known_body_count;
 } FrameContext;
+
+static bool body_draws_as_dot(const FrameContext *ctx, size_t i, float *dot_size_out);
 
 static void frame_context_build(FrameContext *ctx)
 {
@@ -1870,12 +1883,23 @@ static void frame_context_build(FrameContext *ctx)
     ctx->viewport_height = css_viewport_height();
     renderer_frame_cache_build(&ctx->cache, ctx->system, ctx->mode);
     ctx->star = -1;
-    for (size_t i = 0; i < ctx->system->body_count && i < SOLAR_SYSTEM_BODY_CAPACITY; ++i) {
+    ctx->known_body_count = 0;
+    size_t count = ctx->system->body_count < SOLAR_SYSTEM_BODY_CAPACITY ? ctx->system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    for (size_t i = 0; i < count; ++i) {
+        const Body *body = &ctx->system->bodies[i];
         ctx->position[i] = renderer_relative_vector(ctx->cache.position[i], ctx->origin);
-        ctx->radius[i] = renderer_body_radius(&ctx->system->bodies[i], ctx->mode);
+        ctx->radius[i] = renderer_body_radius(body, ctx->mode);
+        ctx->visual_radius[i] = visual_radius_from(body, ctx->mode, ctx->radius[i]);
         Vector3 d = {ctx->position[i].x - camera.position.x, ctx->position[i].y - camera.position.y, ctx->position[i].z - camera.position.z};
         ctx->distance[i] = sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
-        if (ctx->star < 0 && ctx->system->bodies[i].kind == BODY_KIND_STAR) ctx->star = (int)i;
+        double depth = d.x * ctx->forward.x + d.y * ctx->forward.y + d.z * ctx->forward.z;
+        ctx->behind[i] = depth < -(double)ctx->visual_radius[i] ? 1 : 0;
+        float ds = 0.0f;
+        ctx->draws_as_dot[i] = !ctx->behind[i] && (int)i != observer_body && body_draws_as_dot(ctx, i, &ds) ? 1 : 0;
+        ctx->dot_size[i] = ds;
+        if (ctx->star < 0 && body->kind == BODY_KIND_STAR) ctx->star = (int)i;
+        if (body->kind != BODY_KIND_STAR && body->radius_quality != PHYSICAL_UNKNOWN)
+            ctx->known_bodies[ctx->known_body_count++] = i;
     }
     /* Lessons without a star (the two-sphere contact demo) are lit from the camera. */
     ctx->star_position = ctx->star >= 0 ? ctx->position[ctx->star] : camera.position;
@@ -2354,10 +2378,13 @@ static void draw_constellations(const FrameContext *ctx)
     }
     const float radius = ctx->view->far_plane * 0.45f;
     const Vector3 c = ctx->camera.position;
+    const Vector3 f = ctx->forward;
     rlBegin(RL_LINES);
     rlColor4ub(120, 150, 205, 70);
     for (size_t k = 0; k < count; ++k) {
         Vector3 a = unit[k * 2 + 0], b = unit[k * 2 + 1];
+        /* Segments wholly behind the camera hemisphere can never enter view. */
+        if (a.x * f.x + a.y * f.y + a.z * f.z <= 0.0f && b.x * f.x + b.y * f.y + b.z * f.z <= 0.0f) continue;
         rlVertex3f(c.x + radius * a.x, c.y + radius * a.y, c.z + radius * a.z);
         rlVertex3f(c.x + radius * b.x, c.y + radius * b.y, c.z + radius * b.z);
     }
@@ -2512,9 +2539,10 @@ static void set_eclipse_casters(const FrameContext *ctx, size_t i)
          * scale, larger for an enlarged illustrative body. */
         double scale = ctx->radius[i] / body->radius_m;
         int parent = ctx->cache.parent[i];
-        for (size_t j = 0; j < system->body_count && j < SOLAR_SYSTEM_BODY_CAPACITY; ++j) {
+        for (size_t kb = 0; kb < ctx->known_body_count; ++kb) {
+            size_t j = ctx->known_bodies[kb];
+            if (j == i) continue;
             const Body *other = &system->bodies[j];
-            if (j == i || other->kind == BODY_KIND_STAR || other->radius_quality == PHYSICAL_UNKNOWN) continue;
             int other_parent = ctx->cache.parent[j];
             bool family = other_parent == (int)i || parent == (int)j
                 || (parent >= 0 && other_parent == parent && system->bodies[parent].kind != BODY_KIND_STAR);
@@ -2623,11 +2651,9 @@ static void draw_opaque_bodies(const FrameContext *ctx)
     const RenderResources *resources = ctx->resources;
     for (size_t i = 0; i < system->body_count; ++i) {
         const Body *body = &system->bodies[i];
-        if ((int)i == observer_body) continue;
+        if ((int)i == observer_body || ctx->behind[i] || ctx->draws_as_dot[i]) continue;
         Vector3 position = ctx->position[i];
         float radius = ctx->radius[i];
-        if (body_behind_camera(ctx, i, renderer_body_visual_radius(body, ctx->mode))) continue;
-        if (body_draws_as_dot(ctx, i, NULL)) continue;
         if (body->radius_quality == PHYSICAL_UNKNOWN || !resources->ready) {
             /* Unknown radius: an explicitly nonphysical wire marker (V25). */
             if (body->radius_quality == PHYSICAL_UNKNOWN) draw_wire_marker(position, radius, renderer_body_color(body));
@@ -2693,17 +2719,13 @@ static void draw_translucent_layers(const FrameContext *ctx)
     rlDisableDepthMask();
     Texture2D dot_tex = resources->dot.id ? resources->dot : resources->white;
     for (size_t i = 0; i < system->body_count; ++i) {
-        const Body *body = &system->bodies[i];
-        if ((int)i == observer_body) continue;
-        if (body_behind_camera(ctx, i, renderer_body_visual_radius(body, ctx->mode))) continue;
-        float dot_size = 0.0f;
-        if (body_draws_as_dot(ctx, i, &dot_size))
-            DrawBillboard(ctx->camera, dot_tex, ctx->position[i], dot_size, renderer_body_color(body));
+        if (ctx->draws_as_dot[i])
+            DrawBillboard(ctx->camera, dot_tex, ctx->position[i], ctx->dot_size[i], renderer_body_color(&system->bodies[i]));
     }
     rlDrawRenderBatchActive();
     for (size_t i = 0; i < system->body_count; ++i) {
         const Body *body = &system->bodies[i];
-        if (body->radius_quality == PHYSICAL_UNKNOWN || (int)i == observer_body) continue;
+        if (body->radius_quality == PHYSICAL_UNKNOWN || (int)i == observer_body || ctx->behind[i]) continue;
         int faint_rings = ring_system_index(body->id);
         /* Faint rings need their opacity strip: without it they are not drawn
          * (a flat tinted annulus would misrepresent near-transparent dust). */
@@ -2711,8 +2733,7 @@ static void draw_translucent_layers(const FrameContext *ctx)
             && ring_strip(resources, faint_rings, ctx->mode).id);
         bool clouds = body->id == BODY_ID_EARTH && resources->texture_loaded[RENDER_TEXTURE_EARTH_CLOUDS];
         if (!saturn && !clouds) continue;
-        float visual_radius = renderer_body_visual_radius(body, ctx->mode);
-        if (body_behind_camera(ctx, i, visual_radius)) continue;
+        float visual_radius = ctx->visual_radius[i];
         if (body_pixels(ctx, i, visual_radius) < RENDER_MESH_MIN_RADIUS_PIXELS * 2) continue;
         Vector3 position = ctx->position[i];
         float radius = ctx->radius[i];
@@ -2832,23 +2853,28 @@ int renderer_navigation_neighbor(const SolarSystem *system, size_t index, Render
     if (index >= system->body_count) return -1;
     int parent = solar_system_parent_index(system, index);
     if (direction == RENDER_NAV_UP) return parent;
+    BodyId last_pid = BODY_ID_NONE;
+    int last_pidx = -1;
     /* Children of `of` in catalog order, skipping unknown-radius markers. */
     int first_child = -1;
     for (size_t i = 0; i < system->body_count && first_child < 0; ++i)
-        if (solar_system_parent_index(system, i) == (int)index && system->bodies[i].radius_quality != PHYSICAL_UNKNOWN)
+        if (system->bodies[i].radius_quality != PHYSICAL_UNKNOWN
+            && resolve_parent_hint(system, i, &last_pid, &last_pidx) == (int)index)
             first_child = (int)i;
     if (direction == RENDER_NAV_DOWN || (parent < 0 && direction == RENDER_NAV_NEXT)) return first_child;
     if (parent < 0) {
         /* Left from a parentless body wraps to its last child. */
         for (size_t i = system->body_count; i-- > 0;)
-            if (solar_system_parent_index(system, i) == (int)index && system->bodies[i].radius_quality != PHYSICAL_UNKNOWN)
+            if (system->bodies[i].radius_quality != PHYSICAL_UNKNOWN
+                && resolve_parent_hint(system, i, &last_pid, &last_pidx) == (int)index)
                 return (int)i;
         return -1;
     }
     size_t n = system->body_count;
     for (size_t k = 1; k < n; ++k) {
         size_t i = direction == RENDER_NAV_NEXT ? (index + k) % n : (index + n - k) % n;
-        if (solar_system_parent_index(system, i) == parent && system->bodies[i].radius_quality != PHYSICAL_UNKNOWN)
+        if (system->bodies[i].radius_quality != PHYSICAL_UNKNOWN
+            && resolve_parent_hint(system, i, &last_pid, &last_pidx) == parent)
             return (int)i;
     }
     return -1;

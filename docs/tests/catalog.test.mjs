@@ -219,4 +219,27 @@ test('columnar galloping search locates boundary, dense, and far-end rows accura
   const tail = index.search({ query: 'needle', qmax: Infinity, size: '', group: '' }, 0, 10);
   assert.deepEqual(tail.hits.map(h => h.id), [20_009_998, 20_009_999]);
   assert.equal(tail.total, 2);
+
+  // Direct scalar ID fast paths (0, 1, 2, >2 IDs) and defensive pagination bounds.
+  assert.equal(index.search({ query: '', qmax: Infinity, size: '', group: '' }, 0, 10, []).total, 0);
+  assert.deepEqual(index.search({ query: '', qmax: Infinity, size: '', group: '' }, 0, 10, [20_009_999]).hits.map(h => h.name), ['VeryLastNeedle']);
+  assert.deepEqual(index.search({ query: '', qmax: Infinity, size: '', group: '' }, 0, 10, [20_000_000, 20_009_998]).hits.map(h => h.id), [20_000_000, 20_009_998]);
+  assert.deepEqual(index.search({ query: '', qmax: Infinity, size: '', group: '' }, 0, 10, [20_000_000, 20_000_001, 20_009_999]).hits.map(h => h.id), [20_000_000, 20_000_001, 20_009_999]);
+  assert.equal(index.search({ query: 'needle', qmax: Infinity, size: '', group: '' }, -5, 10).hits.length, 2);
+  const zeroPage = index.search({ query: 'needle', qmax: Infinity, size: '', group: '' }, 0, 0);
+  assert.equal(zeroPage.hits.length, 0);
+  assert.equal(zeroPage.total, 2);
+});
+
+test('columnar displayName preserves all-lowercase, mixed-case, and non-ASCII names', () => {
+  const index = new ColumnarIndex(3);
+  index.append([
+    [1, '2026 aa1', '2026 aa1', 1.1, null, true],
+    [2, '1 Ceres (A801 AA)', 'A801 AA', 2.55, 939.4, true],
+    [3, '12345 Ōumuamua', '12345', 0.25, null, true],
+  ], 'MBA');
+  index.finish();
+  assert.equal(index.displayName(0), '2026 aa1');
+  assert.equal(index.displayName(1), '1 Ceres (A801 AA)');
+  assert.equal(index.displayName(2), '12345 Ōumuamua');
 });

@@ -226,17 +226,6 @@ void simulation_csv_output_abort(CsvOutputFile *output)
     release_output(output);
 }
 
-static void csv_string(FILE *stream, const char *text)
-{
-    if (!text) text = "";
-    fputc('"', stream);
-    for (; *text; ++text) {
-        if (*text == '"') fputc('"', stream);
-        fputc(*text, stream);
-    }
-    fputc('"', stream);
-}
-
 bool simulation_csv_begin(FILE *stream, const SimulationSession *session)
 {
     fprintf(stream, "# solar-lab-v1\n# revision: %s\n# scene: %s\n# integrator: %s\n# dt_seconds: %.17g\n"
@@ -257,17 +246,38 @@ bool simulation_csv_begin(FILE *stream, const SimulationSession *session)
     return !ferror(stream);
 }
 
+static size_t append_csv_bytes(char *buf, size_t pos, size_t cap, const char *src, size_t len)
+{
+    if (pos >= cap) return pos;
+    if (len > cap - pos) len = cap - pos;
+    memcpy(buf + pos, src, len);
+    return pos + len;
+}
+
+static size_t append_csv_quoted(char *buf, size_t pos, size_t cap, const char *text)
+{
+    if (!text) text = "";
+    if (pos < cap) buf[pos++] = '"';
+    for (; *text && pos < cap; ++text) {
+        if (*text == '"') {
+            if (pos + 2 > cap) break;
+            buf[pos++] = '"';
+        }
+        buf[pos++] = *text;
+    }
+    if (pos < cap) buf[pos++] = '"';
+    return pos;
+}
+
 static size_t append_csv_double(char *buf, size_t pos, size_t cap, double value)
 {
-    if (pos + 1 < cap) buf[pos++] = ',';
+    if (pos < cap) buf[pos++] = ',';
     if (isfinite(value) && pos < cap) {
         char num[32];
         int written = snprintf(num, sizeof(num), "%.17g", value);
         if (written > 0) {
             size_t len = (size_t)written < sizeof(num) ? (size_t)written : sizeof(num) - 1;
-            if (len >= cap - pos) len = cap - pos - 1;
-            memcpy(buf + pos, num, len);
-            pos += len;
+            pos = append_csv_bytes(buf, pos, cap, num, len);
         }
     }
     return pos;
@@ -309,31 +319,71 @@ bool simulation_csv_sample(FILE *stream, const SimulationSession *session)
         diag_suffix[suffix_len++] = '\n';
     }
 
+    /* Batch formatted rows into a 16 KiB stack buffer so a 300-body sample
+     * issues a handful of fwrite calls instead of ~5,400 locked stdio calls. */
+    char out_buf[16384];
+    size_t out_len = 0;
     for (size_t i = 0; i < session->system.body_count; ++i) {
         const Body *body = &session->system.bodies[i];
-        fwrite(prefix, 1, prefix_len, stream);
-        fprintf(stream, "%d,", body->id);
-        csv_string(stream, body->name);
-        fprintf(stream, ",%d,", body->parent_id);
+        char row[1024];
+        size_t pos = append_csv_bytes(row, 0, sizeof(row), prefix, prefix_len);
+        char tmp[64];
+        int nw = snprintf(tmp, sizeof(tmp), "%d,", body->id);
+        if (nw > 0) pos = append_csv_bytes(row, pos, sizeof(row), tmp, (size_t)nw < sizeof(tmp) ? (size_t)nw : sizeof(tmp) - 1);
+        pos = append_csv_quoted(row, pos, sizeof(row), body->name);
+        nw = snprintf(tmp, sizeof(tmp), ",%d,", body->parent_id);
+        if (nw > 0) pos = append_csv_bytes(row, pos, sizeof(row), tmp, (size_t)nw < sizeof(tmp) ? (size_t)nw : sizeof(tmp) - 1);
         /* Empty physical fields represent unknown or non-finite data; the
          * internal zero mass of a tracer must not become a claimed measured zero. */
-        if (body->mass_quality != PHYSICAL_UNKNOWN && isfinite(body->mass_kg)) fprintf(stream, "%.17g", body->mass_kg);
-        fputc(',', stream);
-        if (body->radius_quality != PHYSICAL_UNKNOWN && isfinite(body->radius_m)) fprintf(stream, "%.17g", body->radius_m);
+        if (body->mass_quality != PHYSICAL_UNKNOWN && isfinite(body->mass_kg)) {
+            nw = snprintf(tmp, sizeof(tmp), "%.17g", body->mass_kg);
+            if (nw > 0) pos = append_csv_bytes(row, pos, sizeof(row), tmp, (size_t)nw < sizeof(tmp) ? (size_t)nw : sizeof(tmp) - 1);
+        }
+        if (pos < sizeof(row)) row[pos++] = ',';
+        if (body->radius_quality != PHYSICAL_UNKNOWN && isfinite(body->radius_m)) {
+            nw = snprintf(tmp, sizeof(tmp), "%.17g", body->radius_m);
+            if (nw > 0) pos = append_csv_bytes(row, pos, sizeof(row), tmp, (size_t)nw < sizeof(tmp) ? (size_t)nw : sizeof(tmp) - 1);
+        }
         const char *mass_q = body->mass_quality >= 0 && body->mass_quality <= PHYSICAL_PUBLISHED
             ? quality[body->mass_quality] : "unknown";
         const char *radius_q = body->radius_quality >= 0 && body->radius_quality <= PHYSICAL_PUBLISHED
             ? quality[body->radius_quality] : "unknown";
-        fprintf(stream, ",%s,%s", mass_q, radius_q);
-        const double values[] = {body->position_m.x, body->position_m.y, body->position_m.z,
-            body->velocity_mps.x, body->velocity_mps.y, body->velocity_mps.z,
-            body->fixed ? 0 : body->acceleration_mps2.x, body->fixed ? 0 : body->acceleration_mps2.y,
-            body->fixed ? 0 : body->acceleration_mps2.z};
-        for (size_t j = 0; j < sizeof(values) / sizeof(values[0]); ++j) {
-            fputc(',', stream);
-            if (isfinite(values[j])) fprintf(stream, "%.17g", values[j]);
+        nw = snprintf(tmp, sizeof(tmp), ",%s,%s", mass_q, radius_q);
+        if (nw > 0) pos = append_csv_bytes(row, pos, sizeof(row), tmp, (size_t)nw < sizeof(tmp) ? (size_t)nw : sizeof(tmp) - 1);
+
+        const double ax = body->fixed ? 0.0 : body->acceleration_mps2.x;
+        const double ay = body->fixed ? 0.0 : body->acceleration_mps2.y;
+        const double az = body->fixed ? 0.0 : body->acceleration_mps2.z;
+        const double px = body->position_m.x, py = body->position_m.y, pz = body->position_m.z;
+        const double vx = body->velocity_mps.x, vy = body->velocity_mps.y, vz = body->velocity_mps.z;
+        if (isfinite(px) && isfinite(py) && isfinite(pz) &&
+            isfinite(vx) && isfinite(vy) && isfinite(vz) &&
+            isfinite(ax) && isfinite(ay) && isfinite(az)) {
+            char kin[320];
+            int kw = snprintf(kin, sizeof(kin),
+                ",%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g",
+                px, py, pz, vx, vy, vz, ax, ay, az);
+            if (kw > 0) pos = append_csv_bytes(row, pos, sizeof(row), kin, (size_t)kw < sizeof(kin) ? (size_t)kw : sizeof(kin) - 1);
+        } else {
+            const double values[] = {px, py, pz, vx, vy, vz, ax, ay, az};
+            for (size_t j = 0; j < sizeof(values) / sizeof(values[0]); ++j) {
+                pos = append_csv_double(row, pos, sizeof(row), values[j]);
+            }
         }
-        fwrite(diag_suffix, 1, suffix_len, stream);
+        pos = append_csv_bytes(row, pos, sizeof(row), diag_suffix, suffix_len);
+        if (out_len + pos > sizeof(out_buf)) {
+            if (out_len > 0) {
+                fwrite(out_buf, 1, out_len, stream);
+                out_len = 0;
+            }
+            if (pos > sizeof(out_buf)) {
+                fwrite(row, 1, pos, stream);
+                continue;
+            }
+        }
+        memcpy(out_buf + out_len, row, pos);
+        out_len += pos;
     }
+    if (out_len > 0) fwrite(out_buf, 1, out_len, stream);
     return !ferror(stream);
 }

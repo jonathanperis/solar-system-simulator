@@ -99,9 +99,10 @@ Vec3d orbit_rotate_to_reference(Vec3d v, double inclination, double node, double
 {
     /* R = Rz(node) * Rx(inclination) * Rz(periapsis), angles in degrees. */
     double k = SOLAR_PI / 180.0, w = periapsis * k, i = inclination * k, n = node * k;
-    double x = cos(w) * v.x - sin(w) * v.y, y = sin(w) * v.x + cos(w) * v.y;
-    double y_tilted = cos(i) * y - sin(i) * v.z, z = sin(i) * y + cos(i) * v.z;
-    return (Vec3d){cos(n) * x - sin(n) * y_tilted, sin(n) * x + cos(n) * y_tilted, z};
+    double cw = cos(w), sw = sin(w), ci = cos(i), si = sin(i), cn = cos(n), sn = sin(n);
+    double x = cw * v.x - sw * v.y, y = sw * v.x + cw * v.y;
+    double y_tilted = ci * y - si * v.z, z = si * y + ci * v.z;
+    return (Vec3d){cn * x - sn * y_tilted, sn * x + cn * y_tilted, z};
 }
 
 Vec3d orbit_ecliptic_to_simulation(Vec3d ecliptic)
