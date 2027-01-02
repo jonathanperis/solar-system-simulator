@@ -507,6 +507,51 @@ static void test_rrespa_subcycling_classification_partition_and_accuracy(void)
     body_trails_destroy(&core_trails);
 }
 
+static void test_batched_monitored_and_yoshida4_parity(void)
+{
+    /* Monitored contact crossing in batched advance_ticks matches single-tick
+     * simulation_clock_tick bit-for-bit on contact_tick and final state. */
+    SolarSystem plunge_seq = solar_system_create_sun_mercury();
+    plunge_seq.bodies[1].position_m = (Vec3d){plunge_seq.bodies[0].radius_m + plunge_seq.bodies[1].radius_m + 15000.0, 0.0, 0.0};
+    plunge_seq.bodies[1].velocity_mps = (Vec3d){-5000.0, 0.0, 0.0};
+    SolarSystem plunge_batch = plunge_seq;
+    SimulationClock clk_seq = {.step_seconds = 1.0, .integrator = PHYSICS_VERLET, .monitor_contact = true};
+    SimulationClock clk_batch = clk_seq;
+
+    physics_compute_accelerations(plunge_seq.bodies, plunge_seq.body_count);
+    for (int t = 0; t < 10; ++t) simulation_clock_tick(&plunge_seq, NULL, &clk_seq);
+    simulation_clock_advance_ticks(&plunge_batch, NULL, &clk_batch, 10);
+
+    assert(clk_seq.contact_tick > 0 && clk_batch.contact_tick == clk_seq.contact_tick);
+    assert(clk_batch.ticks == clk_seq.ticks && plunge_batch.elapsed_seconds == plunge_seq.elapsed_seconds);
+    for (size_t i = 0; i < plunge_seq.body_count; ++i) {
+        assert(memcmp(&plunge_batch.bodies[i].position_m, &plunge_seq.bodies[i].position_m, sizeof(Vec3d)) == 0);
+        assert(memcmp(&plunge_batch.bodies[i].velocity_mps, &plunge_seq.bodies[i].velocity_mps, sizeof(Vec3d)) == 0);
+        assert(memcmp(&plunge_batch.bodies[i].acceleration_mps2, &plunge_seq.bodies[i].acceleration_mps2, sizeof(Vec3d)) == 0);
+    }
+
+    /* Yoshida-4 batched stepping with trails matches single-tick bit-for-bit. */
+    SolarSystem y4_seq = {0}, y4_batch = {0};
+    assert(lesson_create(LESSON_ECCENTRIC, 1.0, &y4_seq));
+    y4_batch = y4_seq;
+    BodyTrails t_seq = body_trails_create(), t_batch = body_trails_create();
+    body_trails_record_system(&t_seq, &y4_seq);
+    body_trails_record_system(&t_batch, &y4_batch);
+    SimulationClock yc_seq = {.step_seconds = 300.0, .integrator = PHYSICS_YOSHIDA4, .monitor_contact = true};
+    SimulationClock yc_batch = yc_seq;
+    physics_compute_accelerations(y4_seq.bodies, y4_seq.body_count);
+    for (int t = 0; t < 64; ++t) simulation_clock_tick(&y4_seq, &t_seq, &yc_seq);
+    simulation_clock_advance_ticks(&y4_batch, &t_batch, &yc_batch, 64);
+    assert(yc_batch.ticks == 64 && yc_batch.contact_tick == yc_seq.contact_tick);
+    assert(body_trails_point_count(&t_batch, 1) == body_trails_point_count(&t_seq, 1));
+    for (size_t i = 0; i < y4_seq.body_count; ++i) {
+        assert(memcmp(&y4_batch.bodies[i].position_m, &y4_seq.bodies[i].position_m, sizeof(Vec3d)) == 0);
+        assert(memcmp(&y4_batch.bodies[i].velocity_mps, &y4_seq.bodies[i].velocity_mps, sizeof(Vec3d)) == 0);
+    }
+    body_trails_destroy(&t_seq);
+    body_trails_destroy(&t_batch);
+}
+
 int main(void)
 {
     test_stalled_frames_are_distinguished_from_slow_frames();
@@ -518,6 +563,7 @@ int main(void)
     test_clock_1pn_flag_and_contact_monitoring_paths();
     test_non_finite_dt_step_guards_and_post_merge_trail_reset();
     test_rrespa_subcycling_classification_partition_and_accuracy();
+    test_batched_monitored_and_yoshida4_parity();
     puts("test_simulation_step passed");
     return 0;
 }

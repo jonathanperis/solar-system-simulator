@@ -223,7 +223,23 @@ export class ColumnarIndex {
     const extra = [...this.extraSearch].filter(([, text]) => text.includes(needle)).map(([i]) => i).sort((a, b) => a - b);
     let row = 0, next = 0;
     for (let at = this.names.indexOf(needle); at >= 0; at = this.names.indexOf(needle, this.starts[row + 1])) {
-      while (this.starts[row + 1] <= at) ++row;
+      // Exponential galloping + binary search: O(1) for adjacent dense hits,
+      // O(log N) for sparse hits near the end of the 1.56M-row catalog.
+      if (this.starts[row + 1] <= at) {
+        let step = 1;
+        let lo = row + 1;
+        while (lo + step < this.length && this.starts[lo + step + 1] <= at) {
+          lo += step;
+          step <<= 1;
+        }
+        let hi = Math.min(this.length - 1, lo + step);
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (this.starts[mid + 1] <= at) lo = mid + 1;
+          else hi = mid;
+        }
+        row = lo;
+      }
       while (next < extra.length && extra[next] < row) accept(extra[next++]);
       if (extra[next] === row) ++next;
       accept(row);

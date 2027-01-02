@@ -37,11 +37,34 @@ void physics_compute_accelerations(Body *bodies, size_t body_count);
  * skipping target computation and acceleration writes for bodies where
  * skip_targets != NULL && skip_targets[i] != 0. */
 void physics_compute_accelerations_masked(Body *bodies, size_t body_count, const uint8_t *skip_targets);
-/* Persistent SoA Verlet batch stepper for uninterrupted Newtonian runs with
- * body_count <= PHYSICS_TARGET_BLOCK. When slow_mask != NULL and subcycle_active
- * is true, runs PHYSICS_SUBCYCLE_RATIO r-RESPA subcycling for marked bodies. */
-void physics_verlet_batch_begin(const Body *bodies, size_t body_count, const uint8_t *slow_mask);
+/* Optional per-tick tracking inside persistent SoA batches so comparisons and
+ * monitored lessons avoid AoS round-trips, linear ID scans, and per-tick sqrt. */
+typedef struct PhysicsBatchTrack {
+    int subject_orig;     /* original index for min-distance tracking, or -1 */
+    int parent_orig;      /* original index of subject's parent, or -1 (origin) */
+    double min_dist_sq;   /* running minimum squared distance; init to +INFINITY */
+    bool monitor_contact; /* check swept contact sphere each tick while contact_tick == 0 */
+    uint64_t contact_tick;/* 0 = none; set to 1-based tick of first swept contact */
+} PhysicsBatchTrack;
+
+/* Persistent SoA Verlet/Yoshida-4 batch stepper for uninterrupted Newtonian
+ * runs with body_count <= PHYSICS_TARGET_BLOCK. Returns false (falling back
+ * cleanly) if body_count is out of range, a slow body has non-zero mass, or
+ * adversarial duplicate oblate primary IDs would exceed moon-index storage. */
+bool physics_verlet_batch_begin(const Body *bodies, size_t body_count, const uint8_t *slow_mask);
+/* Computes initial accelerations directly in the packed SoA arrays (avoiding a
+ * separate AoS->SoA->AoS pass before batch stepping). */
+void physics_verlet_batch_prime_accelerations(bool skip_slow);
 void physics_verlet_batch_step(double dt_seconds, uint64_t ticks_before, size_t step_count, bool subcycle_active);
+void physics_verlet_batch_step_tracked(double dt_seconds, uint64_t ticks_before, size_t step_count,
+    bool subcycle_active, PhysicsBatchTrack *track);
+void physics_yoshida4_batch_step_tracked(double dt_seconds, uint64_t ticks_before, size_t step_count,
+    PhysicsBatchTrack *track);
+/* Computes gravity + J2 for slow subcycled bodies directly in the packed SoA
+ * arrays and writes their accelerations back to `bodies` (for mid-cycle sync),
+ * saving each slow body's pre-sync drift velocity and start acceleration first. */
+void physics_verlet_batch_sync_slow_accelerations(Body *bodies, size_t body_count,
+    Vec3d *drift_v_out, Vec3d *start_a_out);
 void physics_verlet_batch_sync_positions(Body *bodies, size_t body_count);
 void physics_verlet_batch_end(Body *bodies, size_t body_count);
 void physics_step(Body *bodies, size_t body_count, double dt_seconds);

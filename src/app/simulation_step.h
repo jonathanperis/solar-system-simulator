@@ -57,6 +57,24 @@ bool simulation_frame_is_stall(double real_seconds);
 /* Accelerations must be current; every integrator/contact step leaves them so. */
 void simulation_clock_tick(SolarSystem *system, BodyTrails *trails, SimulationClock *clock);
 
+/* Advances `tick_count` fixed steps using the persistent SoA Verlet/Yoshida-4
+ * batch path when eligible (preserving exact r-RESPA, swept-contact, and trail
+ * semantics while syncing observable mid-cycle state only at batch exit). */
+void simulation_clock_advance_ticks(
+    SolarSystem *system,
+    BodyTrails *trails,
+    SimulationClock *clock,
+    uint64_t tick_count
+);
+
+void simulation_clock_advance_ticks_tracked(
+    SolarSystem *system,
+    BodyTrails *trails,
+    SimulationClock *clock,
+    uint64_t tick_count,
+    PhysicsBatchTrack *track
+);
+
 void solar_app_step_system_with_trails(
     SolarSystem *system,
     BodyTrails *trails,

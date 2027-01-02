@@ -777,6 +777,7 @@ static void draw_reference_grid(Vec3d origin, double camera_distance, const Came
         double base_ix = floor(center_x / spacing + 0.5), base_iz = floor(center_z / spacing + 0.5);
         /* Slightly below the orbital plane so trails never share its depth. */
         double plane_y = -0.002 * grid.minor_spacing;
+        const double cutoff_sq = cutoff * cutoff;
         for (long k = -count; k <= count; ++k) {
             for (int axis = 0; axis < 2; ++axis) {
                 /* Minor lines that coincide with a major line are drawn once;
@@ -786,18 +787,24 @@ static void draw_reference_grid(Vec3d origin, double camera_distance, const Came
                     double mod10 = fabs(fmod((axis == 0 ? base_ix : base_iz) + (double)k, 10.0));
                     if (mod10 < 0.5 || mod10 > 9.5) continue;
                 }
+                double coord = (axis == 0 ? center_x : center_z) + (double)k * spacing;
+                double perp = coord - (axis == 0 ? origin.x : origin.z);
+                double perp_sq = perp * perp;
+                if (perp_sq >= cutoff_sq) continue;
+                double half_span = sqrt(cutoff_sq - perp_sq);
+                double step_t = (2.0 * half_span) / (double)pieces;
                 for (int piece = 0; piece < pieces; ++piece) {
-                    double t0 = -cutoff + 2.0 * cutoff * (double)piece / (double)pieces;
-                    double t1 = -cutoff + 2.0 * cutoff * (double)(piece + 1) / (double)pieces;
+                    double t0 = -half_span + step_t * (double)piece;
+                    double t1 = -half_span + step_t * (double)(piece + 1);
                     Vec3d a, b;
                     if (axis == 0) {
-                        double x = center_x + (double)k * spacing;
-                        a = (Vec3d){x, plane_y, origin.z + t0}; b = (Vec3d){x, plane_y, origin.z + t1};
+                        a = (Vec3d){coord, plane_y, origin.z + t0};
+                        b = (Vec3d){coord, plane_y, origin.z + t1};
                     } else {
-                        double z = center_z + (double)k * spacing;
-                        a = (Vec3d){origin.x + t0, plane_y, z}; b = (Vec3d){origin.x + t1, plane_y, z};
+                        a = (Vec3d){origin.x + t0, plane_y, coord};
+                        b = (Vec3d){origin.x + t1, plane_y, coord};
                     }
-                    double da = hypot(a.x - origin.x, a.z - origin.z), db = hypot(b.x - origin.x, b.z - origin.z);
+                    double da = sqrt(perp_sq + t0 * t0), db = sqrt(perp_sq + t1 * t1);
                     float alpha_a = (float)(strength * render_grid_alpha(da, grid.radius) * 2.0);
                     float alpha_b = (float)(strength * render_grid_alpha(db, grid.radius) * 2.0);
                     if (!line_alpha_byte(color, alpha_a) && !line_alpha_byte(color, alpha_b)) continue;
@@ -827,6 +834,7 @@ typedef struct TrailParentSlot {
     Vec3d p_now;
     Vec3d d_now;
     double len_now;
+    double ux1, uz1;
     unsigned char raw_valid[TRAIL_CACHE_MAX_POINTS];
     Vec3d p_raw[TRAIL_CACHE_MAX_POINTS];
     unsigned char p_then_valid[TRAIL_CACHE_MAX_POINTS];
@@ -907,6 +915,8 @@ static TrailParentSlot *trail_parent_cache_acquire(const RenderFrameCache *cache
     slot->p_now = cache->position[parent];
     slot->d_now = ref_key >= 0 ? vec3d_sub(cache->position[ref_key], slot->p_now) : vec3d_zero();
     slot->len_now = ref_key >= 0 ? hypot(slot->d_now.x, slot->d_now.z) : 0.0;
+    slot->ux1 = slot->len_now > 0.0 ? slot->d_now.x / slot->len_now : 0.0;
+    slot->uz1 = slot->len_now > 0.0 ? slot->d_now.z / slot->len_now : 0.0;
     if (mode != RENDER_SCALE_REAL && !morphing(mode)) {
         memset(slot->raw_valid, 0, sizeof(slot->raw_valid));
     }
@@ -999,9 +1009,8 @@ static Vec3d trail_point_in_slot(const RenderFrameCache *cache, const SolarSyste
             double len_then = hypot(d_then.x, d_then.z);
             if (len_then > 0.0 && slot->len_now > 0.0) {
                 double ux0 = d_then.x / len_then, uz0 = d_then.z / len_then;
-                double ux1 = slot->d_now.x / slot->len_now, uz1 = slot->d_now.z / slot->len_now;
-                slot->cos_a[point_index] = ux1 * ux0 + uz1 * uz0;
-                slot->sin_a[point_index] = uz1 * ux0 - ux1 * uz0;
+                slot->cos_a[point_index] = slot->ux1 * ux0 + slot->uz1 * uz0;
+                slot->sin_a[point_index] = slot->uz1 * ux0 - slot->ux1 * uz0;
                 slot->rot_valid[point_index] = 2;
             } else {
                 slot->rot_valid[point_index] = 1;
@@ -1344,7 +1353,9 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
     static RenderLabelBox boxes[SOLAR_SYSTEM_BODY_CAPACITY];
     static RenderLabelBox candidates[SOLAR_SYSTEM_BODY_CAPACITY][4];
     static int candidate_counts[SOLAR_SYSTEM_BODY_CAPACITY], owner_disc[SOLAR_SYSTEM_BODY_CAPACITY];
-    static RenderLabelDisc discs[SOLAR_SYSTEM_BODY_CAPACITY];
+    static RenderLabelDisc active_discs[SOLAR_SYSTEM_BODY_CAPACITY];
+    static int disc_slot[SOLAR_SYSTEM_BODY_CAPACITY];
+    static size_t occluder_indices[SOLAR_SYSTEM_BODY_CAPACITY];
     static size_t body_of[SOLAR_SYSTEM_BODY_CAPACITY];
     static Vector2 screen[SOLAR_SYSTEM_BODY_CAPACITY];
     static bool on_screen[SOLAR_SYSTEM_BODY_CAPACITY], in_front[SOLAR_SYSTEM_BODY_CAPACITY];
@@ -1357,8 +1368,10 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
     float width = (float)GetScreenWidth(), height = (float)GetScreenHeight();
     double viewport_height = (double)height, css_height = viewport_height / s;
 
-    /* Project every body once; labels then only read the cached results. */
+    /* Project every body once and collect compact lists of large occluders and
+     * visible discs (typically 1-5 bodies instead of scanning 300 per label). */
     size_t body_count = system->body_count < SOLAR_SYSTEM_BODY_CAPACITY ? system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    size_t active_disc_count = 0, occluder_count = 0;
     BodyId last_pid = BODY_ID_NONE;
     int last_pidx = -1;
     for (size_t i = 0; i < body_count; ++i) {
@@ -1372,8 +1385,13 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
         occluder_distance[i] = sqrt(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z);
         occluder_radius[i] = system->bodies[i].radius_quality == PHYSICAL_UNKNOWN || (int)i == observer_body ? 0
             : render_projected_radius_pixels(renderer_body_radius(&system->bodies[i], mode), occluder_distance[i], camera.fovy, viewport_height);
-        discs[i] = (RenderLabelDisc){screen[i].x, screen[i].y,
-            in_front[i] && occluder_radius[i] >= 3.0 * s ? (float)occluder_radius[i] : 0.0f};
+        if (in_front[i] && occluder_radius[i] >= 3.0 * s) {
+            disc_slot[i] = (int)active_disc_count;
+            active_discs[active_disc_count++] = (RenderLabelDisc){screen[i].x, screen[i].y, (float)occluder_radius[i]};
+            if (occluder_radius[i] >= 8.0 * s) occluder_indices[occluder_count++] = i;
+        } else {
+            disc_slot[i] = -1;
+        }
     }
 
     size_t count = 0;
@@ -1401,10 +1419,9 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
             continue;
         /* Hidden behind a nearer body that is large on screen: no label. */
         bool hidden = false;
-        for (size_t j = 0; j < body_count && !hidden; ++j) {
-            /* A large nearer body can hide a label even when its own centre
-             * is just off screen, so occluders only need to be in front. */
-            if (j == i || !in_front[j] || occluder_radius[j] < 8.0 * s || occluder_distance[j] >= distance) continue;
+        for (size_t k = 0; k < occluder_count && !hidden; ++k) {
+            size_t j = occluder_indices[k];
+            if (j == i || occluder_distance[j] >= distance) continue;
             hidden = hypot(screen[i].x - screen[j].x, screen[i].y - screen[j].y) < occluder_radius[j];
         }
         if (hidden) continue;
@@ -1440,7 +1457,7 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
         }
         boxes[count] = candidates[count][0];
         candidate_counts[count] = n_cand;
-        owner_disc[count] = (int)i;
+        owner_disc[count] = disc_slot[i];
         body_of[count++] = i;
     }
     /* Avoid HUD lines, floating panels, scale bar and sky caption, plus
@@ -1454,7 +1471,7 @@ void renderer_draw_labels(const SolarSystem *system, RenderScaleMode mode, Vec3d
         ++label_rect_count;
     }
     const RenderLabelObstacles obstacles = {
-        (const double (*)[4])label_rects, label_rect_count, discs, body_count, 3.0f * s
+        (const double (*)[4])label_rects, label_rect_count, active_discs, active_disc_count, 3.0f * s
     };
     render_declutter_labels_with_obstacles(boxes, (const RenderLabelBox (*)[4])candidates, candidate_counts, owner_disc, count, &obstacles);
     placed_label_count = 0;

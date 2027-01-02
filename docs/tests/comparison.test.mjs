@@ -340,3 +340,18 @@ test('advanceComparisonFrame time-slices multiple chunks within one RAF tick and
   assert.equal(yielded.chunks, 1);
   assert.equal(yielded.reachedCheckpoint, false);
 });
+
+test('plotBounds handles large series and non-finite values without stack overflow', () => {
+  const n = 100_000;
+  const series = new Array(n);
+  for (let i = 0; i < n; i++) {
+    series[i] = i % 1000 === 0 ? { x: Number.NaN, y: Number.POSITIVE_INFINITY } : { x: i, y: i * 2 - 50 };
+  }
+  const bounds = plotBounds([series], false);
+  assert.ok(bounds);
+  assert.equal(bounds[0], 1);
+  assert.equal(bounds[1], n - 1);
+  assert.equal(bounds[2], -48);
+  assert.equal(bounds[3], (n - 1) * 2 - 50);
+  assert.equal(plotBounds([[{ x: Number.NaN, y: Number.NaN }]], false), undefined);
+});

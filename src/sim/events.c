@@ -78,23 +78,16 @@ static bool format_iso_tdb(double elapsed_seconds, char out[24])
     return true;
 }
 
-bool solar_event_sky_geometry(const SolarSystem *system, size_t body_index, size_t earth_index,
-    size_t star_index, SolarSkyGeometry *out)
+static bool sky_geometry_with_sun(const SolarSystem *system, size_t body_index, size_t earth_index,
+    size_t star_index, Vec3d to_star, double d_star, SolarSkyGeometry *out)
 {
-    if (!system || !out) return false;
-    if (body_index >= system->body_count || earth_index >= system->body_count || star_index >= system->body_count)
-        return false;
-    if (body_index == earth_index || body_index == star_index || earth_index == star_index) return false;
-
     const Body *body = &system->bodies[body_index];
     const Body *earth = &system->bodies[earth_index];
     const Body *star = &system->bodies[star_index];
     const double degrees = 180.0 / SOLAR_PI;
 
     Vec3d to_body = vec3d_sub(body->position_m, earth->position_m);
-    Vec3d to_star = vec3d_sub(star->position_m, earth->position_m);
     double d_body = vec3d_length(to_body);
-    double d_star = vec3d_length(to_star);
     if (!(d_body > 0.0) || !(d_star > 0.0)) return false;
 
     Vec3d b_to_star = vec3d_sub(star->position_m, body->position_m);
@@ -115,6 +108,19 @@ bool solar_event_sky_geometry(const SolarSystem *system, size_t body_index, size
         .illuminated_fraction = 0.5 * (1.0 + c_phase),
     };
     return isfinite(out->elongation_deg) && isfinite(out->illuminated_fraction);
+}
+
+bool solar_event_sky_geometry(const SolarSystem *system, size_t body_index, size_t earth_index,
+    size_t star_index, SolarSkyGeometry *out)
+{
+    if (!system || !out) return false;
+    if (body_index >= system->body_count || earth_index >= system->body_count || star_index >= system->body_count)
+        return false;
+    if (body_index == earth_index || body_index == star_index || earth_index == star_index) return false;
+
+    Vec3d to_star = vec3d_sub(system->bodies[star_index].position_m, system->bodies[earth_index].position_m);
+    double d_star = vec3d_length(to_star);
+    return sky_geometry_with_sun(system, body_index, earth_index, star_index, to_star, d_star, out);
 }
 
 /* Computes umbral-cone geometry along the exact shadow axis (star -> caster).
@@ -192,15 +198,30 @@ bool solar_event_umbra_transit(const Body *receiver, const Body *caster, const B
     return true;
 }
 
+/* Stable binary min-heap keyed by (elapsed_seconds, seq) so equal-timestamp
+ * events flush in exact insertion order while avoiding O(K^2) memmove shifts. */
+typedef struct QueuedEvent {
+    SolarEvent event;
+    uint64_t seq;
+} QueuedEvent;
+
 typedef struct PendingQueue {
-    SolarEvent *items;
+    QueuedEvent *items;
     size_t count;
     size_t capacity;
+    uint64_t next_seq;
     SolarEventCallback callback;
     void *user_data;
     bool stopped;
     bool oom;
 } PendingQueue;
+
+static inline bool queued_before(const QueuedEvent *a, const QueuedEvent *b)
+{
+    if (a->event.elapsed_seconds != b->event.elapsed_seconds)
+        return a->event.elapsed_seconds < b->event.elapsed_seconds;
+    return a->seq < b->seq;
+}
 
 static void queue_destroy(PendingQueue *q)
 {
@@ -213,12 +234,26 @@ static void queue_destroy(PendingQueue *q)
 static bool queue_flush_one(PendingQueue *q)
 {
     if (q->count == 0 || q->stopped) return !q->stopped;
-    if (q->callback && !q->callback(&q->items[0], q->user_data)) {
+    SolarEvent top = q->items[0].event;
+    q->count--;
+    if (q->count > 0) {
+        QueuedEvent moved = q->items[q->count];
+        size_t pos = 0;
+        for (;;) {
+            size_t left = 2 * pos + 1;
+            if (left >= q->count) break;
+            size_t right = left + 1;
+            size_t smallest = (right < q->count && queued_before(&q->items[right], &q->items[left])) ? right : left;
+            if (!queued_before(&q->items[smallest], &moved)) break;
+            q->items[pos] = q->items[smallest];
+            pos = smallest;
+        }
+        q->items[pos] = moved;
+    }
+    if (q->callback && !q->callback(&top, q->user_data)) {
         q->stopped = true;
         return false;
     }
-    if (q->count > 1) memmove(&q->items[0], &q->items[1], (q->count - 1) * sizeof(q->items[0]));
-    q->count--;
     return true;
 }
 
@@ -231,7 +266,7 @@ static bool queue_push(PendingQueue *q, const SolarEvent *event)
             q->oom = true;
             return false;
         }
-        SolarEvent *grown = realloc(q->items, next_cap * sizeof(q->items[0]));
+        QueuedEvent *grown = realloc(q->items, next_cap * sizeof(q->items[0]));
         if (!grown) {
             q->oom = true;
             return false;
@@ -239,19 +274,21 @@ static bool queue_push(PendingQueue *q, const SolarEvent *event)
         q->items = grown;
         q->capacity = next_cap;
     }
-    size_t pos = q->count;
-    while (pos > 0 && q->items[pos - 1].elapsed_seconds > event->elapsed_seconds) {
-        q->items[pos] = q->items[pos - 1];
-        pos--;
+    QueuedEvent entry = {.event = *event, .seq = q->next_seq++};
+    size_t pos = q->count++;
+    while (pos > 0) {
+        size_t parent = (pos - 1) / 2;
+        if (!queued_before(&entry, &q->items[parent])) break;
+        q->items[pos] = q->items[parent];
+        pos = parent;
     }
-    q->items[pos] = *event;
-    q->count++;
+    q->items[pos] = entry;
     return true;
 }
 
 static bool queue_flush_before(PendingQueue *q, double horizon_seconds)
 {
-    while (q->count > 0 && q->items[0].elapsed_seconds < horizon_seconds) {
+    while (q->count > 0 && q->items[0].event.elapsed_seconds < horizon_seconds) {
         if (!queue_flush_one(q)) return false;
     }
     return true;
@@ -296,7 +333,12 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
     const uint64_t total_ticks = (uint64_t)llround(ticks_real);
 
     SolarSystem sys = solar_system_create_current();
-    physics_compute_accelerations(sys.bodies, sys.body_count);
+    const bool batch_active = physics_verlet_batch_begin(sys.bodies, sys.body_count, NULL);
+    if (batch_active) {
+        physics_verlet_batch_prime_accelerations(false);
+    } else {
+        physics_compute_accelerations(sys.bodies, sys.body_count);
+    }
 
     const int sun = find_body_index(&sys, BODY_ID_SUN);
     const int earth = find_body_index(&sys, BODY_ID_EARTH);
@@ -315,9 +357,15 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
         find_body_index(&sys, BODY_ID_CALLISTO),
     };
     if (sun < 0 || earth < 0 || moon < 0 || mercury < 0 || venus < 0 || mars < 0 ||
-        jupiter < 0 || saturn < 0 || uranus < 0 || neptune < 0) return false;
+        jupiter < 0 || saturn < 0 || uranus < 0 || neptune < 0) {
+        if (batch_active) physics_verlet_batch_end(sys.bodies, sys.body_count);
+        return false;
+    }
     for (size_t k = 0; k < 4; ++k) {
-        if (galilean[k] < 0) return false;
+        if (galilean[k] < 0) {
+            if (batch_active) physics_verlet_batch_end(sys.bodies, sys.body_count);
+            return false;
+        }
     }
 
     const int opp_planets[5] = {mars, jupiter, saturn, uranus, neptune};
@@ -337,30 +385,36 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
     PendingQueue queue = {.callback = callback, .user_data = user_data};
     bool ok = true;
 
-    for (uint64_t tick = 0; tick <= total_ticks && !queue.stopped && !queue.oom; ++tick) {
+    const uint64_t minute_ticks_end = (total_ticks / EVENT_TICKS_PER_MINUTE) * EVENT_TICKS_PER_MINUTE;
+    for (uint64_t tick = 0; tick <= minute_ticks_end && !queue.stopped && !queue.oom; tick += EVENT_TICKS_PER_MINUTE) {
         if (tick > 0) {
-            physics_step_from_accelerations(sys.bodies, sys.body_count, EVENT_STEP_SECONDS);
-            sys.elapsed_seconds += EVENT_STEP_SECONDS;
-            if (tick % EVENT_TICKS_PER_MINUTE == 0) {
-                for (size_t i = 0; i < sys.body_count; ++i) {
-                    Vec3d p = sys.bodies[i].position_m;
-                    Vec3d v = sys.bodies[i].velocity_mps;
-                    if (!isfinite(p.x + p.y + p.z) || !isfinite(v.x + v.y + v.z)) {
-                        ok = false;
-                        break;
-                    }
+            if (batch_active) {
+                physics_verlet_batch_step(EVENT_STEP_SECONDS, tick - EVENT_TICKS_PER_MINUTE,
+                    EVENT_TICKS_PER_MINUTE, false);
+                physics_verlet_batch_sync_positions(sys.bodies, sys.body_count);
+            } else {
+                for (uint64_t s = 0; s < EVENT_TICKS_PER_MINUTE; ++s) {
+                    physics_step_from_accelerations(sys.bodies, sys.body_count, EVENT_STEP_SECONDS);
                 }
-                if (!ok) break;
             }
+            sys.elapsed_seconds = (double)tick * EVENT_STEP_SECONDS;
+            for (size_t i = 0; i < sys.body_count; ++i) {
+                Vec3d p = sys.bodies[i].position_m;
+                if (!isfinite(p.x + p.y + p.z)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) break;
         }
 
-        if (tick % EVENT_TICKS_PER_MINUTE != 0) continue;
-
         const double t = sys.elapsed_seconds;
+        Vec3d earth_to_sun = vec3d_sub(sys.bodies[sun].position_m, sys.bodies[earth].position_m);
+        double d_earth_sun = vec3d_length(earth_to_sun);
         SolarSkyGeometry moon_geo = {0}, venus_geo = {0}, jup_geo = {0};
-        if (!solar_event_sky_geometry(&sys, (size_t)moon, (size_t)earth, (size_t)sun, &moon_geo) ||
-            !solar_event_sky_geometry(&sys, (size_t)venus, (size_t)earth, (size_t)sun, &venus_geo) ||
-            !solar_event_sky_geometry(&sys, (size_t)jupiter, (size_t)earth, (size_t)sun, &jup_geo)) {
+        if (!sky_geometry_with_sun(&sys, (size_t)moon, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &moon_geo) ||
+            !sky_geometry_with_sun(&sys, (size_t)venus, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &venus_geo) ||
+            !sky_geometry_with_sun(&sys, (size_t)jupiter, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &jup_geo)) {
             ok = false;
             break;
         }
@@ -397,11 +451,14 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
         have_prev_minute = true;
 
         /* Galilean moon shadow transits across Jupiter's Earth-facing sunlit disc. */
+        const bool jup_observable = jup_geo.elongation_deg >= 30.0;
         for (size_t k = 0; k < 4; ++k) {
             double miss_ratio = 0.0, obs_cos = 0.0;
-            bool hit = solar_event_umbra_transit(&sys.bodies[jupiter], &sys.bodies[galilean[k]],
-                &sys.bodies[sun], &sys.bodies[earth], &miss_ratio, &obs_cos);
-            bool active = hit && miss_ratio <= 0.85 && obs_cos >= 0.20 && jup_geo.elongation_deg >= 30.0;
+            bool active = false;
+            if (jup_observable && solar_event_umbra_transit(&sys.bodies[jupiter], &sys.bodies[galilean[k]],
+                    &sys.bodies[sun], &sys.bodies[earth], &miss_ratio, &obs_cos)) {
+                active = miss_ratio <= 0.85 && obs_cos >= 0.20;
+            }
             WindowExtremum *win = &transit_windows[k];
             if (active) {
                 if (!win->active || miss_ratio < win->best_score) {
@@ -455,7 +512,7 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
             for (size_t p = 0; p < 5; ++p) {
                 const int idx = opp_planets[p];
                 SolarSkyGeometry geo = {0};
-                if (!solar_event_sky_geometry(&sys, (size_t)idx, (size_t)earth, (size_t)sun, &geo)) {
+                if (!sky_geometry_with_sun(&sys, (size_t)idx, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &geo)) {
                     ok = false;
                     break;
                 }
@@ -495,7 +552,7 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
             Vec3d conj_dir[5];
             for (size_t i = 0; i < 5; ++i) {
                 const int idx = conj_planets[i];
-                if (!solar_event_sky_geometry(&sys, (size_t)idx, (size_t)earth, (size_t)sun, &conj_geo[i])) {
+                if (!sky_geometry_with_sun(&sys, (size_t)idx, (size_t)earth, (size_t)sun, earth_to_sun, d_earth_sun, &conj_geo[i])) {
                     ok = false;
                     break;
                 }
@@ -567,6 +624,31 @@ bool solar_events_scan(double days, SolarEventCallback callback, void *user_data
             if (conj_windows[k].active && conj_windows[k].best_event.elapsed_seconds < oldest_open)
                 oldest_open = conj_windows[k].best_event.elapsed_seconds;
         if (!queue_flush_before(&queue, oldest_open)) break;
+    }
+
+    if (ok && !queue.stopped && !queue.oom && total_ticks > minute_ticks_end) {
+        uint64_t rem_ticks = total_ticks - minute_ticks_end;
+        if (batch_active) {
+            physics_verlet_batch_step(EVENT_STEP_SECONDS, minute_ticks_end, (size_t)rem_ticks, false);
+        } else {
+            for (uint64_t s = 0; s < rem_ticks; ++s) {
+                physics_step_from_accelerations(sys.bodies, sys.body_count, EVENT_STEP_SECONDS);
+            }
+        }
+        sys.elapsed_seconds = (double)total_ticks * EVENT_STEP_SECONDS;
+    }
+    if (batch_active) {
+        physics_verlet_batch_end(sys.bodies, sys.body_count);
+    }
+    if (ok && !queue.stopped && !queue.oom) {
+        for (size_t i = 0; i < sys.body_count; ++i) {
+            Vec3d p = sys.bodies[i].position_m;
+            Vec3d v = sys.bodies[i].velocity_mps;
+            if (!isfinite(p.x + p.y + p.z) || !isfinite(v.x + v.y + v.z)) {
+                ok = false;
+                break;
+            }
+        }
     }
 
     /* Emit any open window whose clear extremum passed before scan end. */

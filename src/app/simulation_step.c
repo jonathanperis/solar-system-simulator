@@ -179,12 +179,47 @@ static void advance_rrespa_step(SolarSystem *system, SimulationClock *clock, dou
     sync_subcycle_observable_state(system, clock, step);
 }
 
+static void sync_subcycle_observable_state_from_batch(SolarSystem *system, SimulationClock *clock, double step)
+{
+    const uint64_t rem = clock->ticks % PHYSICS_SUBCYCLE_RATIO;
+    if (rem == 0) {
+        clock->subcycle_mid_valid = false;
+        physics_verlet_batch_end(system->bodies, system->body_count);
+        return;
+    }
+    Body *bodies = system->bodies;
+    const size_t count = system->body_count < SOLAR_SYSTEM_BODY_CAPACITY
+        ? system->body_count : SOLAR_SYSTEM_BODY_CAPACITY;
+    /* Evaluate slow-moon accelerations directly in the packed SoA before end,
+     * saving each slow moon's mid-cycle drift velocity and start acceleration. */
+    physics_verlet_batch_sync_slow_accelerations(bodies, count,
+        clock->subcycle_drift_v, clock->subcycle_start_a);
+    physics_verlet_batch_end(bodies, count);
+    clock->subcycle_mid_valid = true;
+    const double half_H = 0.5 * ((double)PHYSICS_SUBCYCLE_RATIO * step);
+    const double t_rem = (double)rem * step;
+    const double c_start = 0.5 * t_rem - half_H;
+    const double c_now = 0.5 * t_rem;
+    for (size_t i = 0; i < count; ++i) {
+        if (!clock->subcycle_mask[i] || bodies[i].fixed) continue;
+        const Vec3d drift = clock->subcycle_drift_v[i];
+        const Vec3d a0 = clock->subcycle_start_a[i];
+        const Vec3d a1 = bodies[i].acceleration_mps2;
+        bodies[i].velocity_mps.x = drift.x + a0.x * c_start + a1.x * c_now;
+        bodies[i].velocity_mps.y = drift.y + a0.y * c_start + a1.y * c_now;
+        bodies[i].velocity_mps.z = drift.z + a0.z * c_start + a1.z * c_now;
+    }
+}
+
 static size_t ticks_until_trail_sample(const BodyTrails *trails, uint64_t current_ticks, double step, size_t max_chunk)
 {
     if (!trails || trails->recording_failed || max_chunk <= 1) {
         return max_chunk;
     }
     double next_t = trails->next_sample_seconds;
+    if (!isfinite(next_t)) {
+        return max_chunk;
+    }
     double roundoff = 8.0 * DBL_EPSILON * next_t;
     double threshold = next_t - roundoff;
     if ((double)(current_ticks + 1) * step >= threshold) {
@@ -241,6 +276,104 @@ void simulation_clock_tick(SolarSystem *system, BodyTrails *trails, SimulationCl
     if (trails) body_trails_record_system(trails, system);
 }
 
+void simulation_clock_advance_ticks_tracked(
+    SolarSystem *system,
+    BodyTrails *trails,
+    SimulationClock *clock,
+    uint64_t tick_count,
+    PhysicsBatchTrack *track
+)
+{
+    if (!system || !clock || tick_count == 0) return;
+    double step = simulation_clock_step_seconds(clock);
+    const bool batch_integrator = (clock->integrator == PHYSICS_VERLET || clock->integrator == PHYSICS_YOSHIDA4);
+    if (batch_integrator && !clock->relativistic_1pn &&
+        clock->collision_mode == COLLISION_NONE &&
+        system->body_count > 0 && system->body_count <= PHYSICS_TARGET_BLOCK) {
+        bool subcycle_active = (clock->integrator == PHYSICS_VERLET) && ensure_subcycle_state(system, clock, step);
+        if (subcycle_active) {
+            restore_subcycle_mid_state(system, clock);
+        }
+        if (physics_verlet_batch_begin(system->bodies, system->body_count,
+                subcycle_active ? clock->subcycle_mask : NULL)) {
+            const bool skip_init = subcycle_active && (clock->ticks % PHYSICS_SUBCYCLE_RATIO) != 0;
+            physics_verlet_batch_prime_accelerations(skip_init);
+
+            PhysicsBatchTrack local_track = {
+                .subject_orig = track ? track->subject_orig : -1,
+                .parent_orig = track ? track->parent_orig : -1,
+                .min_dist_sq = track ? track->min_dist_sq : INFINITY,
+                .monitor_contact = clock->monitor_contact,
+                .contact_tick = clock->contact_tick,
+            };
+            PhysicsBatchTrack *active_track = (track || (clock->monitor_contact && clock->contact_tick == 0))
+                ? &local_track : NULL;
+
+            uint64_t done = 0;
+            bool latest_synced = false;
+            while (done < tick_count) {
+                uint64_t rem_ticks = tick_count - done;
+                size_t max_chunk = rem_ticks > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)rem_ticks;
+                size_t chunk = trails ? ticks_until_trail_sample(trails, clock->ticks, step, max_chunk) : max_chunk;
+                if (clock->integrator == PHYSICS_YOSHIDA4) {
+                    physics_yoshida4_batch_step_tracked(step, clock->ticks, chunk, active_track);
+                } else {
+                    physics_verlet_batch_step_tracked(step, clock->ticks, chunk, subcycle_active, active_track);
+                }
+                clock->ticks += chunk;
+                done += chunk;
+                system->elapsed_seconds = (double)clock->ticks * step;
+                if (trails && body_trails_sample_due(trails, system->elapsed_seconds)) {
+                    physics_verlet_batch_sync_positions(system->bodies, system->body_count);
+                    body_trails_record_system(trails, system);
+                    latest_synced = (done == tick_count);
+                }
+            }
+            if (active_track) {
+                clock->contact_tick = active_track->contact_tick;
+                if (track) {
+                    track->min_dist_sq = active_track->min_dist_sq;
+                    track->contact_tick = active_track->contact_tick;
+                }
+            }
+            if (subcycle_active) {
+                sync_subcycle_observable_state_from_batch(system, clock, step);
+            } else {
+                physics_verlet_batch_end(system->bodies, system->body_count);
+            }
+            if (trails && !latest_synced) {
+                body_trails_sync_latest(trails, system);
+            }
+            return;
+        }
+    }
+
+    physics_compute_accelerations(system->bodies, system->body_count);
+    if (clock->relativistic_1pn) physics_add_1pn_schwarzschild(system->bodies, system->body_count);
+    for (uint64_t s = 0; s < tick_count; ++s) {
+        simulation_clock_tick(system, trails, clock);
+        if (track && track->subject_orig >= 0 && (size_t)track->subject_orig < system->body_count) {
+            Vec3d p = system->bodies[track->subject_orig].position_m;
+            if (track->parent_orig >= 0 && (size_t)track->parent_orig < system->body_count) {
+                p = vec3d_sub(p, system->bodies[track->parent_orig].position_m);
+            }
+            double d2 = vec3d_length_squared(p);
+            if (d2 < track->min_dist_sq) track->min_dist_sq = d2;
+            track->contact_tick = clock->contact_tick;
+        }
+    }
+}
+
+void simulation_clock_advance_ticks(
+    SolarSystem *system,
+    BodyTrails *trails,
+    SimulationClock *clock,
+    uint64_t tick_count
+)
+{
+    simulation_clock_advance_ticks_tracked(system, trails, clock, tick_count, NULL);
+}
+
 void solar_app_step_system_with_trails(
     SolarSystem *system,
     BodyTrails *trails,
@@ -265,54 +398,12 @@ void solar_app_step_system_with_trails(
 
     /* A bounded batch returns control to the renderer/input loop even when
      * hardware cannot keep up. Zero new time may drain existing pending work. */
-    if (clock->integrator == PHYSICS_VERLET && !clock->relativistic_1pn &&
-        clock->collision_mode == COLLISION_NONE && !clock->monitor_contact &&
-        system->body_count <= PHYSICS_TARGET_BLOCK) {
-        size_t ticks_to_run = 0;
-        double rem_pending = clock->pending_seconds;
-        while (ticks_to_run < max_steps && rem_pending >= step) {
-            rem_pending -= step;
-            ++ticks_to_run;
-        }
-        bool subcycle_active = ensure_subcycle_state(system, clock, step);
-        if (subcycle_active) {
-            restore_subcycle_mid_state(system, clock);
-        }
-        const uint8_t *skip_init = (subcycle_active && (clock->ticks % PHYSICS_SUBCYCLE_RATIO) != 0)
-            ? clock->subcycle_mask : NULL;
-        physics_compute_accelerations_masked(system->bodies, system->body_count, skip_init);
-        physics_verlet_batch_begin(system->bodies, system->body_count,
-            subcycle_active ? clock->subcycle_mask : NULL);
-
-        size_t done = 0;
-        bool latest_synced = false;
-        while (done < ticks_to_run) {
-            size_t chunk = ticks_until_trail_sample(trails, clock->ticks, step, ticks_to_run - done);
-            physics_verlet_batch_step(step, clock->ticks, chunk, subcycle_active);
-            clock->ticks += chunk;
-            done += chunk;
-            system->elapsed_seconds = (double)clock->ticks * step;
-            if (trails && body_trails_sample_due(trails, system->elapsed_seconds)) {
-                physics_verlet_batch_sync_positions(system->bodies, system->body_count);
-                body_trails_record_system(trails, system);
-                latest_synced = (done == ticks_to_run);
-            }
-        }
-        physics_verlet_batch_end(system->bodies, system->body_count);
-        if (subcycle_active) {
-            sync_subcycle_observable_state(system, clock, step);
-        }
-        if (trails && !latest_synced) {
-            body_trails_sync_latest(trails, system);
-        }
-        clock->pending_seconds = rem_pending;
-        return;
+    size_t ticks_to_run = 0;
+    double rem_pending = clock->pending_seconds;
+    while (ticks_to_run < max_steps && rem_pending >= step) {
+        rem_pending -= step;
+        ++ticks_to_run;
     }
-
-    physics_compute_accelerations(system->bodies, system->body_count);
-    if (clock->relativistic_1pn) physics_add_1pn_schwarzschild(system->bodies, system->body_count);
-    for (size_t steps = 0; steps < max_steps && clock->pending_seconds >= step; ++steps) {
-        simulation_clock_tick(system, trails, clock);
-        clock->pending_seconds -= step;
-    }
+    simulation_clock_advance_ticks(system, trails, clock, ticks_to_run);
+    clock->pending_seconds = rem_pending;
 }
