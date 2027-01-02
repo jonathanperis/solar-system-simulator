@@ -18,10 +18,25 @@ export const finitePoint = (point: PlotPoint): boolean =>
   Number.isFinite(point.x) && Number.isFinite(point.y);
 
 export function plotBounds(series: PlotPoint[][], trajectory: boolean): [number, number, number, number] | undefined {
-  const xs = series.flat().map(p => p.x).filter(Number.isFinite);
-  const ys = series.flat().map(p => p.y).filter(Number.isFinite);
-  if (!xs.length || !ys.length) return undefined;
-  let xmin = Math.min(...xs), xmax = Math.max(...xs), ymin = Math.min(...ys), ymax = Math.max(...ys);
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  let hasX = false, hasY = false;
+  for (let s = 0; s < series.length; s++) {
+    const pts = series[s];
+    for (let i = 0; i < pts.length; i++) {
+      const { x, y } = pts[i];
+      if (Number.isFinite(x)) {
+        if (x < xmin) xmin = x;
+        if (x > xmax) xmax = x;
+        hasX = true;
+      }
+      if (Number.isFinite(y)) {
+        if (y < ymin) ymin = y;
+        if (y > ymax) ymax = y;
+        hasY = true;
+      }
+    }
+  }
+  if (!hasX || !hasY) return undefined;
   if (trajectory) {
     // Equal physical scale on ecliptic X/Y: the plotting box is 435 by 150 CSS units.
     const xmid = (xmin + xmax) / 2, ymid = (ymin + ymax) / 2;

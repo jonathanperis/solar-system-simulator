@@ -257,16 +257,62 @@ bool simulation_csv_begin(FILE *stream, const SimulationSession *session)
     return !ferror(stream);
 }
 
+static size_t append_csv_double(char *buf, size_t pos, size_t cap, double value)
+{
+    if (pos + 1 < cap) buf[pos++] = ',';
+    if (isfinite(value) && pos < cap) {
+        char num[32];
+        int written = snprintf(num, sizeof(num), "%.17g", value);
+        if (written > 0) {
+            size_t len = (size_t)written < sizeof(num) ? (size_t)written : sizeof(num) - 1;
+            if (len >= cap - pos) len = cap - pos - 1;
+            memcpy(buf + pos, num, len);
+            pos += len;
+        }
+    }
+    return pos;
+}
+
 bool simulation_csv_sample(FILE *stream, const SimulationSession *session)
 {
     static const char *const quality[] = {"measured", "estimated", "unknown", "published"};
     _Static_assert(sizeof(quality) / sizeof(quality[0]) == PHYSICAL_PUBLISHED + 1,
         "CSV quality table must cover every PhysicalQuality enumerator");
     PhysicsDiagnostics diagnostics = physics_diagnostics(&session->system);
+
+    /* Format the sample-wide time/tick prefix and 12 shared diagnostic columns
+     * once per sample instead of re-formatting them for every body row. */
+    char prefix[64];
+    int pw = isfinite(session->system.elapsed_seconds)
+        ? snprintf(prefix, sizeof(prefix), "%.17g,%llu,",
+            session->system.elapsed_seconds, (unsigned long long)session->clock.ticks)
+        : snprintf(prefix, sizeof(prefix), ",%llu,",
+            (unsigned long long)session->clock.ticks);
+    size_t prefix_len = (pw > 0)
+        ? ((size_t)pw < sizeof(prefix) ? (size_t)pw : sizeof(prefix) - 1) : 0;
+
+    char diag_suffix[512];
+    size_t suffix_len = 0;
+    const double shared_diag[] = {
+        diagnostics.total_energy_j,
+        simulation_session_energy_change(session, &diagnostics),
+        diagnostics.momentum_kg_mps.x, diagnostics.momentum_kg_mps.y, diagnostics.momentum_kg_mps.z,
+        diagnostics.angular_momentum_kg_m2ps.x, diagnostics.angular_momentum_kg_m2ps.y, diagnostics.angular_momentum_kg_m2ps.z,
+        diagnostics.center_of_mass_m.x, diagnostics.center_of_mass_m.y, diagnostics.center_of_mass_m.z
+    };
+    for (size_t j = 0; j < sizeof(shared_diag) / sizeof(shared_diag[0]); ++j) {
+        suffix_len = append_csv_double(diag_suffix, suffix_len, sizeof(diag_suffix), shared_diag[j]);
+    }
+    if (suffix_len + 3 <= sizeof(diag_suffix)) {
+        diag_suffix[suffix_len++] = ',';
+        diag_suffix[suffix_len++] = session->clock.contact_tick != 0 ? '1' : '0';
+        diag_suffix[suffix_len++] = '\n';
+    }
+
     for (size_t i = 0; i < session->system.body_count; ++i) {
         const Body *body = &session->system.bodies[i];
-        if (isfinite(session->system.elapsed_seconds)) fprintf(stream, "%.17g", session->system.elapsed_seconds);
-        fprintf(stream, ",%llu,%d,", (unsigned long long)session->clock.ticks, body->id);
+        fwrite(prefix, 1, prefix_len, stream);
+        fprintf(stream, "%d,", body->id);
         csv_string(stream, body->name);
         fprintf(stream, ",%d,", body->parent_id);
         /* Empty physical fields represent unknown or non-finite data; the
@@ -282,16 +328,12 @@ bool simulation_csv_sample(FILE *stream, const SimulationSession *session)
         const double values[] = {body->position_m.x, body->position_m.y, body->position_m.z,
             body->velocity_mps.x, body->velocity_mps.y, body->velocity_mps.z,
             body->fixed ? 0 : body->acceleration_mps2.x, body->fixed ? 0 : body->acceleration_mps2.y,
-            body->fixed ? 0 : body->acceleration_mps2.z, diagnostics.total_energy_j,
-            simulation_session_energy_change(session, &diagnostics),
-            diagnostics.momentum_kg_mps.x, diagnostics.momentum_kg_mps.y, diagnostics.momentum_kg_mps.z,
-            diagnostics.angular_momentum_kg_m2ps.x, diagnostics.angular_momentum_kg_m2ps.y, diagnostics.angular_momentum_kg_m2ps.z,
-            diagnostics.center_of_mass_m.x, diagnostics.center_of_mass_m.y, diagnostics.center_of_mass_m.z};
+            body->fixed ? 0 : body->acceleration_mps2.z};
         for (size_t j = 0; j < sizeof(values) / sizeof(values[0]); ++j) {
             fputc(',', stream);
             if (isfinite(values[j])) fprintf(stream, "%.17g", values[j]);
         }
-        fprintf(stream, ",%d\n", session->clock.contact_tick != 0);
+        fwrite(diag_suffix, 1, suffix_len, stream);
     }
     return !ferror(stream);
 }

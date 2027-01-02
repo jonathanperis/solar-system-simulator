@@ -315,17 +315,22 @@ int main(int argc, char **argv)
     bool ok = simulation_csv_begin(stream, &session) && simulation_csv_sample(stream, &session);
     bool finite = true;
     /* Stream samples instead of retaining a series. No graphics or wall clock
-     * enters this run: ticks are the sole source of simulation time. Initial
-     * accelerations are already primed by simulation_session_reset(). */
-    for (uint64_t tick = 1; ok && tick <= total_ticks; ++tick) {
-        simulation_session_advance_tick(&session, false);
-        if (tick % sample_ticks == 0 || tick == total_ticks) {
-            /* Once a position or velocity overflows, every later row is
-             * meaningless (NaN spreads through the force sum). Stop and fail,
-             * as the comparison runner does, instead of exiting with success. */
-            finite = simulation_session_state_is_finite(&session);
-            ok = finite && simulation_csv_sample(stream, &session);
-        }
+     * enters this run: ticks are the sole source of simulation time. Advance
+     * in sample-sized batches through the shared persistent-SoA clock stepper
+     * so headless CLI runs match interactive throughput and r-RESPA parity. */
+    uint64_t tick = 0;
+    while (ok && tick < total_ticks) {
+        uint64_t rem_to_sample = sample_ticks - (tick % sample_ticks);
+        uint64_t remaining = total_ticks - tick;
+        uint64_t chunk = remaining < rem_to_sample ? remaining : rem_to_sample;
+        simulation_clock_advance_ticks(&session.system, NULL, &session.clock, chunk);
+        if (session.selected_body_index >= session.system.body_count) session.selected_body_index = 0;
+        tick += chunk;
+        /* Once a position or velocity overflows, every later row is
+         * meaningless (NaN spreads through the force sum). Stop and fail,
+         * as the comparison runner does, instead of exiting with success. */
+        finite = simulation_session_state_is_finite(&session);
+        ok = finite && simulation_csv_sample(stream, &session);
     }
     /* A file destination is replaced only after every sample is written; on
      * failure its temporary is deleted and any previous file stays intact. */

@@ -149,11 +149,37 @@ size_t comparison_advance(ComparisonRun *run, size_t max_steps)
         for (size_t side = 0; side < 2; ++side) {
             uint64_t target = (run->sample_index + 1) * run->ticks_per_sample[side];
             SimulationSession *session = &run->runs[side];
-            while (steps < max_steps && session->clock.ticks < target) {
-                simulation_session_advance_tick(session, false);
-                ++steps;
-                int index = comparison_subject_index(run, side);
-                if (index >= 0) run->minimum_distance[side] = fmin(run->minimum_distance[side], vec3d_length(relative_position(&session->system, (size_t)index)));
+            if (session->clock.ticks < target && steps < max_steps) {
+                uint64_t need = target - session->clock.ticks;
+                uint64_t avail = (uint64_t)(max_steps - steps);
+                uint64_t chunk = avail < need ? avail : need;
+                if (session->clock.collision_mode == COLLISION_NONE) {
+                    int sub = comparison_subject_index(run, side);
+                    int par = sub >= 0 ? solar_system_parent_index(&session->system, (size_t)sub) : -1;
+                    PhysicsBatchTrack track = {
+                        .subject_orig = sub,
+                        .parent_orig = par,
+                        .min_dist_sq = INFINITY,
+                        .monitor_contact = session->clock.monitor_contact,
+                        .contact_tick = session->clock.contact_tick,
+                    };
+                    simulation_clock_advance_ticks_tracked(&session->system, NULL, &session->clock, chunk, &track);
+                    if (session->selected_body_index >= session->system.body_count) session->selected_body_index = 0;
+                    if (sub >= 0 && isfinite(track.min_dist_sq)) {
+                        run->minimum_distance[side] = fmin(run->minimum_distance[side], sqrt(track.min_dist_sq));
+                    }
+                    steps += (size_t)chunk;
+                } else {
+                    for (uint64_t s = 0; s < chunk; ++s) {
+                        simulation_session_advance_tick(session, false);
+                        ++steps;
+                        int index = comparison_subject_index(run, side);
+                        if (index >= 0) {
+                            run->minimum_distance[side] = fmin(run->minimum_distance[side],
+                                vec3d_length(relative_position(&session->system, (size_t)index)));
+                        }
+                    }
+                }
             }
             if (session->clock.ticks != target) reached = false;
         }

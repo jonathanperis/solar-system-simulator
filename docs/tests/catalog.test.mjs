@@ -193,3 +193,30 @@ test('catalog pages document undated moons and align small-bodies styling with D
   assert.match(smallBodies, /about\/#data/);
   assert.match(smallBodies, /about\/#model/);
 });
+
+test('columnar galloping search locates boundary, dense, and far-end rows accurately', () => {
+  const total = 10_000;
+  const index = new ColumnarIndex(total);
+  const rows = [];
+  for (let i = 0; i < total; i++) {
+    const label = i === 0 ? 'AlphaFirst'
+      : i === 1 ? 'BetaSecond'
+      : (i >= 5000 && i <= 5003) ? `DenseCluster-${i}`
+      : i === total - 2 ? 'NearEndNeedle'
+      : i === total - 1 ? 'VeryLastNeedle'
+      : `FillerBody-${i}`;
+    rows.push([20_000_000 + i, label, String(i), 2.1, 10, true]);
+  }
+  index.append(rows, 'MBA');
+  index.finish();
+
+  const first = index.search({ query: 'alphafirst', qmax: Infinity, size: '', group: '' }, 0, 10);
+  assert.deepEqual(first.hits.map(h => h.id), [20_000_000]);
+  const second = index.search({ query: 'betasecond', qmax: Infinity, size: '', group: '' }, 0, 10);
+  assert.deepEqual(second.hits.map(h => h.id), [20_000_001]);
+  const dense = index.search({ query: 'densecluster', qmax: Infinity, size: '', group: '' }, 0, 10);
+  assert.deepEqual(dense.hits.map(h => h.id), [20_005_000, 20_005_001, 20_005_002, 20_005_003]);
+  const tail = index.search({ query: 'needle', qmax: Infinity, size: '', group: '' }, 0, 10);
+  assert.deepEqual(tail.hits.map(h => h.id), [20_009_998, 20_009_999]);
+  assert.equal(tail.total, 2);
+});

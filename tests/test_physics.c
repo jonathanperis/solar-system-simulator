@@ -611,6 +611,107 @@ static void test_masked_and_batch_kernel_bit_identity_and_nan_edge_cases(void)
     assert(isnan(grav_edge[2].acceleration_mps2.x));
 }
 
+static void test_adversarial_batch_hardening_and_yoshida4_parity(void)
+{
+    /* Invalid arguments and > PHYSICS_TARGET_BLOCK must fail closed. */
+    Body one = body_create("S", BODY_KIND_STAR, 1e24, 1e6, vec3d_zero(), vec3d_zero(), true);
+    assert(!physics_verlet_batch_begin(NULL, 1, NULL));
+    assert(!physics_verlet_batch_begin(&one, 0, NULL));
+    assert(!physics_verlet_batch_begin(&one, PHYSICS_TARGET_BLOCK + 1, NULL));
+
+    /* Adversarial massive body marked in slow_mask must be rejected cleanly. */
+    uint8_t bad_slow[1] = {1};
+    assert(!physics_verlet_batch_begin(&one, 1, bad_slow));
+
+    /* Adversarial duplicate oblate primary IDs with many moons would overflow
+     * PHYSICS_TARGET_BLOCK if accepted into batch moon lists; must reject cleanly
+     * while scalar/masked physics_compute_accelerations stays bit-identical. */
+    static Body dup_oblate[320];
+    static Vec3d dup_expected[320];
+    for (size_t i = 0; i < 320; ++i) {
+        bool is_primary = i < 2;
+        dup_oblate[i] = body_create_identified(is_primary ? "DupP" : "Moon",
+            is_primary ? BODY_KIND_PLANET : BODY_KIND_MOON,
+            is_primary ? (BodyId)777 : (BodyId)(2000 + i),
+            is_primary ? BODY_ID_NONE : (BodyId)777,
+            is_primary ? 5e26 : 0.0, 1e6,
+            (Vec3d){1e9 * (double)(i + 1), -1e8 * (double)(i % 7), 2e8 * (double)(i % 5)},
+            vec3d_zero(), false);
+        if (is_primary) {
+            dup_oblate[i].j2 = 0.015;
+            dup_oblate[i].j2_radius_m = 6e7;
+            dup_oblate[i].pole = (Vec3d){0.0, 1.0, 0.0};
+        }
+    }
+    assert(!physics_verlet_batch_begin(dup_oblate, 320, NULL));
+    scalar_kernel_reference(dup_oblate, 320, dup_expected);
+    physics_compute_accelerations(dup_oblate, 320);
+    for (size_t i = 0; i < 320; ++i) {
+        assert(memcmp(&dup_oblate[i].acceleration_mps2, &dup_expected[i], sizeof(Vec3d)) == 0);
+    }
+
+    /* Mid-array fixed bodies and subnormal/huge coordinates keep exact parity. */
+    Body tricky[12];
+    for (size_t i = 0; i < 12; ++i) {
+        tricky[i] = body_create_identified("T", i == 0 ? BODY_KIND_STAR : BODY_KIND_PLANET,
+            (BodyId)(900 + i), i == 0 ? BODY_ID_NONE : (BodyId)900,
+            i < 6 ? 1e24 * (double)(i + 1) : 0.0, 1e5,
+            (Vec3d){1e9 * (double)(i + 1), 1e8 * (double)(i % 3), -2e8 * (double)(i % 4)},
+            (Vec3d){10.0 * (double)i, -5.0 * (double)i, 2.0 * (double)i},
+            i == 0 || i == 4 || i == 9);
+    }
+    Body tricky_seq[12];
+    memcpy(tricky_seq, tricky, sizeof(tricky));
+    physics_compute_accelerations(tricky_seq, 12);
+    for (int s = 0; s < 16; ++s) physics_step_from_accelerations(tricky_seq, 12, 15.0);
+    assert(physics_verlet_batch_begin(tricky, 12, NULL));
+    physics_verlet_batch_prime_accelerations(false);
+    physics_verlet_batch_step(15.0, 0, 16, false);
+    physics_verlet_batch_end(tricky, 12);
+    for (size_t i = 0; i < 12; ++i) {
+        assert(memcmp(&tricky[i].position_m, &tricky_seq[i].position_m, sizeof(Vec3d)) == 0);
+        assert(memcmp(&tricky[i].velocity_mps, &tricky_seq[i].velocity_mps, sizeof(Vec3d)) == 0);
+        assert(memcmp(&tricky[i].acceleration_mps2, &tricky_seq[i].acceleration_mps2, sizeof(Vec3d)) == 0);
+    }
+
+    /* Yoshida-4 persistent SoA batch matches scalar yoshida4 bit-for-bit,
+     * including J2 oblateness, min_dist_sq tracking, and swept contact detection. */
+    Body y4_seq[10], y4_batch[10];
+    for (size_t i = 0; i < 10; ++i) {
+        y4_seq[i] = body_create_identified("Y", i == 0 ? BODY_KIND_PLANET : BODY_KIND_MOON,
+            (BodyId)(400 + i), i == 0 ? BODY_ID_NONE : (BodyId)400,
+            i == 0 ? 5.6832e26 : (i < 4 ? 1e22 : 0.0), i == 0 ? 6e7 : 5e5,
+            (Vec3d){i == 0 ? 0.0 : 2e8 * (double)i, 1e7 * (double)(i % 3), -2e7 * (double)(i % 2)},
+            (Vec3d){0.0, 200.0 * (double)(i % 2), i == 0 ? 0.0 : -12000.0 / sqrt((double)i)},
+            i == 0);
+        if (i == 0) {
+            y4_seq[i].j2 = 0.016298;
+            y4_seq[i].j2_radius_m = 6.0268e7;
+            y4_seq[i].pole = (Vec3d){0.0, 1.0, 0.0};
+        }
+    }
+    memcpy(y4_batch, y4_seq, sizeof(y4_seq));
+    physics_compute_accelerations(y4_seq, 10);
+    double expected_min_d2 = INFINITY;
+    for (int s = 0; s < 24; ++s) {
+        physics_step_yoshida4_from_accelerations(y4_seq, 10, 30.0);
+        double d2 = vec3d_length_squared(vec3d_sub(y4_seq[1].position_m, y4_seq[0].position_m));
+        if (d2 < expected_min_d2) expected_min_d2 = d2;
+    }
+    PhysicsBatchTrack track = {.subject_orig = 1, .parent_orig = 0, .min_dist_sq = INFINITY, .monitor_contact = true};
+    assert(physics_verlet_batch_begin(y4_batch, 10, NULL));
+    physics_verlet_batch_prime_accelerations(false);
+    physics_yoshida4_batch_step_tracked(30.0, 0, 24, &track);
+    physics_verlet_batch_end(y4_batch, 10);
+    assert(track.contact_tick == 0);
+    assert(memcmp(&track.min_dist_sq, &expected_min_d2, sizeof(double)) == 0);
+    for (size_t i = 0; i < 10; ++i) {
+        assert(memcmp(&y4_batch[i].position_m, &y4_seq[i].position_m, sizeof(Vec3d)) == 0);
+        assert(memcmp(&y4_batch[i].velocity_mps, &y4_seq[i].velocity_mps, sizeof(Vec3d)) == 0);
+        assert(memcmp(&y4_batch[i].acceleration_mps2, &y4_seq[i].acceleration_mps2, sizeof(Vec3d)) == 0);
+    }
+}
+
 int main(void)
 {
     test_optimized_accelerations_match_pairwise_formula();
@@ -624,6 +725,7 @@ int main(void)
     test_j2_potential_gradient_and_isolated_energy_conservation();
     test_j2_edge_cases_zero_mass_unknown_id_and_nan_parity();
     test_masked_and_batch_kernel_bit_identity_and_nan_edge_cases();
+    test_adversarial_batch_hardening_and_yoshida4_parity();
     test_sun_only_body_acceleration_is_zero();
     test_solar_gravity_at_one_au_has_expected_magnitude_and_direction();
     test_zero_distance_contributes_no_acceleration();
